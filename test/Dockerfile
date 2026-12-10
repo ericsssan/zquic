@@ -10,7 +10,7 @@ FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends wget xz-utils ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-ENV ZIG_VERSION=0.17.0-dev.657+2faf8debf
+ENV ZIG_VERSION=0.17.1
 
 RUN set -e; \
     ARCH=$(uname -m); \
@@ -25,7 +25,7 @@ RUN set -e; \
       exit 1; \
     fi; \
     ZIG_TARBALL="zig-${ZIG_ARCH}-linux-${ZIG_VERSION}.tar.xz"; \
-    wget -q "https://ziglang.org/builds/${ZIG_TARBALL}"; \
+    wget -q "https://ziglang.org/download/${ZIG_VERSION}/${ZIG_TARBALL}"; \
     tar xf "${ZIG_TARBALL}"; \
     rm "${ZIG_TARBALL}"; \
     ln -s "zig-${ZIG_ARCH}-linux-${ZIG_VERSION}" /zig; \

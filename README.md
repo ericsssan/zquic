@@ -26,7 +26,7 @@ zig build                       # build server binary
 zig build -Dcongestion=cubic    # build with CUBIC
 ```
 
-Requires Zig 0.17.0-dev.657+2faf8debf or later.
+Requires Zig 0.17.0 or later (CI pins 0.17.1).
 
 ## Interop Results
 

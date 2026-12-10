@@ -229,7 +229,7 @@ fn decryptOne(
     );
 
     // Reconstruct full PN
-    const epoch_idx: usize = @intFromEnum(job.epoch);
+    const epoch_idx: usize = @backingInt(job.epoch);
     const truncated_pn = readTruncatedPn(job.buf[pn_off..][0..4], pn_len);
     const pn = packet.decodePacketNumber(largest_pn[epoch_idx], truncated_pn, @as(u6, @intCast(pn_len)) * 8);
 

@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  ZIG_VERSION: 0.17.0-dev.657+2faf8debf
+  ZIG_VERSION: 0.17.1
 
 # Least-privilege GITHUB_TOKEN: every job here only checks out and builds/tests,
 # so read access to repo contents is all that is needed (CodeQL hardening).

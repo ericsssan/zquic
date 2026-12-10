@@ -6,7 +6,7 @@ on:
   workflow_dispatch:      # manual trigger
 
 env:
-  ZIG_VERSION: 0.17.0-dev.657+2faf8debf
+  ZIG_VERSION: 0.17.1
 
 # Least-privilege GITHUB_TOKEN: checkout + fuzz only (CodeQL hardening).
 permissions:
