@@ -58,8 +58,15 @@ pub const TestClient = struct {
     pub fn init(server_dcid_bytes: [CID_LEN]u8, io: std.Io) TestClient {
         var client_scid: [CID_LEN]u8 = undefined;
         io.random(&client_scid);
+        var tls_c = TlsClient.init(io);
+        // RFC 9000 §7.3: initial_source_connection_id must equal the SCID of our
+        // Initial packets; the server rejects the handshake otherwise.
+        var isci: [20]u8 = @as([20]u8, @splat(0));
+        @memcpy(isci[0..CID_LEN], &client_scid);
+        tls_c.our_transport_params.initial_source_connection_id = isci;
+        tls_c.our_transport_params.initial_source_connection_id_len = CID_LEN;
         return .{
-            .tls = TlsClient.init(io),
+            .tls = tls_c,
             .initial_dcid = server_dcid_bytes,
             .server_scid = @as([CID_LEN]u8, @splat(0)),
             .server_scid_valid = false,
