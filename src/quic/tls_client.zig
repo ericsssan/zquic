@@ -72,6 +72,14 @@ pub const SessionTicket = struct {
     /// parameters.  Stored so the client can open streams as 0-RTT early data
     /// before the new handshake completes (RFC 9001 §4.6.1 / RFC 9000 §7.4.1).
     max_streams_bidi: u64 = 0,
+    /// Server name of the session that issued the ticket, and whether that
+    /// session authenticated the server (certificate verified, or resumed from a
+    /// verified ticket). A resumed handshake has no Certificate, so the ticket is
+    /// its only authentication: it is offered only to the same name, and, with
+    /// verification on, only if it was verified (RFC 8446 §4.6.1).
+    server_name: [255]u8 = @splat(0),
+    server_name_len: u8 = 0,
+    verified: bool = false,
 };
 
 pub const TlsClient = struct {
@@ -118,6 +126,14 @@ pub const TlsClient = struct {
     ticket_received_ns: i64 = 0,
     /// True when a valid session ticket is stored and can be used for PSK.
     has_ticket: bool = false,
+    /// Server name and verification status bound to the stored ticket (see
+    /// SessionTicket.server_name / .verified).
+    ticket_server_name: [255]u8 = @splat(0),
+    ticket_server_name_len: u8 = 0,
+    ticket_verified: bool = false,
+    /// True once this session authenticated the server: its certificate was
+    /// verified, or it resumed from a verified ticket. Stamped on tickets it issues.
+    session_verified: bool = false,
     /// Stored ticket to offer in the next ClientHello (set externally).
     /// When set, buildClientHello includes pre_shared_key extension.
     offer_ticket: bool = false,
@@ -145,7 +161,7 @@ pub const TlsClient = struct {
     /// every certificate is rejected (unknown_ca).
     trust_store: ?*const cert_verify.Bundle = null,
     /// Reference identity: a DNS name (also sent as SNI) or an IP literal.
-    server_name: [255]u8 = undefined,
+    server_name: [255]u8 = @splat(0),
     server_name_len: u8 = 0,
     /// Wall-clock seconds used for certificate validity checks; refreshed from
     /// the real-time clock in processCrypto unless `fixed_now_sec` is set.
@@ -232,6 +248,11 @@ pub const TlsClient = struct {
     /// The message includes X25519 key share, AES-128-GCM cipher suite, and
     /// QUIC transport parameters.
     pub fn buildClientHello(self: *TlsClient, out: []u8) usize {
+        // RFC 8446 §4.6.1: only resume with a ticket issued for this server, and,
+        // when authenticating the server, only one from a verified session —
+        // otherwise drop it and do a full, verified handshake.
+        if (self.offer_ticket and self.has_ticket and !self.ticketUsable()) self.dropTicket();
+
         var pos: usize = 4; // skip handshake header, fill later
 
         // legacy_version (0x0303)
@@ -566,6 +587,8 @@ pub const TlsClient = struct {
         try self.runKeySchedule(shared, psk_value);
 
         self.psk_accepted = psk_accepted;
+        // A resumed session is as authenticated as the ticket it resumed from.
+        self.session_verified = psk_accepted and self.ticket_verified;
         self.hs_expect = .encrypted_extensions;
         self.cert_verified = false;
         self.state = .wait_encrypted;
@@ -660,6 +683,7 @@ pub const TlsClient = struct {
                     if (self.verify_peer) {
                         try self.verifyCertVerify(body);
                         self.cert_verified = true;
+                        self.session_verified = true;
                     }
                     self.hs_expect = .finished;
                 },
@@ -986,11 +1010,31 @@ pub const TlsClient = struct {
         self.has_ticket = true;
     }
 
+    fn ticketUsable(self: *const TlsClient) bool {
+        const name = self.ticket_server_name[0..self.ticket_server_name_len];
+        if (!std.ascii.eqlIgnoreCase(name, self.serverName())) return false;
+        return !self.verify_peer or self.ticket_verified;
+    }
+
+    /// Forget a ticket that must not be offered, so it can neither be used nor
+    /// re-issued by getTicket stamped with this session's name and status.
+    fn dropTicket(self: *TlsClient) void {
+        self.has_ticket = false;
+        self.offer_ticket = false;
+        self.ticket_verified = false;
+        self.ticket_server_name_len = 0;
+        std.crypto.secureZero(u8, &self.ticket_psk);
+    }
+
     /// Returns the stored session ticket for use in a future connection.
     /// Caller should save this and pass it to a new TlsClient via `setTicket()`.
+    /// The ticket is bound to this session's server name and verification status.
     pub fn getTicket(self: *const TlsClient) ?SessionTicket {
         if (!self.has_ticket) return null;
         return .{
+            .server_name = self.server_name,
+            .server_name_len = self.server_name_len,
+            .verified = self.session_verified,
             .identity = self.ticket_identity,
             .identity_len = self.ticket_identity_len,
             .psk = self.ticket_psk,
@@ -1008,6 +1052,9 @@ pub const TlsClient = struct {
         self.ticket_psk = ticket.psk;
         self.ticket_age_add = ticket.age_add;
         self.negotiated_cipher = ticket.cipher;
+        self.ticket_server_name = ticket.server_name;
+        self.ticket_server_name_len = ticket.server_name_len;
+        self.ticket_verified = ticket.verified;
         self.has_ticket = true;
         self.offer_ticket = true;
     }
@@ -1457,7 +1504,10 @@ test "tls_client #84: PSK resumption EE→Finished still succeeds; a certificate
 
     for ([_]bool{ false, true }) |inject_cert| {
         var c2 = TlsClient.init(io);
-        c2.verify_peer = true;
+        // The ticket comes from an unverified session, so with verify_peer it
+        // would not be offered (#86 ticket binding); this test is about the
+        // resumed flight's message order.
+        c2.verify_peer = false;
         c2.setTicket(ticket);
         ch_len = c2.buildClientHello(&ch_buf);
         var s2 = try tls.TlsServer.init(io);
@@ -1573,4 +1623,103 @@ test "tls_client #86: SNI carries DNS names only" {
     try c.setServerName("127.0.0.1");
     n = c.buildClientHello(&buf);
     try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "127.0.0.1") == null);
+}
+
+// ---------------------------------------------------------------------------
+// Session tickets are bound to the server they were verified for (#86,
+// RFC 8446 §4.6.1)
+// ---------------------------------------------------------------------------
+
+const resumption_ticket_key = @as([32]u8, @splat(0x42));
+
+/// A TlsServer presenting the test PKI chain (leaf "localhost", 127.0.0.1)
+/// that issues and accepts session tickets.
+fn pkiTicketServer(io: std.Io) !tls.TlsServer {
+    var s = try tls.TlsServer.initFromCert(test_pki.leaf, test_pki.leaf_scalar.*, .p256, io);
+    var entries: [8192]u8 = undefined;
+    s.setCertChain(test_pki.entries(&entries, &.{ test_pki.leaf, test_pki.inter }));
+    s.ticket_key = &resumption_ticket_key;
+    s.current_time_ns = 1_000_000_000;
+    return s;
+}
+
+/// A client configured like Connection.connect would: name, trust store, clock.
+fn ticketClient(io: std.Io, verify: bool, name: []const u8) !TlsClient {
+    var c = TlsClient.init(io);
+    c.verify_peer = verify;
+    try c.setServerName(name);
+    c.trust_store = try test_pki.trustStore();
+    c.now_sec = std.Io.Clock.real.now(io).toSeconds();
+    return c;
+}
+
+/// Run `c`'s handshake against a fresh PKI ticket server. On success, also
+/// deliver a NewSessionTicket and return the client's ticket.
+fn handshakeWithPki(c: *TlsClient, io: std.Io) !SessionTicket {
+    var ch_buf: [1024]u8 = undefined;
+    const ch_len = c.buildClientHello(&ch_buf);
+    var s = try pkiTicketServer(io);
+    var out: [8192]u8 = undefined;
+    const n = try s.processCrypto(ch_buf[0..ch_len], &out, io);
+    const sh_len = 4 + readU24(out[1..4]);
+    try c.processServerHello(out[0..sh_len]);
+    _ = try c.processHandshakeMessages(out[sh_len..n]);
+    if (c.state != .established) return error.NotEstablished;
+    var fin_buf: [36]u8 = undefined;
+    _ = c.buildClientFinished(&fin_buf);
+    var scratch: [8192]u8 = undefined;
+    _ = try s.processCrypto(&fin_buf, &scratch, io);
+    var nst: [512]u8 = undefined;
+    const nst_len = s.buildNewSessionTicket(&nst);
+    c.processPostHandshake(nst[0..nst_len]);
+    return c.getTicket() orelse error.NoTicket;
+}
+
+test "tls_client #86: a ticket from an unverified session is not used to skip verification" {
+    const io = std.testing.io;
+    // Session 1: verification off (e.g. a test or interop config) for bank.example.
+    var c1 = try ticketClient(io, false, "bank.example");
+    const ticket = try handshakeWithPki(&c1, io);
+    try std.testing.expect(!ticket.verified);
+
+    // Session 2: verification on, same name. The ticket must not be offered: a
+    // resumed handshake carries no Certificate, so it would complete with the
+    // server never authenticated. Instead a full handshake runs, and the
+    // localhost certificate does not match bank.example.
+    var c2 = try ticketClient(io, true, "bank.example");
+    c2.setTicket(ticket);
+    try std.testing.expectError(error.CertificateHostMismatch, handshakeWithPki(&c2, io));
+    try std.testing.expect(!c2.psk_accepted);
+    try std.testing.expect(c2.state != .established);
+    // The dropped ticket cannot come back out re-stamped by this session.
+    try std.testing.expect(c2.getTicket() == null);
+}
+
+test "tls_client #86: a ticket is only offered to the server name it was issued for" {
+    const io = std.testing.io;
+    // Session 1: verified for localhost.
+    var c1 = try ticketClient(io, true, "localhost");
+    const ticket = try handshakeWithPki(&c1, io);
+    try std.testing.expect(ticket.verified);
+    try std.testing.expectEqualStrings("localhost", ticket.server_name[0..ticket.server_name_len]);
+
+    // Same name (case-insensitively): resumes, and the session counts as verified.
+    var c2 = try ticketClient(io, true, "LocalHost");
+    c2.setTicket(ticket);
+    const ticket2 = try handshakeWithPki(&c2, io);
+    try std.testing.expect(c2.psk_accepted);
+    try std.testing.expect(ticket2.verified);
+
+    // Another name: no resumption. The full handshake then checks the
+    // certificate against that name, which it does not cover.
+    for ([_]bool{ true, false }) |verify| {
+        var c3 = try ticketClient(io, verify, "bank.example");
+        c3.setTicket(ticket);
+        if (verify) {
+            try std.testing.expectError(error.CertificateHostMismatch, handshakeWithPki(&c3, io));
+        } else {
+            _ = try handshakeWithPki(&c3, io);
+        }
+        try std.testing.expect(!c3.psk_accepted);
+    }
 }
