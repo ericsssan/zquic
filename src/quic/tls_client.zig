@@ -29,8 +29,8 @@ const EXT_SUPPORTED_VERSIONS: u16 = 0x002b;
 const EXT_KEY_SHARE: u16 = 0x0033;
 const EXT_QUIC_TRANSPORT_PARAMS: u16 = 0x0039;
 const GROUP_X25519: u16 = 0x001d;
-const CIPHER_AES_128_GCM: u16 = @intFromEnum(crypto.CipherSuite.aes_128_gcm);
-const CIPHER_CHACHA20: u16 = @intFromEnum(crypto.CipherSuite.chacha20_poly1305);
+const CIPHER_AES_128_GCM: u16 = @backingInt(crypto.CipherSuite.aes_128_gcm);
+const CIPHER_CHACHA20: u16 = @backingInt(crypto.CipherSuite.chacha20_poly1305);
 
 pub const TlsClientState = enum(u8) {
     idle,
@@ -426,9 +426,9 @@ pub const TlsClient = struct {
 
         if (pos + 3 > sh_end) return error.TooShort;
         const cs = std.mem.readInt(u16, data[pos..][0..2], .big);
-        if (cs == @intFromEnum(crypto.CipherSuite.aes_128_gcm)) {
+        if (cs == @backingInt(crypto.CipherSuite.aes_128_gcm)) {
             self.negotiated_cipher = .aes_128_gcm;
-        } else if (cs == @intFromEnum(crypto.CipherSuite.chacha20_poly1305)) {
+        } else if (cs == @backingInt(crypto.CipherSuite.chacha20_poly1305)) {
             self.negotiated_cipher = .chacha20_poly1305;
         } else {
             return error.UnsupportedCipher;

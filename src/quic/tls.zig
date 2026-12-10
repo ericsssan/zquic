@@ -44,8 +44,8 @@ const SignKey = union(KeyAlgorithm) {
 
 const TLS_VERSION_1_3: u16 = 0x0304;
 const TLS_VERSION_LEGACY: u16 = 0x0303;
-const CIPHER_TLS_AES_128_GCM_SHA256: u16 = @intFromEnum(crypto.CipherSuite.aes_128_gcm);
-const CIPHER_TLS_CHACHA20_POLY1305_SHA256: u16 = @intFromEnum(crypto.CipherSuite.chacha20_poly1305);
+const CIPHER_TLS_AES_128_GCM_SHA256: u16 = @backingInt(crypto.CipherSuite.aes_128_gcm);
+const CIPHER_TLS_CHACHA20_POLY1305_SHA256: u16 = @backingInt(crypto.CipherSuite.chacha20_poly1305);
 const GROUP_X25519: u16 = 0x001d;
 const GROUP_SECP256R1: u16 = 0x0017; // P-256
 
@@ -802,7 +802,7 @@ pub const TlsServer = struct {
         pos += session_id.len;
 
         // Cipher suite: negotiated
-        std.mem.writeInt(u16, out[pos..][0..2], @intFromEnum(self.negotiated_cipher), .big);
+        std.mem.writeInt(u16, out[pos..][0..2], @backingInt(self.negotiated_cipher), .big);
         pos += 2;
 
         // Legacy compression method: null
@@ -984,7 +984,7 @@ pub const TlsServer = struct {
         // Build ticket plaintext: PSK(32) || cipher(2) || alpn_len(1) || alpn(N) || timestamp(8)
         var pt: [TICKET_PLAINTEXT_MAX]u8 = undefined;
         @memcpy(pt[0..32], &psk);
-        std.mem.writeInt(u16, pt[32..34], @intFromEnum(self.negotiated_cipher), .big);
+        std.mem.writeInt(u16, pt[32..34], @backingInt(self.negotiated_cipher), .big);
         pt[34] = self.negotiated_alpn_len;
         if (self.negotiated_alpn_len > 0) {
             @memcpy(pt[35..][0..self.negotiated_alpn_len], self.negotiated_alpn[0..self.negotiated_alpn_len]);
@@ -1537,8 +1537,8 @@ pub fn decryptTicket(ticket_key: *const [32]u8, ticket: []const u8) ?TicketData 
     };
     const cipher_val = std.mem.readInt(u16, plaintext[32..34], .big);
     td.cipher = switch (cipher_val) {
-        @intFromEnum(crypto.CipherSuite.aes_128_gcm) => .aes_128_gcm,
-        @intFromEnum(crypto.CipherSuite.chacha20_poly1305) => .chacha20_poly1305,
+        @backingInt(crypto.CipherSuite.aes_128_gcm) => .aes_128_gcm,
+        @backingInt(crypto.CipherSuite.chacha20_poly1305) => .chacha20_poly1305,
         else => return null,
     };
     td.alpn_len = plaintext[34];

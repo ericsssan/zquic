@@ -39,11 +39,11 @@ pub const StreamKind = enum(u1) {
 };
 
 pub fn streamDir(id: u62) StreamDir {
-    return @enumFromInt(@as(u1, @intCast(id & 1)));
+    return @fromBackingInt(@as(u1, @intCast(id & 1)));
 }
 
 pub fn streamKind(id: u62) StreamKind {
-    return @enumFromInt(@as(u1, @intCast((id >> 1) & 1)));
+    return @fromBackingInt(@as(u1, @intCast((id >> 1) & 1)));
 }
 
 /// A heap-allocated ring buffer for the stream send side.

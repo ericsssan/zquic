@@ -33,9 +33,9 @@ pub fn isLongHeader(first_byte: u8) bool {
 pub fn longHeaderType(first_byte: u8, version: u32) PacketType {
     const raw: u8 = (first_byte >> 4) & 0x03;
     if (version == QUIC_VERSION_2) {
-        return @enumFromInt((raw + 3) % 4);
+        return @fromBackingInt(@intCast((raw + 3) % 4));
     }
-    return @enumFromInt(raw);
+    return @fromBackingInt(@intCast(raw));
 }
 
 // ---------------------------------------------------------------------------
@@ -205,9 +205,9 @@ pub fn encodeLongHeader(
     // First byte: 1 (long) | 1 (fixed) | type (2) | reserved (2) | pn_len-1 (2)
     // v2 rotates the 2-bit type encoding by +1 mod 4 (RFC 9369 §3.1).
     const raw_type: u8 = if (version == QUIC_VERSION_2)
-        (@as(u8, @intFromEnum(pkt_type)) + 1) % 4
+        (@as(u8, @backingInt(pkt_type)) + 1) % 4
     else
-        @as(u8, @intFromEnum(pkt_type));
+        @as(u8, @backingInt(pkt_type));
     buf[pos] = 0xc0 | (raw_type << 4) | (pn_len - 1);
     pos += 1;
 

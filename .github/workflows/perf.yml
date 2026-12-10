@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  ZIG_VERSION: 0.17.0-dev.657+2faf8debf
+  ZIG_VERSION: 0.17.1
 
 # Least-privilege GITHUB_TOKEN: checkout + build/bench only (CodeQL hardening).
 permissions:
