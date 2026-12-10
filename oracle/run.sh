@@ -11,9 +11,9 @@
 #   data-path: assert downloaded bytes hash-match the served files. The
 #     independent impl is the judge of wire codec / crypto / transport params.
 #     When the ref CLIENT talks to the zquic server it ALSO verifies zquic's
-#     certificate against the local CA (real TLS-auth oracle). The reverse
-#     direction also verifies: the zquic client (VERIFY_PEER=1) checks the ref
-#     server's CertificateVerify signature (#2) — both directions cert-verified.
+#     certificate against the local test CA (real TLS-auth oracle). The reverse
+#     direction also verifies: the zquic client verifies the ref server's chain
+#     to the test CA, its name (127.0.0.1) and CertificateVerify (#86).
 #   behavioral: route through the capturing proxy and assert the mechanism
 #     actually appeared ON THE WIRE (e.g. a Retry packet), not just that the file
 #     transferred.
@@ -42,6 +42,9 @@ ROOT="$(dirname "$ORACLE")"
 ZQUIC_SERVER="$ROOT/zig-out/bin/server"
 ZQUIC_CLIENT="$ROOT/zig-out/bin/client"
 CERTS="$ORACLE/certs"; WWW="$ORACLE/www"; BIN="$ORACLE/.cache/bin"; TMP="$ORACLE/.cache/run"
+# Every zquic client run trusts only the harness's test CA (server verification
+# is on by default; nothing here uses INSECURE_SKIP_VERIFY).
+export CA_BUNDLE="$CERTS/ca.pem"
 PROXY="$BIN/proxy"
 KPCHECK="$BIN/kpcheck"
 PORT_BASE=59200  # RFC 6335 dynamic/private range; avoids IANA-registered 4500 (ipsec-msft)
@@ -236,7 +239,7 @@ ref_client() { # <impl> <port> <outdir> <path...>
   local impl=$1 port=$2 out=$3; shift 3
   local urls=() p; for p in "$@"; do urls+=("https://127.0.0.1:$port$p"); done
   case "$impl" in
-    quicgo) exec "$BIN/quicgo" client -ca "$CERTS/cert.pem" "$out" "${urls[@]}" ;;
+    quicgo) exec "$BIN/quicgo" client -ca "$CERTS/ca.pem" "$out" "${urls[@]}" ;;
     ngtcp2) exec "$BIN/ngtcp2-client" -q --download="$out" --exit-on-all-streams-close 127.0.0.1 "$port" "${urls[@]}" ;;
     quiche) exec "$BIN/quiche-client" --no-verify --wire-version 00000001 --http-version HTTP/0.9 --dump-responses "$out" "${urls[@]}" ;;
     quiche-h3) exec "$BIN/quiche-client" --no-verify --wire-version 00000001 --http-version HTTP/3 --dump-responses "$out" "${urls[@]}" ;;
@@ -281,16 +284,16 @@ dp_zquic_server() { # zquic server <-> ref client
     if [ "$kphs_chk" -eq 0 ]; then bad "$case [zquic-server <-> $impl-client] (no key phase rotation in server log)"; else ok "$case [zquic-server <-> $impl-client$cv]"; fi
   else bad "$case [zquic-server <-> $impl-client] ($m)"; fi
 }
-dp_zquic_client() { # ref server <-> zquic client (no cert verify — zquic client limitation)
+dp_zquic_client() { # ref server <-> zquic client (cert-verified against the test CA)
   local impl=$1 case=$2 port=$3 paths="${CASE_PATHS[$2]}" d="$TMP/$impl/$case"
   local out="$d/zcli"; rm -rf "$out"; mkdir -p "$out"
   ref_server "$impl" "$port" "$d/rsrv.log" || { bad "$case [$impl-server <-> zquic-client] (no bind)"; return; }
   local sp=$_LAST_SERVER_PID
   wait_listen "$sp" "$port" || { bad "$case [$impl-server <-> zquic-client] (no bind)"; stop "$sp"; return; }
   local reqs="" p; for p in $paths; do reqs="$reqs https://127.0.0.1:$port$p"; done
-  # VERIFY_PEER=1: the zquic client validates the ref server's CertificateVerify
-  # against its (P-256) cert — now both directions are cert-verified (#2).
-  to "$CLIENT_TIMEOUT" env VERIFY_PEER=1 TESTCASE="$(ztc "$impl" "$case")" REQUESTS="${reqs# }" DOWNLOADS="$out" "$ZQUIC_CLIENT" >"$d/zcli.log" 2>&1; local rc=$?
+  # CA_BUNDLE (exported above): the zquic client verifies the ref server's chain
+  # to the test CA, the name 127.0.0.1 and CertificateVerify (#86).
+  to "$CLIENT_TIMEOUT" env TESTCASE="$(ztc "$impl" "$case")" REQUESTS="${reqs# }" DOWNLOADS="$out" "$ZQUIC_CLIENT" >"$d/zcli.log" 2>&1; local rc=$?
   stop "$sp"
   [ $rc -eq 124 ] && { bad "$case [$impl-server <-> zquic-client] (TIMEOUT)"; return; }
   [ $rc -eq 0 ] || { bad "$case [$impl-server <-> zquic-client] (client rc=$rc)"; return; }
@@ -382,7 +385,7 @@ kp_case() { # <impl> <sport> <pport>
   _HARNESS_PIDS+=("$px")
   wait_listen "$px" "$pport" || { bad "$tag (no proxy bind)"; stop "$sp" "$px"; return; }
   local reqs=(); for p in $paths; do reqs+=("https://127.0.0.1:$pport$p"); done
-  to "$CLIENT_TIMEOUT" "$BIN/quicgo" client -ca "$CERTS/cert.pem" "$d/wire" "${reqs[@]}" \
+  to "$CLIENT_TIMEOUT" "$BIN/quicgo" client -ca "$CERTS/ca.pem" "$d/wire" "${reqs[@]}" \
     >"$d/cli.log" 2>&1; local rc=$?
   stop "$sp" "$px"
   [ $rc -eq 124 ] && { bad "$tag (TIMEOUT)"; return; }
@@ -550,7 +553,7 @@ resumption_case() { # <impl> <srv_port> <cli_port>
     TESTCASE=resumption CERTS="$CERTS" WWW="$WWW" PORT="$sport" "$ZQUIC_SERVER" >"$d/zsrv.log" 2>&1 & local sp=$!
     _HARNESS_PIDS+=("$sp")
     wait_listen "$sp" "$sport" || { bad "resumption [zquic-server <-> $impl-client] (no bind)"; stop "$sp"; return; }
-    to "$CLIENT_TIMEOUT" "$BIN/quicgo" client -ca "$CERTS/cert.pem" -resumption "$d/out" \
+    to "$CLIENT_TIMEOUT" "$BIN/quicgo" client -ca "$CERTS/ca.pem" -resumption "$d/out" \
       "https://127.0.0.1:$sport/1.bin" "https://127.0.0.1:$sport/big.bin" >"$d/cli.log" 2>&1; local rc=$?
     stop "$sp"
     [ $rc -eq 124 ] && { bad "resumption [zquic-server <-> $impl-client] (TIMEOUT)"; return; }
@@ -568,7 +571,7 @@ resumption_case() { # <impl> <srv_port> <cli_port>
   local sp2=$_LAST_SERVER_PID
   wait_listen "$sp2" "$cport" || { bad "resumption [$impl-server <-> zquic-client] (no bind)"; stop "$sp2"; return; }
   local reqs="https://127.0.0.1:$cport/1.bin https://127.0.0.1:$cport/big.bin"
-  to "$CLIENT_TIMEOUT" env VERIFY_PEER=1 TESTCASE=resumption REQUESTS="$reqs" DOWNLOADS="$d2/out" \
+  to "$CLIENT_TIMEOUT" env TESTCASE=resumption REQUESTS="$reqs" DOWNLOADS="$d2/out" \
     "$ZQUIC_CLIENT" >"$d2/zcli.log" 2>&1; local rc=$?
   stop "$sp2"
   [ $rc -eq 124 ] && { bad "resumption [$impl-server <-> zquic-client] (TIMEOUT)"; return; }
@@ -773,7 +776,7 @@ statelessreset_client_case() { # <sport> <pport>
     _HARNESS_PIDS+=("$px")
     if ! wait_listen "$px" "$pport"; then note 2 "no proxy bind"; stop "$sp1" "$px"; sleep 0.3; continue; fi
 
-    to "$CLIENT_TIMEOUT" env VERIFY_PEER=1 TESTCASE=transfer \
+    to "$CLIENT_TIMEOUT" env TESTCASE=transfer \
       REQUESTS="https://127.0.0.1:$pport/big.bin" DOWNLOADS="$d/out" \
       "$ZQUIC_CLIENT" >"$d/zcli.log" 2>&1 & local cp=$!
     _HARNESS_PIDS+=("$cp")
@@ -847,7 +850,7 @@ idle_timeout_case() { # <impl> <port>
   # quicgo is the only impl with -no-close; other impls may send CONNECTION_CLOSE.
   local first_rc
   if [ "$impl" = quicgo ]; then
-    to "$CLIENT_TIMEOUT" "$BIN/quicgo" client -ca "$CERTS/cert.pem" -no-close \
+    to "$CLIENT_TIMEOUT" "$BIN/quicgo" client -ca "$CERTS/ca.pem" -no-close \
       "$d/out" "https://127.0.0.1:$port/1.bin" >"$d/cli.log" 2>&1; first_rc=$?
   else
     to "$CLIENT_TIMEOUT" ref_client "$impl" "$port" "$d/out" /1.bin >"$d/cli.log" 2>&1; first_rc=$?
@@ -900,7 +903,7 @@ multiconnect_case() { # <impl> <srv_port> <cli_port>
   local sp2=$_LAST_SERVER_PID
   wait_listen "$sp2" "$cport" || { bad "multiconnect [$impl-server <-> zquic-client×2] (no bind)"; stop "$sp2"; return; }
   local reqs="" pp; for pp in $paths; do reqs="$reqs https://127.0.0.1:$cport$pp"; done
-  to "$CLIENT_TIMEOUT" env VERIFY_PEER=1 TESTCASE=multiconnect REQUESTS="${reqs# }" DOWNLOADS="$d2/out" \
+  to "$CLIENT_TIMEOUT" env TESTCASE=multiconnect REQUESTS="${reqs# }" DOWNLOADS="$d2/out" \
     "$ZQUIC_CLIENT" >"$d2/zcli.log" 2>&1; local rc=$?
   stop "$sp2"
   [ $rc -eq 124 ] && { bad "multiconnect [$impl-server <-> zquic-client×2] (TIMEOUT)"; return; }
@@ -1101,6 +1104,34 @@ done
 
 # Server-property and standalone behavioral cases. Run on a full run or when named
 # explicitly. Each function picks the best available impl for its needs.
+certreject_case() { # <port>
+  local port=$1 d="$TMP/quicgo/certreject"; mkdir -p "$d"
+  ref_server quicgo "$port" "$d/rsrv.log" || { bad "certreject (no server cmd)"; return; }
+  local sp=$_LAST_SERVER_PID
+  wait_listen "$sp" "$port" || { bad "certreject (no bind)"; stop "$sp"; return; }
+  local label rc want
+  for label in "wrong-name" "untrusted-ca"; do
+    case "$label" in wrong-name) want=CertificateHostMismatch ;; untrusted-ca) want=UnknownCa ;; esac
+    rm -rf "$d/$label"; mkdir -p "$d/$label"
+    case "$label" in
+      wrong-name)   to "$CLIENT_TIMEOUT" env SERVER_NAME=wrong.example TESTCASE=handshake \
+                      REQUESTS="https://127.0.0.1:$port/1.bin" DOWNLOADS="$d/$label" "$ZQUIC_CLIENT" >"$d/$label.log" 2>&1; rc=$? ;;
+      # A trust store holding only the server's own leaf: it cannot anchor the chain.
+      untrusted-ca) to "$CLIENT_TIMEOUT" env CA_BUNDLE="$CERTS/cert.pem" TESTCASE=handshake \
+                      REQUESTS="https://127.0.0.1:$port/1.bin" DOWNLOADS="$d/$label" "$ZQUIC_CLIENT" >"$d/$label.log" 2>&1; rc=$? ;;
+    esac
+    # The interop client exits 0 even when the connection fails, so the proof is
+    # the verification error it logged and that nothing was downloaded.
+    if [ $rc -eq 124 ]; then
+      bad "certreject [quicgo-server <-> zquic-client | $label] (TIMEOUT)"
+    elif [ -s "$d/$label/1.bin" ] || ! grep -q "error.$want" "$d/$label.log"; then
+      bad "certreject [quicgo-server <-> zquic-client | $label] (no error.$want — client accepted an unauthenticated server?)"
+    else
+      ok "certreject [quicgo-server <-> zquic-client | $label → error.$want]"
+    fi
+  done
+  stop "$sp"
+}
 _want_svr() { [ ${#CASES[@]} -eq 0 ] || printf '%s\n' "${CASES[@]}" | grep -qx "$1"; }
 _any_svr=0
 for _sc in versionnegotiation chacha20 v2 amplificationlimit zerortt resumption multiconnect connectionmigration rebindport idletimeout statelessreset statelessresetclient; do
@@ -1209,6 +1240,12 @@ fi
 # Meta-tests on every full run: guarantee the harness's assertions still
 # discriminate pass from fail (#9) — they can't silently become no-ops.
 [ ${#CASES[@]} -eq 0 ] && self_test
+
+# certreject: the zquic client must refuse a real server it cannot
+# authenticate (#86) — the wrong name, or a chain to a CA it does not trust.
+if { [ ${#CASES[@]} -eq 0 ] || _want_svr certreject; } && impl_ok quicgo && [ -x "$ZQUIC_CLIENT" ]; then
+  certreject_case "$port"; port=$((port + 1))
+fi
 
 echo ""; echo "─────────────────────────────────"
 echo "TOTAL: $PASS passed, $FAIL failed"

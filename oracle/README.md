@@ -98,10 +98,12 @@ quiche when their sibling checkouts + deps are present).
 
 ## Known gaps (deliberate, tracked)
 
-- **Cert verification is bidirectional** (issue #2 fixed). The ref client verifies
-  zquic's server cert, and the zquic client (VERIFY_PEER=1) verifies the ref
-  server's CertificateVerify (ECDSA-P256 / Ed25519). CA-chain / hostname
-  validation is not yet implemented.
+- **Cert verification is bidirectional** (issues #2, #86). The ref client verifies
+  zquic's server cert against the harness test CA (`certs/ca.pem`), and the zquic
+  client verifies the ref server's chain to that CA, its name (`127.0.0.1`) and
+  CertificateVerify (`CA_BUNDLE` is exported for every zquic client run). The
+  `certreject` case checks the zquic client refuses a real server with the wrong
+  name or an untrusted chain.
 - **Endpoints construct `Connection` by value on the stack** (band-aided with a
   large `stack_size`) — see issue #3.
 - **ECN wire-proof is Linux-only.** The transfer still runs on macOS, but the

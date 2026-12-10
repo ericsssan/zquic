@@ -210,7 +210,8 @@ fn runScenario(s: Scenario, iteration: usize) !BenchResult {
 
     const client_ptr = try std.heap.page_allocator.create(Connection(16));
     defer std.heap.page_allocator.destroy(client_ptr);
-    client_ptr.* = try Connection(16).connect(.{}, io);
+    // Loopback benchmark against our own ephemeral self-signed server cert.
+    client_ptr.* = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client_ptr.current_time_ns = sim.now_ns;
 
     // Handshake

@@ -16,6 +16,7 @@ const crypto_simd = @import("crypto_simd.zig");
 const packet = @import("packet.zig");
 const frame = @import("frame.zig");
 const tls = @import("tls.zig");
+const cert_verify = @import("cert_verify.zig");
 const transport_params = @import("transport_params.zig");
 const varint = @import("varint.zig");
 const cid_mod = @import("connection_id.zig");
@@ -215,10 +216,19 @@ pub const Config = struct {
     token_validity_ns: i64 = 5 * 60 * std.time.ns_per_s,
     /// ALPN protocol to require. Static/caller-owned slice; "" = no ALPN check.
     alpn: []const u8 = "",
-    /// Client: verify the server's CertificateVerify signature against the leaf
-    /// certificate (proves key possession; RFC 8446 §4.4.3). Default false for
-    /// interop without a trust store. Supports ECDSA-P256 and Ed25519 leaf keys.
-    verify_peer: bool = false,
+    /// Client: the server's identity — a DNS name (sent as SNI) or an IP
+    /// literal. The server certificate must match it (RFC 9525). Required unless
+    /// `insecure_skip_server_verification` is set.
+    server_name: []const u8 = "",
+    /// Client: trust anchors for the server's certificate chain (e.g. a custom CA
+    /// bundle from `cert_verify.loadPemFile`). Caller-owned; must outlive the
+    /// connection. null = the operating system's trust store, loaded once per
+    /// process.
+    trust_store: ?*const std.crypto.Certificate.Bundle = null,
+    /// Client: INSECURE. Accept any server certificate without checking the chain,
+    /// validity, name or CertificateVerify signature — anyone on the path can then
+    /// impersonate the server. For tests and interop harnesses only.
+    insecure_skip_server_verification: bool = false,
     /// Pre-loaded DER certificate (null = use ephemeral self-signed).
     cert_der: ?[]const u8 = null,
     /// 32-byte private key material for cert_der: Ed25519 seed or P-256 scalar.
@@ -804,7 +814,14 @@ pub fn Connection(comptime max_streams: usize) type {
             client_config.is_server = false;
 
             var tls_client = tls.TlsClient.init(io);
-            tls_client.verify_peer = config.verify_peer;
+            // Server authentication (RFC 8446 §4.4.2, RFC 9525) is on unless the
+            // caller explicitly opted out.
+            tls_client.verify_peer = !config.insecure_skip_server_verification;
+            if (config.server_name.len > 0) try tls_client.setServerName(config.server_name);
+            if (tls_client.verify_peer) {
+                if (config.server_name.len == 0) return error.ServerNameRequired;
+                tls_client.trust_store = config.trust_store orelse try cert_verify.systemTrustStore(io);
+            }
 
             // Set ALPN from config
             if (config.alpn.len > 0) {
@@ -2865,7 +2882,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 error.TransportParameterError, error.InvalidParams, error.DuplicateParam => return 0x08,
                 error.CryptoDataTooLarge, error.BufferOverflow => return 0x0d, // CRYPTO_BUFFER_EXCEEDED
                 error.UnexpectedMessage, error.UnexpectedState => 10, // unexpected_message
-                error.BadCertificate => 42, // bad_certificate
+                error.BadCertificate, error.CertificateHostMismatch => 42, // bad_certificate
                 error.CertificateExpired => 45, // certificate_expired
                 error.CertificateUnknown => 46, // certificate_unknown
                 error.IllegalParameter => 47, // illegal_parameter
@@ -4403,11 +4420,12 @@ pub fn Connection(comptime max_streams: usize) type {
             if (self.config.session_ticket) |ticket| {
                 fresh_tls.setTicket(ticket);
             }
-            // Preserve transport params from the original TLS client.
-            fresh_tls.our_transport_params = switch (self.tls_state) {
-                .client => |*c| c.our_transport_params,
+            // Preserve transport params and server-verification settings: a
+            // Retry must never reset the restarted handshake to defaults.
+            switch (self.tls_state) {
+                .client => |*c| fresh_tls.carryConfig(c),
                 else => return,
-            };
+            }
             self.tls_state = .{ .client = fresh_tls };
 
             var ch_buf: [32768]u8 = undefined;
@@ -4482,10 +4500,10 @@ pub fn Connection(comptime max_streams: usize) type {
             if (self.config.session_ticket) |ticket| {
                 fresh_tls.setTicket(ticket);
             }
-            fresh_tls.our_transport_params = switch (self.tls_state) {
-                .client => |*c| c.our_transport_params,
+            switch (self.tls_state) {
+                .client => |*c| fresh_tls.carryConfig(c),
                 else => return,
-            };
+            }
             // Update the ISCI transport param to our SCID.
             var isci: [20]u8 = @as([20]u8, @splat(0));
             @memcpy(isci[0..our_scid.len], our_scid);

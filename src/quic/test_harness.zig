@@ -59,6 +59,8 @@ pub const TestClient = struct {
         var client_scid: [CID_LEN]u8 = undefined;
         io.random(&client_scid);
         var tls_c = TlsClient.init(io);
+        // Drives a server under test that uses its ephemeral self-signed cert.
+        tls_c.verify_peer = false;
         // RFC 9000 §7.3: initial_source_connection_id must equal the SCID of our
         // Initial packets; the server rejects the handshake otherwise.
         var isci: [20]u8 = @as([20]u8, @splat(0));

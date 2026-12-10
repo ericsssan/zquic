@@ -58,7 +58,7 @@ test "tpauth: client rejects a server whose original_destination_connection_id d
     var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 85 });
     var server = try Connection(16).accept(.{}, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = sim.now_ns;
 
     // Misbehaving server: echoes an ODCID that is not the DCID of the
@@ -74,7 +74,7 @@ test "tpauth: client rejects retry_source_connection_id when no Retry was sent" 
     var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 86 });
     var server = try Connection(16).accept(.{}, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = sim.now_ns;
 
     // Server echoes the correct ODCID but also claims a Retry happened.
@@ -93,7 +93,7 @@ test "tpauth: honest Retry handshake still authenticates (ODCID + RSCID match)" 
         .token_secret = @as([32]u8, @splat(0x5A)),
     }, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = sim.now_ns;
 
     try testing.expect(try sim.runPairHandshake(&client, &server, io));
@@ -106,7 +106,7 @@ test "tpauth: honest Retry handshake still authenticates (ODCID + RSCID match)" 
 /// optionally, a Retry with SCID 0xB2..; the peer transport parameters are then
 /// filled in by each case.
 fn clientWithHandshakeCids(io: std.Io, got_retry: bool) !Connection(16) {
-    var c = try Connection(16).connect(.{}, io);
+    var c = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     const server_scid = @as([8]u8, @splat(0xA1));
     c.peer_initial_scid[0..8].* = server_scid;
     c.peer_initial_scid_len = 8;
