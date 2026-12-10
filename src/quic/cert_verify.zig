@@ -14,7 +14,7 @@
 //!     against iPAddress SANs. The subject CN is never consulted (§6.3).
 //!
 //! `std.crypto.Certificate` does not bounds-check its DER input, so every
-//! certificate is first walked by `derWellFormed` and handed to std inside a
+//! certificate is first checked by `certShapeOk` and handed to std inside a
 //! zero-padded copy: a malformed certificate is `error.BadCertificate`, never a
 //! panic or an out-of-bounds read.
 
@@ -89,7 +89,7 @@ pub fn verifyChain(body: []const u8, trust: *const Bundle, server_name: []const 
 
 /// Add one DER certificate to `bundle` (std only loads bundles from PEM files).
 pub fn addDerToBundle(bundle: *Bundle, gpa: std.mem.Allocator, der: []const u8, now_sec: i64) !void {
-    if (!derWellFormed(der)) return error.BadCertificate;
+    if (!certShapeOk(der)) return error.BadCertificate;
     const start: u32 = @intCast(bundle.bytes.items.len);
     try bundle.bytes.appendSlice(gpa, der);
     try bundle.parseCert(gpa, start, now_sec);
@@ -102,6 +102,15 @@ pub fn loadPemFile(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Bundle
     try bundle.addCertsFromFilePath(gpa, io, std.Io.Clock.real.now(io), std.Io.Dir.cwd(), path);
     if (bundle.map.count() == 0) return error.NoCertificatesInBundle;
     return bundle;
+}
+
+/// A digest of a trust store's anchors (all-zero for none), so session tickets
+/// can be bound to the anchors their server was verified against.
+pub fn trustStoreId(store: ?*const Bundle) [32]u8 {
+    const b = store orelse return @splat(0);
+    var id: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(b.bytes.items, &id, .{});
+    return id;
 }
 
 var system_bundle: Bundle = .empty;
@@ -129,7 +138,7 @@ fn readU24(b: *const [3]u8) usize {
 }
 
 fn parseUntrusted(buf: *[max_cert_len + pad_len]u8, der: []const u8) Error!Certificate.Parsed {
-    if (!derWellFormed(der)) return error.BadCertificate;
+    if (!certShapeOk(der)) return error.BadCertificate;
     @memcpy(buf[0..der.len], der);
     @memset(buf[der.len..][0..pad_len], 0);
     const cert: Certificate = .{ .buffer = buf[0 .. der.len + pad_len], .index = 0 };
@@ -143,11 +152,11 @@ fn parseUntrusted(buf: *[max_cert_len + pad_len]u8, der: []const u8) Error!Certi
     return parsed;
 }
 
-/// An RSA issuer key is DER inside a BIT STRING, which `derWellFormed` does not
+/// An RSA issuer key is DER inside a BIT STRING, which `certShapeOk` does not
 /// descend into; std parses it while checking the subject's signature.
 fn issuerSignatureSane(issuer: Certificate.Parsed) Error!void {
     switch (issuer.pub_key_algo) {
-        .rsaEncryption, .rsassa_pss => if (!derWellFormed(issuer.pubKey())) return error.BadCertificate,
+        .rsaEncryption, .rsassa_pss => if (!rsaPublicKeyOk(issuer.pubKey())) return error.BadCertificate,
         else => {},
     }
 }
@@ -184,28 +193,151 @@ fn readTlv(bytes: []const u8, pos: usize, limit: usize) ?Tlv {
     return .{ .id = id, .start = i, .end = i + len };
 }
 
-/// True when `der` is exactly one TLV whose constructed contents recursively
-/// consist of complete TLVs, none extending past its parent.
-pub fn derWellFormed(der: []const u8) bool {
-    const top = readTlv(der, 0, der.len) orelse return false;
-    if (top.end != der.len) return false;
-    return walk(der, top, 0);
+/// The TLV at `pos` with identifier `id`, inside `bytes[0..limit]`.
+fn expect(bytes: []const u8, pos: usize, limit: usize, id: u8) ?Tlv {
+    const t = readTlv(bytes, pos, limit) orelse return null;
+    return if (t.id == id) t else null;
 }
 
-fn walk(bytes: []const u8, tlv: Tlv, depth: u8) bool {
-    if (tlv.id & 0x20 == 0) {
-        // BIT STRING needs its unused-bits octet (std reads it unconditionally).
-        if (tlv.id == 0x03 and tlv.end == tlv.start) return false;
-        return true;
+/// True when `der` is a certificate whose structure std's
+/// `Certificate.parse` can walk without leaving the buffer.
+///
+/// std navigates by position and does not check tags or lengths, so this
+/// follows the same path and requires, at every element std reads, the
+/// expected identifier with contents inside its parent (and the BIT STRINGs
+/// it reads a leading octet from to be non-empty).
+pub fn certShapeOk(der: []const u8) bool {
+    const cert = expect(der, 0, der.len, 0x30) orelse return false;
+    if (cert.end != der.len) return false;
+    const tbs = expect(der, cert.start, cert.end, 0x30) orelse return false;
+
+    // TBSCertificate
+    var pos = tbs.start;
+    const first = readTlv(der, pos, tbs.end) orelse return false;
+    if (first.id == 0xa0) { // version [0] EXPLICIT INTEGER
+        const v = expect(der, first.start, first.end, 0x02) orelse return false;
+        if (v.end != first.end) return false;
+        pos = first.end;
     }
-    if (depth == 16) return false;
-    var pos = tlv.start;
-    while (pos < tlv.end) {
-        const child = readTlv(bytes, pos, tlv.end) orelse return false;
-        if (!walk(bytes, child, depth + 1)) return false;
-        pos = child.end;
+    const serial = expect(der, pos, tbs.end, 0x02) orelse return false;
+    const tbs_sig = algorithmIdentifier(der, serial.end, tbs.end) orelse return false;
+    const issuer = x509Name(der, tbs_sig.end, tbs.end) orelse return false;
+    const validity = expect(der, issuer.end, tbs.end, 0x30) orelse return false;
+    const not_before = time(der, validity.start, validity.end) orelse return false;
+    const not_after = time(der, not_before.end, validity.end) orelse return false;
+    if (not_after.end != validity.end) return false;
+    const subject = x509Name(der, validity.end, tbs.end) orelse return false;
+    const spki = expect(der, subject.end, tbs.end, 0x30) orelse return false;
+    const spki_alg = algorithmIdentifier(der, spki.start, spki.end) orelse return false;
+    const pub_key = expect(der, spki_alg.end, spki.end, 0x03) orelse return false;
+    if (pub_key.end == pub_key.start or pub_key.end != spki.end) return false;
+
+    // Optional issuerUniqueID [1], subjectUniqueID [2], extensions [3], in order.
+    pos = spki.end;
+    var last_tag: u8 = 0;
+    while (pos < tbs.end) {
+        const f = readTlv(der, pos, tbs.end) orelse return false;
+        const tag = f.id & 0x1f;
+        if (tag <= last_tag or tag > 3) return false;
+        switch (f.id) {
+            0x81, 0x82, 0xa1, 0xa2 => {},
+            0xa3 => if (!extensions(der, f)) return false,
+            else => return false,
+        }
+        last_tag = tag;
+        pos = f.end;
+    }
+
+    // signatureAlgorithm, signatureValue
+    const sig_alg = algorithmIdentifier(der, tbs.end, cert.end) orelse return false;
+    const sig = expect(der, sig_alg.end, cert.end, 0x03) orelse return false;
+    return sig.end > sig.start and sig.end == cert.end;
+}
+
+/// AlgorithmIdentifier ::= SEQUENCE { algorithm OID, parameters ANY OPTIONAL }
+fn algorithmIdentifier(der: []const u8, pos: usize, limit: usize) ?Tlv {
+    const seq = expect(der, pos, limit, 0x30) orelse return null;
+    const oid = expect(der, seq.start, seq.end, 0x06) orelse return null;
+    if (oid.end < seq.end) {
+        const params = readTlv(der, oid.end, seq.end) orelse return null;
+        if (params.end != seq.end) return null;
+    } else if (std.mem.eql(u8, der[oid.start..oid.end], &oid_ec_public_key)) {
+        return null; // std reads the named-curve parameter unconditionally
+    }
+    return seq;
+}
+
+const oid_ec_public_key = [_]u8{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01 };
+
+/// Name ::= SEQUENCE OF SET OF SEQUENCE { type OID, value ANY }
+fn x509Name(der: []const u8, pos: usize, limit: usize) ?Tlv {
+    const seq = expect(der, pos, limit, 0x30) orelse return null;
+    var rpos = seq.start;
+    while (rpos < seq.end) {
+        const rdn = expect(der, rpos, seq.end, 0x31) orelse return null;
+        var apos = rdn.start;
+        while (apos < rdn.end) {
+            const atav = expect(der, apos, rdn.end, 0x30) orelse return null;
+            const ty = expect(der, atav.start, atav.end, 0x06) orelse return null;
+            const val = readTlv(der, ty.end, atav.end) orelse return null;
+            if (val.end != atav.end) return null;
+            apos = atav.end;
+        }
+        rpos = rdn.end;
+    }
+    return seq;
+}
+
+/// UTCTime or GeneralizedTime.
+fn time(der: []const u8, pos: usize, limit: usize) ?Tlv {
+    const t = readTlv(der, pos, limit) orelse return null;
+    return if (t.id == 0x17 or t.id == 0x18) t else null;
+}
+
+/// [3] EXPLICIT SEQUENCE OF Extension, where
+/// Extension ::= SEQUENCE { extnID OID, critical BOOLEAN DEFAULT FALSE, extnValue OCTET STRING }
+fn extensions(der: []const u8, outer: Tlv) bool {
+    const exts = expect(der, outer.start, outer.end, 0x30) orelse return false;
+    if (exts.end != outer.end) return false;
+    var pos = exts.start;
+    while (pos < exts.end) {
+        const ext = expect(der, pos, exts.end, 0x30) orelse return false;
+        const oid = expect(der, ext.start, ext.end, 0x06) orelse return false;
+        var val = readTlv(der, oid.end, ext.end) orelse return false;
+        if (val.id & 0x1f == 0x01) { // std treats any tag number 1 as `critical`
+            if (val.id != 0x01) return false;
+            val = readTlv(der, val.end, ext.end) orelse return false;
+        }
+        if (val.id != 0x04 or val.end != ext.end) return false;
+        if (std.mem.eql(u8, der[oid.start..oid.end], &oid_subject_alt_name) and
+            !generalNames(der[val.start..val.end])) return false;
+        pos = ext.end;
     }
     return true;
+}
+
+const oid_subject_alt_name = [_]u8{ 0x55, 0x1d, 0x11 };
+
+/// GeneralNames ::= SEQUENCE OF GeneralName, filling the extnValue exactly.
+fn generalNames(value: []const u8) bool {
+    const seq = expect(value, 0, value.len, 0x30) orelse return false;
+    if (seq.end != value.len) return false;
+    var pos = seq.start;
+    while (pos < seq.end) {
+        const gn = readTlv(value, pos, seq.end) orelse return false;
+        pos = gn.end;
+    }
+    return true;
+}
+
+/// RSAPublicKey ::= SEQUENCE { modulus INTEGER, publicExponent INTEGER },
+/// exactly as std's `rsa.PublicKey.parseDer` reads it.
+pub fn rsaPublicKeyOk(der: []const u8) bool {
+    const seq = expect(der, 0, der.len, 0x30) orelse return false;
+    if (seq.end != der.len) return false;
+    const modulus = expect(der, seq.start, seq.end, 0x02) orelse return false;
+    const exponent = expect(der, modulus.end, seq.end, 0x02) orelse return false;
+    return exponent.end == seq.end;
 }
 
 /// Find the extnValue (OCTET STRING contents) of extension `oid` in a parsed
@@ -360,7 +492,7 @@ test "cert_verify: SAN matching keeps DNS and IP identities apart" {
 test "cert_verify: malformed DER is rejected before std parses it" {
     const t = std.testing;
     const leaf = @embedFile("testdata/pki/leaf.der");
-    try t.expect(derWellFormed(leaf));
+    try t.expect(certShapeOk(leaf));
     var buf: [max_cert_len + pad_len]u8 = undefined;
     // Every truncation, and a corrupted length byte at every position, fails
     // cleanly: an error, never a panic.
@@ -373,4 +505,199 @@ test "cert_verify: malformed DER is rejected before std parses it" {
         bad[i] = 0xff;
         _ = parseUntrusted(&buf, &bad) catch {};
     }
+}
+
+// ---------------------------------------------------------------------------
+// Structural robustness: certificates std cannot walk safely are rejected
+// ---------------------------------------------------------------------------
+
+const test_pki = struct {
+    const root = @embedFile("testdata/pki/root.der");
+    const inter = @embedFile("testdata/pki/inter.der");
+    const leaf = @embedFile("testdata/pki/leaf.der");
+
+    fn trust(gpa: std.mem.Allocator) !Bundle {
+        var b: Bundle = .empty;
+        errdefer b.deinit(gpa);
+        try addDerToBundle(&b, gpa, root, 0);
+        return b;
+    }
+
+    /// certificate_list body (empty context) for `ders`.
+    fn body(buf: []u8, ders: []const []const u8) []const u8 {
+        var n: usize = 4;
+        for (ders) |d| {
+            buf[n] = @intCast(d.len >> 16);
+            buf[n + 1] = @intCast((d.len >> 8) & 0xff);
+            buf[n + 2] = @intCast(d.len & 0xff);
+            @memcpy(buf[n + 3 ..][0..d.len], d);
+            buf[n + 3 + d.len] = 0;
+            buf[n + 4 + d.len] = 0;
+            n += 5 + d.len;
+        }
+        const list = n - 4;
+        buf[0] = 0;
+        buf[1] = @intCast(list >> 16);
+        buf[2] = @intCast((list >> 8) & 0xff);
+        buf[3] = @intCast(list & 0xff);
+        return buf[0..n];
+    }
+
+    fn now(io: std.Io) i64 {
+        return std.Io.Clock.real.now(io).toSeconds();
+    }
+};
+
+/// Offsets of every constructed element in `der`, plus the GeneralNames
+/// SEQUENCE inside the subjectAltName extension value.
+fn constructedOffsets(der: []const u8, out: *std.ArrayList(usize), gpa: std.mem.Allocator) !void {
+    const Walk = struct {
+        fn go(bytes: []const u8, start: usize, end: usize, list: *std.ArrayList(usize), a: std.mem.Allocator) !void {
+            var pos = start;
+            while (pos < end) {
+                const t = readTlv(bytes, pos, end) orelse return error.TestUnexpectedResult;
+                if (t.id & 0x20 != 0) {
+                    try list.append(a, pos);
+                    try go(bytes, t.start, t.end, list, a);
+                }
+                pos = t.end;
+            }
+        }
+    };
+    try Walk.go(der, 0, der.len, out, gpa);
+    const san_oid = [_]u8{ 0x06, 0x03 } ++ oid_subject_alt_name;
+    const at = std.mem.indexOf(u8, der, &san_oid) orelse return error.TestUnexpectedResult;
+    const val = readTlv(der, at + san_oid.len, der.len) orelse return error.TestUnexpectedResult;
+    try out.append(gpa, val.start);
+}
+
+fn expectRejected(trust: *const Bundle, mutated: []const u8) !void {
+    var buf: [4 * max_cert_len]u8 = undefined;
+    const b = test_pki.body(&buf, &.{ mutated, test_pki.inter });
+    try std.testing.expectError(error.BadCertificate, verifyChain(b, trust, "localhost", test_pki.now(std.testing.io)));
+}
+
+test "cert_verify: the unmodified test chain verifies" {
+    var trust = try test_pki.trust(std.testing.allocator);
+    defer trust.deinit(std.testing.allocator);
+    var buf: [4 * max_cert_len]u8 = undefined;
+    try verifyChain(test_pki.body(&buf, &.{ test_pki.leaf, test_pki.inter }), &trust, "localhost", test_pki.now(std.testing.io));
+}
+
+test "cert_verify: a constructed element relabelled as primitive is rejected, not parsed" {
+    const gpa = std.testing.allocator;
+    var trust = try test_pki.trust(gpa);
+    defer trust.deinit(gpa);
+    var offsets: std.ArrayList(usize) = .empty;
+    defer offsets.deinit(gpa);
+    try constructedOffsets(test_pki.leaf, &offsets, gpa);
+    try std.testing.expect(offsets.items.len > 20);
+    for (offsets.items) |off| {
+        for ([_]u8{ 0x00, 0x10, 0x04 }) |tag| {
+            var m: [test_pki.leaf.len]u8 = test_pki.leaf.*;
+            m[off] = tag;
+            try expectRejected(&trust, &m);
+        }
+    }
+}
+
+test "cert_verify: regression inputs" {
+    const gpa = std.testing.allocator;
+    var trust = try test_pki.trust(gpa);
+    defer trust.deinit(gpa);
+
+    var a: [test_pki.leaf.len]u8 = test_pki.leaf.*;
+    a[0] = 0x00;
+    a[245] = 0x81;
+    a[262] = 0x83;
+    try expectRejected(&trust, &a);
+
+    // Subject Name replaced by an OCTET STRING with the given contents.
+    const leaf = test_pki.leaf;
+    const cert = readTlv(leaf, 0, leaf.len).?;
+    const tbs = readTlv(leaf, cert.start, cert.end).?;
+    var fields: [6]Tlv = undefined;
+    var fstart: [6]usize = undefined;
+    var pos = tbs.start;
+    for (&fields, &fstart) |*f, *st| {
+        st.* = pos;
+        f.* = readTlv(leaf, pos, tbs.end).?;
+        pos = f.end;
+    }
+    const subject_start = fstart[5];
+    const subject_end = fields[5].end;
+    const replacement = [_]u8{ 0x04, 0x06, 0x30, 0x84, 0xff, 0xff, 0xff, 0xff };
+    var tbs_content: [max_cert_len]u8 = undefined;
+    var n: usize = 0;
+    for ([_][]const u8{ leaf[tbs.start..subject_start], &replacement, leaf[subject_end..tbs.end] }) |part| {
+        @memcpy(tbs_content[n..][0..part.len], part);
+        n += part.len;
+    }
+    var tbs_buf: [max_cert_len]u8 = undefined;
+    const new_tbs = encodeTlv(&tbs_buf, 0x30, tbs_content[0..n]);
+    var cert_content: [max_cert_len]u8 = undefined;
+    @memcpy(cert_content[0..new_tbs.len], new_tbs);
+    const rest = leaf[tbs.end..cert.end];
+    @memcpy(cert_content[new_tbs.len..][0..rest.len], rest);
+    var out: [max_cert_len]u8 = undefined;
+    try expectRejected(&trust, encodeTlv(&out, 0x30, cert_content[0 .. new_tbs.len + rest.len]));
+}
+
+fn encodeTlv(buf: []u8, id: u8, content: []const u8) []const u8 {
+    buf[0] = id;
+    var h: usize = 2;
+    if (content.len < 0x80) {
+        buf[1] = @intCast(content.len);
+    } else if (content.len < 0x100) {
+        buf[1] = 0x81;
+        buf[2] = @intCast(content.len);
+        h = 3;
+    } else {
+        buf[1] = 0x82;
+        buf[2] = @intCast(content.len >> 8);
+        buf[3] = @intCast(content.len & 0xff);
+        h = 4;
+    }
+    @memcpy(buf[h..][0..content.len], content);
+    return buf[0 .. h + content.len];
+}
+
+test "cert_verify: bounded fuzz of verifyChain over a mutated leaf never panics" {
+    const gpa = std.testing.allocator;
+    var trust = try test_pki.trust(gpa);
+    defer trust.deinit(gpa);
+    const real_now = test_pki.now(std.testing.io);
+    var prng = std.Random.DefaultPrng.init(0x86_c3_57_0f);
+    const rand = prng.random();
+    const interesting = [_]u8{ 0x00, 0x01, 0x02, 0x03, 0x04, 0x06, 0x10, 0x17, 0x30, 0x31, 0x7f, 0x80, 0x81, 0x82, 0x83, 0x84, 0xa0, 0xa3, 0xff };
+    var offsets: std.ArrayList(usize) = .empty;
+    defer offsets.deinit(gpa);
+    try constructedOffsets(test_pki.leaf, &offsets, gpa);
+    var buf: [4 * max_cert_len]u8 = undefined;
+    var accepted: usize = 0;
+    for (0..50_000) |i| {
+        var m: [test_pki.leaf.len]u8 = test_pki.leaf.*;
+        var len: usize = m.len;
+        const edits = 1 + rand.uintLessThan(usize, 4);
+        for (0..edits) |_| {
+            if (rand.boolean()) {
+                // Structure-aware: retag a constructed element or rewrite the
+                // first octet of its length.
+                const off = offsets.items[rand.uintLessThan(usize, offsets.items.len)];
+                const at = off + rand.uintLessThan(usize, 2);
+                m[at] = interesting[rand.uintLessThan(usize, interesting.len)];
+            } else {
+                const at = rand.uintLessThan(usize, m.len);
+                m[at] = if (rand.boolean()) interesting[rand.uintLessThan(usize, interesting.len)] else rand.int(u8);
+            }
+        }
+        if (rand.uintLessThan(u8, 8) == 0) len = rand.uintLessThan(usize, m.len) + 1;
+        // Mostly an out-of-validity clock, so each iteration stops before the
+        // signature arithmetic; every 64th runs the full path.
+        const now = if (i % 64 == 0) real_now else 0;
+        const b = test_pki.body(&buf, &.{ m[0..len], test_pki.inter });
+        if (verifyChain(b, &trust, "localhost", now)) |_| accepted += 1 else |_| {}
+    }
+    // Only edits that leave the signed bytes intact can still verify.
+    try std.testing.expect(accepted < 50_000 / 64);
 }

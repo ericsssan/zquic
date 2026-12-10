@@ -80,6 +80,10 @@ pub const SessionTicket = struct {
     server_name: [255]u8 = @splat(0),
     server_name_len: u8 = 0,
     verified: bool = false,
+    /// Identity of the trust store `verified` was established under
+    /// (cert_verify.trustStoreId); a client with a different store does not
+    /// resume from the ticket.
+    trust_store_id: [32]u8 = @splat(0),
 };
 
 pub const TlsClient = struct {
@@ -131,6 +135,7 @@ pub const TlsClient = struct {
     ticket_server_name: [255]u8 = @splat(0),
     ticket_server_name_len: u8 = 0,
     ticket_verified: bool = false,
+    ticket_trust_store_id: [32]u8 = @splat(0),
     /// True once this session authenticated the server: its certificate was
     /// verified, or it resumed from a verified ticket. Stamped on tickets it issues.
     session_verified: bool = false,
@@ -794,7 +799,7 @@ pub const TlsClient = struct {
         @memcpy(signed[64 + ctx.len + 1 ..], &th);
 
         // The leaf is untrusted input: bounds-check its DER before std parses it.
-        if (!cert_verify.derWellFormed(self.server_leaf_der[0..self.server_leaf_der_len])) return error.CertVerifyFailed;
+        if (!cert_verify.certShapeOk(self.server_leaf_der[0..self.server_leaf_der_len])) return error.CertVerifyFailed;
         var padded: [4096 + 64]u8 = @splat(0);
         @memcpy(padded[0..self.server_leaf_der_len], self.server_leaf_der[0..self.server_leaf_der_len]);
         const cert = std.crypto.Certificate{ .buffer = padded[0 .. self.server_leaf_der_len + 64], .index = 0 };
@@ -804,12 +809,14 @@ pub const TlsClient = struct {
 
         switch (scheme) {
             0x0403 => { // ecdsa_secp256r1_sha256
+                if (!leafKeyIs(parsed, .{ .X9_62_id_ecPublicKey = .X9_62_prime256v1 })) return error.CertVerifyFailed;
                 const E = std.crypto.sign.ecdsa.EcdsaP256Sha256;
                 const pk = E.PublicKey.fromSec1(pubkey) catch return error.CertVerifyFailed;
                 const s = E.Signature.fromDer(sig) catch return error.CertVerifyFailed;
                 s.verify(signed[0..], pk) catch return error.CertVerifyFailed;
             },
             0x0503 => { // ecdsa_secp384r1_sha384
+                if (!leafKeyIs(parsed, .{ .X9_62_id_ecPublicKey = .secp384r1 })) return error.CertVerifyFailed;
                 const E = std.crypto.sign.ecdsa.EcdsaP384Sha384;
                 const pk = E.PublicKey.fromSec1(pubkey) catch return error.CertVerifyFailed;
                 const s = E.Signature.fromDer(sig) catch return error.CertVerifyFailed;
@@ -821,6 +828,7 @@ pub const TlsClient = struct {
             0x0805 => try verifyRsaPss(std.crypto.hash.sha2.Sha384, parsed, sig, &signed),
             0x0806 => try verifyRsaPss(std.crypto.hash.sha2.Sha512, parsed, sig, &signed),
             0x0807 => { // ed25519
+                if (!leafKeyIs(parsed, .curveEd25519)) return error.CertVerifyFailed;
                 const E = std.crypto.sign.Ed25519;
                 if (pubkey.len != 32 or sig.len != 64) return error.CertVerifyFailed;
                 const pk = E.PublicKey.fromBytes(pubkey[0..32].*) catch return error.CertVerifyFailed;
@@ -831,11 +839,17 @@ pub const TlsClient = struct {
         }
     }
 
+    /// The signature scheme must match the leaf's key type and curve
+    /// (RFC 8446 §4.4.3), not merely accept bytes that happen to decode.
+    fn leafKeyIs(leaf: std.crypto.Certificate.Parsed, want: std.crypto.Certificate.Parsed.PubKeyAlgo) bool {
+        return std.meta.eql(leaf.pub_key_algo, want);
+    }
+
     fn verifyRsaPss(comptime Hash: type, leaf: std.crypto.Certificate.Parsed, sig: []const u8, msg: []const u8) error{CertVerifyFailed}!void {
         const rsa = std.crypto.Certificate.rsa;
         if (leaf.pub_key_algo != .rsaEncryption) return error.CertVerifyFailed;
         const pub_der = leaf.pubKey();
-        if (!cert_verify.derWellFormed(pub_der)) return error.CertVerifyFailed;
+        if (!cert_verify.rsaPublicKeyOk(pub_der)) return error.CertVerifyFailed;
         const parts = rsa.PublicKey.parseDer(pub_der) catch return error.CertVerifyFailed;
         if (sig.len != parts.modulus.len) return error.CertVerifyFailed;
         switch (parts.modulus.len) {
@@ -1013,7 +1027,10 @@ pub const TlsClient = struct {
     fn ticketUsable(self: *const TlsClient) bool {
         const name = self.ticket_server_name[0..self.ticket_server_name_len];
         if (!std.ascii.eqlIgnoreCase(name, self.serverName())) return false;
-        return !self.verify_peer or self.ticket_verified;
+        if (!self.verify_peer) return true;
+        // Verified under the same trust anchors this client would use now.
+        const id = cert_verify.trustStoreId(self.trust_store);
+        return self.ticket_verified and std.mem.eql(u8, &id, &self.ticket_trust_store_id);
     }
 
     /// Forget a ticket that must not be offered, so it can neither be used nor
@@ -1035,6 +1052,7 @@ pub const TlsClient = struct {
             .server_name = self.server_name,
             .server_name_len = self.server_name_len,
             .verified = self.session_verified,
+            .trust_store_id = cert_verify.trustStoreId(self.trust_store),
             .identity = self.ticket_identity,
             .identity_len = self.ticket_identity_len,
             .psk = self.ticket_psk,
@@ -1055,6 +1073,7 @@ pub const TlsClient = struct {
         self.ticket_server_name = ticket.server_name;
         self.ticket_server_name_len = ticket.server_name_len;
         self.ticket_verified = ticket.verified;
+        self.ticket_trust_store_id = ticket.trust_store_id;
         self.has_ticket = true;
         self.offer_ticket = true;
     }
@@ -1721,5 +1740,57 @@ test "tls_client #86: a ticket is only offered to the server name it was issued 
             _ = try handshakeWithPki(&c3, io);
         }
         try std.testing.expect(!c3.psk_accepted);
+    }
+}
+
+test "tls_client #86: a ticket verified under one trust store is not used under another" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var c1 = try ticketClient(io, true, "localhost");
+    const ticket = try handshakeWithPki(&c1, io);
+    try std.testing.expect(ticket.verified);
+
+    // Store B trusts only an unrelated root: no resumption, and the full
+    // handshake cannot verify the server.
+    var only_other: cert_verify.Bundle = .empty;
+    defer only_other.deinit(gpa);
+    try cert_verify.addDerToBundle(&only_other, gpa, @embedFile("testdata/pki/other_root.der"), 0);
+    var c2 = try ticketClient(io, true, "localhost");
+    c2.trust_store = &only_other;
+    c2.setTicket(ticket);
+    try std.testing.expectError(error.UnknownCa, handshakeWithPki(&c2, io));
+    try std.testing.expect(!c2.psk_accepted);
+
+    // Store C also trusts the server's root but is a different store: the
+    // ticket is not reused, and a full verified handshake succeeds.
+    var both: cert_verify.Bundle = .empty;
+    defer both.deinit(gpa);
+    try cert_verify.addDerToBundle(&both, gpa, test_pki.root, 0);
+    try cert_verify.addDerToBundle(&both, gpa, @embedFile("testdata/pki/other_root.der"), 0);
+    var c3 = try ticketClient(io, true, "localhost");
+    c3.trust_store = &both;
+    c3.setTicket(ticket);
+    _ = try handshakeWithPki(&c3, io);
+    try std.testing.expect(!c3.psk_accepted);
+    try std.testing.expect(c3.cert_verified);
+
+    // The same store resumes.
+    var c4 = try ticketClient(io, true, "localhost");
+    c4.setTicket(ticket);
+    _ = try handshakeWithPki(&c4, io);
+    try std.testing.expect(c4.psk_accepted);
+}
+
+test "tls_client #86: CertificateVerify scheme must match the leaf key type" {
+    // A P-256 leaf with a CertificateVerify claiming Ed25519 or P-384.
+    var f: TestFlight = undefined;
+    try f.init(std.testing.io, true);
+    var buf: [8192]u8 = undefined;
+    _ = try f.client.processHandshakeMessages(concat(&buf, &.{ f.ee, f.cert }));
+    for ([_]u16{ 0x0807, 0x0503 }) |scheme| {
+        var cv: [4 + 64]u8 = @splat(0);
+        std.mem.writeInt(u16, cv[0..2], scheme, .big);
+        std.mem.writeInt(u16, cv[2..4], 64, .big);
+        try std.testing.expectError(error.CertVerifyFailed, f.client.verifyCertVerify(&cv));
     }
 }
