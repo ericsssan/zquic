@@ -988,6 +988,68 @@ test "retry: a Retry after the server's first Initial is discarded" {
     try testing.expectEqualSlices(u8, odcid, client.first_initial_dcid[0..client.first_initial_dcid_len]);
 }
 
+test "retry: a Retry whose SCID equals the original DCID is discarded" {
+    const testing = std.testing;
+    const io = std.testing.io;
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
+    var out: [2048]u8 = undefined;
+    _ = client.send(&out, 0);
+    try testing.expectEqual(@as(usize, cid_mod.len), client.first_initial_dcid_len);
+    var odcid: ConnectionId = undefined;
+    @memcpy(&odcid.bytes, client.first_initial_dcid[0..cid_mod.len]);
+    const src: SocketAddr = .{ .v4 = .{ .addr = [4]u8{ 127, 0, 0, 1 }, .port = 4433 } };
+
+    // RFC 9000 §17.2.5.1: authentic tag, but the server "chose" the client's DCID.
+    var buf: [256]u8 = undefined;
+    const n = packet.encodeRetry(&buf, &client.local_cid.bytes, odcid, "token-e", &odcid.bytes, packet.QUIC_VERSION_1);
+    try client.receive(buf[0..n], src, 1, 0, io);
+    try testing.expect(!client.client_got_retry);
+    try testing.expect(client.retry_token_len == 0);
+
+    // A later Retry with a fresh SCID is still accepted.
+    try client.receive(retryFor(&buf, &client, 0xe1, "token-f", &odcid.bytes, false), src, 2, 0, io);
+    try testing.expect(client.client_got_retry);
+    try testing.expectEqualSlices(u8, "token-f", client.retry_token[0..client.retry_token_len]);
+}
+
+test "retry: 200- and 512-byte tokens are echoed whole; a longer one is discarded" {
+    const testing = std.testing;
+    const io = std.testing.io;
+    const src: SocketAddr = .{ .v4 = .{ .addr = [4]u8{ 127, 0, 0, 1 }, .port = 4433 } };
+    var buf: [1024]u8 = undefined;
+    var out: [2048]u8 = undefined;
+
+    // Longer than the client can store: discarded, not truncated.
+    {
+        var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
+        _ = client.send(&out, 0);
+        const odcid = client.first_initial_dcid[0..client.first_initial_dcid_len];
+        const long_token: [conn_mod.MAX_RETRY_TOKEN_LEN + 1]u8 = @splat(0x5a);
+        try client.receive(retryFor(&buf, &client, 0xf1, &long_token, odcid, false), src, 1, 0, io);
+        try testing.expect(!client.client_got_retry);
+        try testing.expect(client.retry_token_len == 0);
+    }
+
+    // 200 bytes, and the longest storable: stored and carried whole in the
+    // next Initial, which still fits in one datagram.
+    inline for (.{ 200, conn_mod.MAX_RETRY_TOKEN_LEN }) |len| {
+        var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
+        _ = client.send(&out, 0);
+        const odcid = client.first_initial_dcid[0..client.first_initial_dcid_len];
+        var token: [len]u8 = undefined;
+        for (&token, 0..) |*b, i| b.* = @truncate(i);
+        try client.receive(retryFor(&buf, &client, 0xf2, &token, odcid, false), src, 2, 0, io);
+        try testing.expect(client.client_got_retry);
+        try testing.expectEqualSlices(u8, &token, client.retry_token[0..client.retry_token_len]);
+
+        const n = client.send(&out, 3);
+        try testing.expect(n >= 1200);
+        const parsed = try packet.parseLongHeader(out[0..n]);
+        try testing.expect(parsed.header.packet_type == .initial);
+        try testing.expectEqualSlices(u8, &token, parsed.header.token);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // ECN integration tests (RFC 9000 §12.1, RFC 9002 §B.1)
 // ---------------------------------------------------------------------------

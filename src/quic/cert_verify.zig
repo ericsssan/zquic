@@ -106,8 +106,18 @@ pub fn loadPemFile(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Bundle
 
 /// A digest of a trust store's anchors (all-zero for none), so session tickets
 /// can be bound to the anchors their server was verified against.
+///
+/// The system store is hashed once, when it is loaded, since it is never
+/// changed after that. Any other store is hashed on each call: std's Bundle
+/// can be changed in place by its owner, and a stale digest would let a
+/// ticket outlive the anchors it was verified under.
 pub fn trustStoreId(store: ?*const Bundle) [32]u8 {
     const b = store orelse return @splat(0);
+    if (b == &system_bundle and system_id_ready.load(.acquire)) return system_id;
+    return hashStore(b);
+}
+
+fn hashStore(b: *const Bundle) [32]u8 {
     var id: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(b.bytes.items, &id, .{});
     return id;
@@ -116,6 +126,8 @@ pub fn trustStoreId(store: ?*const Bundle) [32]u8 {
 var system_bundle: Bundle = .empty;
 var system_loaded: bool = false;
 var system_mutex: std.Io.Mutex = .init;
+var system_id: [32]u8 = @splat(0);
+var system_id_ready: std.atomic.Value(bool) = .init(false);
 
 /// The operating system's trust store, loaded once per process with
 /// `Bundle.rescan` and kept for the process lifetime.
@@ -124,6 +136,8 @@ pub fn systemTrustStore(io: std.Io) !*const Bundle {
     defer system_mutex.unlock(io);
     if (!system_loaded) {
         try system_bundle.rescan(std.heap.page_allocator, io, std.Io.Clock.real.now(io));
+        system_id = hashStore(&system_bundle);
+        system_id_ready.store(true, .release);
         system_loaded = true;
     }
     return &system_bundle;

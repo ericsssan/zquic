@@ -143,6 +143,9 @@ pub const TlsClient = struct {
     /// `session_verified` was set, so a ticket names the anchors the server was
     /// actually verified under, even if the store changes before getTicket.
     session_trust_store_id: [32]u8 = @splat(0),
+    /// Trust store digest taken when the Certificate chain was verified; copied
+    /// to `session_trust_store_id` once CertificateVerify succeeds.
+    chain_trust_store_id: [32]u8 = @splat(0),
     /// Stored ticket to offer in the next ClientHello (set externally).
     /// When set, buildClientHello includes pre_shared_key extension.
     offer_ticket: bool = false,
@@ -684,6 +687,9 @@ pub const TlsClient = struct {
                     if (self.verify_peer) {
                         const trust = self.trust_store orelse return error.UnknownCa;
                         try cert_verify.verifyChain(body, trust, self.serverName(), self.now_sec);
+                        // Record the anchors the chain was verified under now:
+                        // the store may change before CertificateVerify arrives.
+                        self.chain_trust_store_id = cert_verify.trustStoreId(trust);
                     }
                     self.hs_expect = .certificate_verify;
                 },
@@ -695,7 +701,7 @@ pub const TlsClient = struct {
                         try self.verifyCertVerify(body);
                         self.cert_verified = true;
                         self.session_verified = true;
-                        self.session_trust_store_id = cert_verify.trustStoreId(self.trust_store);
+                        self.session_trust_store_id = self.chain_trust_store_id;
                     }
                     self.hs_expect = .finished;
                 },
@@ -1813,6 +1819,56 @@ test "tls_client: a ticket names the trust store the server was verified under" 
     const resumed = try handshakeWithPki(&c2, io);
     try std.testing.expect(c2.psk_accepted);
     try std.testing.expectEqualSlices(u8, &verified_under, &resumed.trust_store_id);
+}
+
+test "tls_client: a store swapped between Certificate and CertificateVerify is not named in the ticket" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var verified_store: cert_verify.Bundle = .empty;
+    defer verified_store.deinit(gpa);
+    try cert_verify.addDerToBundle(&verified_store, gpa, test_pki.root, 0);
+    var other_store: cert_verify.Bundle = .empty;
+    defer other_store.deinit(gpa);
+    try cert_verify.addDerToBundle(&other_store, gpa, @embedFile("testdata/pki/other_root.der"), 0);
+
+    // Session 1: the flight arrives split after Certificate, and the store is
+    // swapped before CertificateVerify.
+    var c1 = try ticketClient(io, true, "localhost");
+    c1.trust_store = &verified_store;
+    var ch_buf: [1024]u8 = undefined;
+    const ch_len = c1.buildClientHello(&ch_buf);
+    var s = try pkiTicketServer(io);
+    var out: [8192]u8 = undefined;
+    const n = try s.processCrypto(ch_buf[0..ch_len], &out, io);
+    const sh_len = 4 + readU24(out[1..4]);
+    try c1.processServerHello(out[0..sh_len]);
+    const hs = out[sh_len..n];
+    const ee_len = 4 + readU24(hs[1..4]);
+    try std.testing.expectEqual(HS_CERTIFICATE, hs[ee_len]);
+    const split = ee_len + 4 + readU24(hs[ee_len + 1 ..][0..3]);
+    try std.testing.expectEqual(split, try c1.processHandshakeMessages(hs[0..split]));
+    try std.testing.expect(c1.hs_expect == .certificate_verify);
+    c1.trust_store = &other_store;
+    _ = try c1.processHandshakeMessages(hs[split..]);
+    try std.testing.expect(c1.state == .established);
+    var fin_buf: [36]u8 = undefined;
+    _ = c1.buildClientFinished(&fin_buf);
+    var scratch: [8192]u8 = undefined;
+    _ = try s.processCrypto(&fin_buf, &scratch, io);
+    var nst: [512]u8 = undefined;
+    const nst_len = s.buildNewSessionTicket(&nst);
+    c1.processPostHandshake(nst[0..nst_len]);
+    const ticket = c1.getTicket() orelse return error.NoTicket;
+    const verified_id = cert_verify.trustStoreId(&verified_store);
+    try std.testing.expectEqualSlices(u8, &verified_id, &ticket.trust_store_id);
+
+    // Session 2 under the swapped-in store: the server was never verified
+    // under it, so the ticket is not used and the full handshake fails.
+    var c2 = try ticketClient(io, true, "localhost");
+    c2.trust_store = &other_store;
+    c2.setTicket(ticket);
+    try std.testing.expectError(error.UnknownCa, handshakeWithPki(&c2, io));
+    try std.testing.expect(!c2.psk_accepted);
 }
 
 test "tls_client #86: CertificateVerify scheme must match the leaf key type" {

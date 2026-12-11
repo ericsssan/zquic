@@ -146,6 +146,8 @@ pub const ConnectionHot = struct {
 
 pub const MAX_PACKET_SIZE = 1500; // Maximum received packet size (standard MTU)
 pub const MAX_SEND_PACKET_SIZE = 1452; // Maximum packet size for sending (UDP datagram limit)
+/// Longest Retry token a client stores and echoes; a longer one is discarded.
+pub const MAX_RETRY_TOKEN_LEN = 512;
 pub const SEND_QUEUE_DEPTH: usize = build_options.send_queue_depth;
 comptime {
     if (SEND_QUEUE_DEPTH < 1 or (SEND_QUEUE_DEPTH & (SEND_QUEUE_DEPTH - 1)) != 0)
@@ -541,8 +543,9 @@ pub fn Connection(comptime max_streams: usize) type {
 
         /// Retry token received from server (client-mode only, RFC 9000 §17.2.5).
         /// Included in subsequent Initial packets after receiving a Retry.
-        retry_token: [128]u8 = @as([128]u8, @splat(0)),
-        retry_token_len: u8 = 0,
+        /// Token from an accepted Retry, echoed in every later Initial.
+        retry_token: [MAX_RETRY_TOKEN_LEN]u8 = @as([MAX_RETRY_TOKEN_LEN]u8, @splat(0)),
+        retry_token_len: u16 = 0,
         /// Set after the client successfully processes a Version Negotiation packet.
         /// Prevents infinite VN loops: once a version switch occurs, any subsequent
         /// VN is ignored.
@@ -3479,13 +3482,13 @@ pub fn Connection(comptime max_streams: usize) type {
 
         pub fn drainPendingCryptoRetx(self: *Self) void {
             if (self.crypto_pending_retx_count == 0) return;
-            const max_chunk = MAX_SEND_PACKET_SIZE - 100;
             var remaining: u8 = 0;
             for (self.crypto_pending_retx[0..self.crypto_pending_retx_count]) |p| {
                 const epoch = p.epoch;
                 // Only retransmit Initial (0) and Handshake (1) CRYPTO.
                 // Epoch 2 CRYPTO (e.g. NewSessionTicket) is not saved for retransmission.
                 if (epoch >= 2) continue;
+                const max_chunk = MAX_SEND_PACKET_SIZE - self.cryptoOverhead(epoch);
                 const data_len = self.crypto_send_saved_len[epoch];
                 const offset = p.offset;
                 const len = p.len;
@@ -4007,6 +4010,12 @@ pub fn Connection(comptime max_streams: usize) type {
 
         /// Encrypt and enqueue up to one packet worth of CRYPTO data in `epoch`
         /// (0 = Initial, 1 = Handshake).  Returns the number of data bytes consumed.
+        /// Bytes reserved per CRYPTO packet for header, frame header and AEAD
+        /// tag: 100, plus the Retry token a client's Initial echoes.
+        fn cryptoOverhead(self: *const Self, epoch: u8) usize {
+            return 100 + if (epoch == 0) @as(usize, self.retry_token_len) else 0;
+        }
+
         fn sendCryptoChunk(self: *Self, data: []const u8, epoch: u8) !usize {
             // Per-packet data limit: MAX_SEND_PACKET_SIZE minus overhead.
             // Header worst case: 1 (first) + 4 (version) + 1 (DCID len) + 20 (DCID max) +
@@ -4015,8 +4024,9 @@ pub fn Connection(comptime max_streams: usize) type {
             // CRYPTO frame: 1 (type) + varint(offset, 1-8B) + varint(length, 1-2B) = 3-11B
             // AEAD tag: 16B
             // Worst case total: 67 + 11 + 16 = 94B
-            // Safe margin: 100B to account for all variabilities
-            const OVERHEAD = 100;
+            // Safe margin: 100B to account for all variabilities, plus any
+            // Retry token an Initial carries.
+            const OVERHEAD = self.cryptoOverhead(epoch);
 
             // When amplification-limited, cap packet size to remaining budget so we
             // can still send partial chunks instead of failing entirely.  This is
@@ -4146,7 +4156,7 @@ pub fn Connection(comptime max_streams: usize) type {
             if (data_len == 0) return;
             const data = self.crypto_send_saved[epoch][0..data_len];
 
-            const OVERHEAD = 100;
+            const OVERHEAD = self.cryptoOverhead(epoch);
             // Budget-aware chunk sizing: cap to remaining amplification budget
             // so partial CRYPTO can be sent even when budget is tight.
             // Without this, a 754-byte cert chain retransmit silently fails when
@@ -4376,16 +4386,21 @@ pub fn Connection(comptime max_streams: usize) type {
             const token = data[token_start..token_end];
             // RFC 9000 §17.2.5.2: a Retry with an empty token MUST be discarded.
             if (token.len == 0) return;
+            // A token too long to echo whole is discarded, not truncated: a cut
+            // token fails the server's validation and stalls the handshake.
+            if (token.len > self.retry_token.len) return;
             const tag: *const [16]u8 = data[token_end..][0..16];
 
             // Verify Retry Integrity Tag against original DCID.
             const odcid = self.first_initial_dcid[0..self.first_initial_dcid_len];
             if (!packet.verifyRetryIntegrity(data[0..token_end], odcid, tag, ver)) return;
 
-            // Store Retry token (capped at 128 bytes).
-            const store_len = @min(token.len, @as(usize, 128));
-            @memcpy(self.retry_token[0..store_len], token[0..store_len]);
-            self.retry_token_len = @intCast(store_len);
+            // RFC 9000 §17.2.5.1: a Retry whose SCID equals the DCID the client
+            // chose must be discarded.
+            if (std.mem.eql(u8, scid, odcid)) return;
+
+            @memcpy(self.retry_token[0..token.len], token);
+            self.retry_token_len = @intCast(token.len);
 
             // Update DCID to Retry's SCID.
             const new_len = raw_scid_len;
@@ -4663,7 +4678,7 @@ pub fn Connection(comptime max_streams: usize) type {
             };
             // RFC 9000 §14.1: a client's Initial-carrying datagram is padded to 1200.
             if (!use_hs and !self.config.is_server) {
-                const target: usize = 1200 - 100;
+                const target: usize = 1200 - self.cryptoOverhead(0);
                 if (fpos < target) {
                     @memset(self.pkt_scratch[fpos..target], 0); // PADDING frames
                     fpos = target;
