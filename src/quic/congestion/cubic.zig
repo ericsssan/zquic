@@ -16,6 +16,12 @@ const INITIAL_CWND = common.INITIAL_CWND;
 /// Without this scaling, K is MSS× too large and CUBIC degenerates to AIMD.
 const C: f64 = 0.4 * @as(f64, @floatFromInt(MSS));
 const BETA_CUBIC: f64 = 0.7;
+/// Minimum congestion window (RFC 9002 §7.2 kMinimumWindow).  The RFC
+/// RECOMMENDS 2 × max_datagram_size; we use 8 × MSS (34620e2) so a sender at
+/// 100 ms RTT under heavy loss still moves ~96 KB/s.  Both the per-loss floor
+/// and the persistent-congestion collapse use this one value, so the next
+/// congestion event after persistent congestion never raises cwnd.
+pub const MIN_CWND: u64 = 8 * MSS;
 
 pub const Cubic = struct {
     /// Congestion window in bytes.
@@ -72,10 +78,21 @@ pub const Cubic = struct {
 
     /// Called when an ACK is received with a delivery rate sample.
     /// CUBIC uses only bytes_acked and rtt_ns from the sample.
-    pub fn onAckReceived(self: *Cubic, sample: DeliveryRateSample, now_ns: i64) void {
+    /// `largest_acked_sent_ns` — send time of the largest packet newly
+    ///   acknowledged by this ACK, or null if unknown.  Packet numbers (and so
+    ///   send times) are monotonic, so if the largest was sent before recovery
+    ///   started, every packet this ACK acknowledges was too.
+    pub fn onAckReceived(self: *Cubic, sample: DeliveryRateSample, largest_acked_sent_ns: ?i64, now_ns: i64) void {
         const bytes_acked = sample.bytes_acked;
         const rtt_ns = sample.rtt_ns;
-        if (self.cwnd < self.ssthresh) {
+        // RFC 9002 §7.3.2 / Appendix B.5 (OnPacketAcked): do not increase cwnd
+        // while in recovery, i.e. for ACKs of packets sent at or before the
+        // start of the current recovery period.  Recovery ends once a packet
+        // sent after it started is acknowledged.
+        const in_recovery = if (largest_acked_sent_ns) |s| self.inRecovery(s) else false;
+        if (in_recovery) {
+            // No window growth; still refresh the pacing rate below.
+        } else if (self.cwnd < self.ssthresh) {
             // Slow start: double cwnd per RTT (exponential growth).
             self.cwnd += bytes_acked;
         } else {
@@ -93,9 +110,9 @@ pub const Cubic = struct {
     }
 
     /// Called when persistent congestion is detected (RFC 9002 §6.1.2).
-    /// Collapses cwnd to the minimum (2 × MSS) and resets the CUBIC epoch.
+    /// Collapses cwnd to the minimum (MIN_CWND) and resets the CUBIC epoch.
     pub fn onPersistentCongestion(self: *Cubic) void {
-        self.cwnd = 2 * MSS;
+        self.cwnd = MIN_CWND;
         self.ssthresh = self.cwnd;
         self.epoch_start_ns = null;
         self.cwnd_remainder = 0;
@@ -142,7 +159,6 @@ pub const Cubic = struct {
             if (self.inRecovery(s)) return;
         }
         self.recovery_start_ns = now_ns;
-        const MIN_CWND: u64 = 8 * MSS;
         self.w_max = @floatFromInt(self.cwnd);
         self.cwnd = @intFromFloat(@as(f64, @floatFromInt(self.cwnd)) * BETA_CUBIC);
         if (self.cwnd < MIN_CWND) {
@@ -241,7 +257,7 @@ test "cubic: slow start doubles" {
     const testing = std.testing;
     var c = Cubic.init();
     const initial = c.cwnd;
-    c.onAckReceived(.{ .bytes_acked = initial, .rtt_ns = 10_000_000 }, 0);
+    c.onAckReceived(.{ .bytes_acked = initial, .rtt_ns = 10_000_000 }, null, 0);
     try testing.expect(c.cwnd >= initial);
 }
 
@@ -266,7 +282,7 @@ test "cubic: cwnd grows after loss" {
     var t: i64 = 100_000_000;
     var i: usize = 0;
     while (i < 10) : (i += 1) {
-        c.onAckReceived(.{ .bytes_acked = MSS, .rtt_ns = rtt_ns }, t);
+        c.onAckReceived(.{ .bytes_acked = MSS, .rtt_ns = rtt_ns }, null, t);
         t += @intCast(rtt_ns);
     }
     try testing.expect(c.cwnd >= after_loss);
@@ -284,7 +300,7 @@ test "cubic: onAckReceived with zero bytes is a no-op" {
     const testing = std.testing;
     var c = Cubic.init();
     const before = c.cwnd;
-    c.onAckReceived(.{ .bytes_acked = 0, .rtt_ns = 50_000_000 }, 1_000_000_000);
+    c.onAckReceived(.{ .bytes_acked = 0, .rtt_ns = 50_000_000 }, null, 1_000_000_000);
     try testing.expectEqual(before, c.cwnd);
 }
 
@@ -293,9 +309,9 @@ test "cubic: slow start adds bytes_acked directly to cwnd" {
     var c = Cubic.init();
     // ssthresh = maxInt(u64) by default — we are in slow start
     const initial = c.cwnd;
-    c.onAckReceived(.{ .bytes_acked = MSS, .rtt_ns = 50_000_000 }, 1_000_000_000);
+    c.onAckReceived(.{ .bytes_acked = MSS, .rtt_ns = 50_000_000 }, null, 1_000_000_000);
     try testing.expectEqual(initial + MSS, c.cwnd);
-    c.onAckReceived(.{ .bytes_acked = 2 * MSS, .rtt_ns = 50_000_000 }, 1_050_000_000);
+    c.onAckReceived(.{ .bytes_acked = 2 * MSS, .rtt_ns = 50_000_000 }, null, 1_050_000_000);
     try testing.expectEqual(initial + 3 * MSS, c.cwnd);
 }
 
@@ -308,7 +324,7 @@ test "cubic: epoch_start_ns null sentinel prevents spurious reset at clock=0" {
     const cwnd_after_loss = c.cwnd;
 
     // ACK at t=1ms: epoch should NOT reinitialize (epoch_start_ns is Some(0), not null)
-    c.onAckReceived(.{ .bytes_acked = MSS, .rtt_ns = 50_000_000 }, 1_000_000); // 1ms later
+    c.onAckReceived(.{ .bytes_acked = MSS, .rtt_ns = 50_000_000 }, null, 1_000_000); // 1ms later
     // cwnd must be >= post-loss cwnd (no spurious reset)
     try testing.expect(c.cwnd >= cwnd_after_loss);
     // epoch_start_ns must still be Some(0), not changed
@@ -330,7 +346,7 @@ test "cubic: w_est accumulates across ACKs in CUBIC phase" {
     c.cwnd_at_epoch = @floatFromInt(c.cwnd);
     c.w_est = @as(f64, @floatFromInt(c.cwnd)) + 1000.0; // w_est > w_cubic initially
 
-    c.onAckReceived(.{ .bytes_acked = MSS, .rtt_ns = 50_000_000 }, 100_000_000);
+    c.onAckReceived(.{ .bytes_acked = MSS, .rtt_ns = 50_000_000 }, null, 100_000_000);
     try testing.expect(c.w_est > w_est_after_loss);
 }
 
@@ -341,7 +357,7 @@ test "cubic: non-monotonic clock (negative t_ns) is a no-op" {
     c.onPacketLost(0, null, 1_000_000_000);
     const cwnd_before = c.cwnd;
 
-    c.onAckReceived(.{ .bytes_acked = MSS, .rtt_ns = 50_000_000 }, 500_000_000);
+    c.onAckReceived(.{ .bytes_acked = MSS, .rtt_ns = 50_000_000 }, null, 500_000_000);
     try testing.expectEqual(cwnd_before, c.cwnd);
 }
 
@@ -361,7 +377,6 @@ test "cubic: single loss event reduces cwnd by exactly BETA_CUBIC" {
     c.onPacketLost(0, null, 1_000_000_000);
     // Expected: floor(120000 * 0.7) = 84000, but minimum is 8*MSS
     const expected: u64 = @intFromFloat(@as(f64, @floatFromInt(before)) * BETA_CUBIC);
-    const MIN_CWND: u64 = 8 * MSS;
     try testing.expectEqual(@max(expected, MIN_CWND), c.cwnd);
 }
 
@@ -380,7 +395,7 @@ test "cubic: large window growth does not stall" {
     const initial = c.cwnd;
     var i: u32 = 0;
     while (i < 100) : (i += 1) {
-        c.onAckReceived(.{ .bytes_acked = MSS, .rtt_ns = 100_000_000 }, 10_000_000_000);
+        c.onAckReceived(.{ .bytes_acked = MSS, .rtt_ns = 100_000_000 }, null, 10_000_000_000);
     }
     try testing.expect(c.cwnd > initial + 100);
 }
@@ -392,15 +407,15 @@ test "cubic: initial ssthresh is max (slow start from scratch)" {
     try std.testing.expect(c.cwnd < c.ssthresh);
 }
 
-test "cubic: onPersistentCongestion resets cwnd to 2*MSS" {
+test "cubic: onPersistentCongestion resets cwnd to MIN_CWND" {
     const testing = std.testing;
     var c = Cubic.init();
     c.cwnd = 100 * MSS;
     c.ssthresh = 50 * MSS;
     c.epoch_start_ns = 1_000_000_000;
     c.onPersistentCongestion();
-    try testing.expectEqual(@as(u64, 2 * MSS), c.cwnd);
-    try testing.expectEqual(@as(u64, 2 * MSS), c.ssthresh);
+    try testing.expectEqual(MIN_CWND, c.cwnd);
+    try testing.expectEqual(MIN_CWND, c.ssthresh);
     try testing.expectEqual(@as(?i64, null), c.epoch_start_ns);
 }
 
@@ -430,7 +445,7 @@ test "cubic: cwnd_remainder uses saturating arithmetic on extreme target" {
     c.epoch_start_ns = 0;
     c.cwnd_at_epoch = @floatFromInt(c.cwnd);
 
-    c.onAckReceived(.{ .bytes_acked = 1, .rtt_ns = 10_000_000 }, 400_000 * 1_000_000_000);
+    c.onAckReceived(.{ .bytes_acked = 1, .rtt_ns = 10_000_000 }, null, 400_000 * 1_000_000_000);
 
     try testing.expect(c.cwnd >= MSS);
     try testing.expect(c.cwnd > MSS);
@@ -487,8 +502,52 @@ test "cubic: persistent congestion ends the recovery period" {
     c.onPacketLost(MSS, 900_000_000, 1_000_000_000);
     c.onPersistentCongestion();
     try testing.expectEqual(@as(?i64, null), c.recovery_start_ns);
-    // The next loss — even of an old packet — reacts again from the minimum window.
-    c.cwnd = 20 * MSS;
+    try testing.expectEqual(MIN_CWND, c.cwnd);
+    // The next loss — even of an old packet — is a fresh congestion event: it
+    // starts a new recovery period.  cwnd is already at the minimum window, so
+    // the floor holds it there (the floors agree, so it is not raised either).
     c.onPacketLost(MSS, 900_000_000, 1_100_000_000);
-    try testing.expect(c.cwnd < 20 * MSS);
+    try testing.expectEqual(@as(?i64, 1_100_000_000), c.recovery_start_ns);
+    try testing.expectEqual(MIN_CWND, c.cwnd);
+    try testing.expectEqual(MIN_CWND, c.ssthresh);
+}
+
+test "cubic: no cwnd growth while in recovery (RFC 9002 §7.3.2, B.5)" {
+    const testing = std.testing;
+    const rtt_ns: u64 = 50_000_000;
+
+    // Both phases: congestion avoidance (cwnd >= ssthresh after the cut) and
+    // slow start (ssthresh raised artificially) must hold cwnd during recovery.
+    for ([_]bool{ false, true }) |slow_start| {
+        var c = Cubic.init();
+        c.cwnd = 40 * MSS;
+        const t_loss: i64 = 2_000_000_000;
+        c.onPacketLost(MSS, t_loss - 50_000_000, t_loss);
+        if (slow_start) c.ssthresh = std.math.maxInt(u64);
+        const after_cut = c.cwnd;
+
+        // ACKs for packets sent before (or exactly at) recovery start: no growth,
+        // even long after the epoch began when W_cubic would be far above cwnd.
+        var t: i64 = t_loss;
+        var sent: i64 = t_loss - 40_000_000;
+        while (sent <= t_loss) : (sent += 10_000_000) {
+            t += 1_000_000_000;
+            c.onAckReceived(.{ .bytes_acked = 4 * MSS, .rtt_ns = rtt_ns }, sent, t);
+            try testing.expectEqual(after_cut, c.cwnd);
+        }
+        // The pacing rate is still refreshed during recovery.
+        try testing.expect(c.pacing.rate > 0);
+
+        // The first ACK for a packet sent after recovery started ends recovery:
+        // cwnd grows again.
+        t += 1_000_000_000;
+        c.onAckReceived(.{ .bytes_acked = 4 * MSS, .rtt_ns = rtt_ns }, t_loss + 1, t);
+        try testing.expect(c.cwnd > after_cut);
+
+        // Unknown send time is never treated as in-recovery.
+        const before_unknown = c.cwnd;
+        t += 1_000_000_000;
+        c.onAckReceived(.{ .bytes_acked = 4 * MSS, .rtt_ns = rtt_ns }, null, t);
+        try testing.expect(c.cwnd > before_unknown);
+    }
 }

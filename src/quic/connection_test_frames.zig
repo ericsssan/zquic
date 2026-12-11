@@ -59,10 +59,10 @@ test "connection: tick clears shouldSendMaxStreamData after stream read" {
 // New tests — persistent congestion in connection (Step 7)
 // ---------------------------------------------------------------------------
 
-test "connection: persistent congestion collapses cwnd to 2*MSS" {
+test "connection: persistent congestion collapses cwnd to the minimum window" {
     // ptoBase with default RTT ≈ 1_024_000_000 ns; 3×PTO ≈ 3_072_000_000 ns.
     // Send pn=1..5, with pn=5 sent at t=3_200_000_000 (> 3×PTO span from pn=1 at t=0).
-    // ACK pn=8 → pn=1..5 declared lost → persistent_congestion = true → cwnd = 2*MSS.
+    // ACK pn=8 → pn=1..5 declared lost → persistent_congestion = true → cwnd = minimum window.
     const testing = std.testing;
     const io = std.testing.io;
     var conn = try Connection(16).accept(.{}, io);
@@ -94,9 +94,9 @@ test "connection: persistent congestion collapses cwnd to 2*MSS" {
     conn.current_time_ns = 3_200_000_000;
     try conn.processAck(ack, 0);
 
-    // Persistent congestion: CUBIC → cwnd = 2*MSS, BBR → cwnd = 4*MSS (BBR_MIN_CWND).
+    // Persistent congestion: CUBIC → cwnd = MIN_CWND (8*MSS), BBR → cwnd = 4*MSS (BBR_MIN_CWND).
     if (cc_mod.selected == .cubic) {
-        try testing.expectEqual(@as(u64, 2 * 1452), conn.congestion.cwnd);
+        try testing.expectEqual(@as(u64, 8 * 1452), conn.congestion.cwnd);
     } else {
         try testing.expectEqual(@as(u64, 4 * 1452), conn.congestion.cwnd);
     }

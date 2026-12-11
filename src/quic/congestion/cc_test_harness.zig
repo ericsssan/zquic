@@ -46,7 +46,7 @@ pub fn CcTestHarness(comptime CC: type) type {
                 .rtt_ns = rtt_ns,
                 .delivery_rate = delivery_rate,
                 .round_start = false,
-            }, self.now_ns);
+            }, null, self.now_ns);
             self.recordCwnd();
         }
 
@@ -58,14 +58,14 @@ pub fn CcTestHarness(comptime CC: type) type {
                 .rtt_ns = rtt_ns,
                 .delivery_rate = delivery_rate,
                 .round_start = true,
-            }, self.now_ns);
+            }, null, self.now_ns);
             self.recordCwnd();
         }
 
         /// Send an ACK with full control over the sample.
         pub fn ackSample(self: *Self, sample: DeliveryRateSample) void {
             if (sample.round_start) self.round += 1;
-            self.cc.onAckReceived(sample, self.now_ns);
+            self.cc.onAckReceived(sample, null, self.now_ns);
             self.recordCwnd();
         }
 
@@ -178,14 +178,14 @@ test "cc harness: cubic recovery — cwnd grows after loss" {
     try testing.expect(h.cwnd() > after_loss);
 }
 
-test "cc harness: cubic persistent congestion collapses to 2*MSS" {
+test "cc harness: cubic persistent congestion collapses to MIN_CWND" {
     const testing = std.testing;
     var h = CcTestHarness(Cubic).init();
 
     h.cc.cwnd = 100 * MSS;
     h.persistentCongestion();
 
-    try testing.expectEqual(2 * MSS, h.cwnd());
+    try testing.expectEqual(cubic_mod.MIN_CWND, h.cwnd());
 }
 
 // ---------------------------------------------------------------------------

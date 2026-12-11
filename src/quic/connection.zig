@@ -3004,6 +3004,7 @@ pub fn Connection(comptime max_streams: usize) type {
             if (result.newly_acked > 0) {
                 self.congestion.onAckReceived(
                     result.delivery_rate_sample,
+                    result.largest_acked_sent_ns,
                     self.current_time_ns,
                 );
                 self.loss.resetPtoCount();
