@@ -4715,11 +4715,9 @@ pub fn Connection(comptime max_streams: usize) type {
             };
             // RFC 9000 §14.1: a client's Initial-carrying datagram is padded to 1200.
             if (!use_hs and !self.config.is_server) {
-                // Pad the whole datagram, not just the payload: header is
-                // 1 + 4 + 1 + dcid + 1 + scid + varint(tok) + tok + 2 (length) + 4 (pn), plus a 16-byte tag.
-                const tok_len: usize = self.retry_token_len;
-                const overhead: usize = 7 + @as(usize, self.peer_scid_len) + self.ourScidBytes().len +
-                    varint.encodedLen(@intCast(tok_len)) + tok_len + 2 + 4 + 16;
+                // Pad the whole datagram, not just the payload: the header
+                // (its Length field sized for a ~1200-byte packet) plus a 16-byte tag.
+                const overhead: usize = packet.longHeaderLen(.initial, self.peer_scid_len, self.ourScidBytes().len, self.retry_token_len, 1200) + 16;
                 const target: usize = 1200 -| overhead;
                 if (fpos < target) {
                     @memset(self.pkt_scratch[fpos..target], 0); // PADDING frames

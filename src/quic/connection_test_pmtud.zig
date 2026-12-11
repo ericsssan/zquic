@@ -1121,16 +1121,20 @@ test "retry #116: a client Initial CONNECTION_CLOSE datagram is padded to 1200 b
     const testing = std.testing;
     const io = std.testing.io;
     const src: SocketAddr = .{ .v4 = .{ .addr = [4]u8{ 127, 0, 0, 1 }, .port = 4433 } };
-    for ([_]bool{ false, true }) |with_retry| {
+    // No Retry, a short token, and a 512-byte token (#120): the Length field
+    // and the token's varint length both change size with it.
+    const long_token: [512]u8 = @splat(0x5a);
+    for ([_]?[]const u8{ null, "token-b", &long_token }) |token| {
         var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
         var out: [2048]u8 = undefined;
         _ = client.send(&out, 0);
-        if (with_retry) {
+        if (token) |tok| {
             var odcid_buf: [20]u8 = undefined;
             const odcid = odcid_buf[0..client.first_initial_dcid_len];
             @memcpy(odcid, client.first_initial_dcid[0..odcid.len]);
-            var buf: [256]u8 = undefined;
-            try client.receive(retryFor(&buf, &client, 0xb1, "token-b", odcid, false), src, 1, 0, io);
+            var buf: [1024]u8 = undefined;
+            try client.receive(retryFor(&buf, &client, 0xb1, tok, odcid, false), src, 1, 0, io);
+            try testing.expectEqual(tok.len, client.retry_token_len);
             try testing.expect(client.client_got_retry);
             while (client.send(&out, 1) > 0) {}
         }
