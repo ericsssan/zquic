@@ -1907,6 +1907,8 @@ pub fn Connection(comptime max_streams: usize) type {
             // This prevents corrupted Initial packets from creating zombie connections
             // that block all subsequent valid Initials from the same client address.
             var transitioning_from_idle = false;
+            var pending_version_keys: ?crypto.InitialKeys = null;
+            defer if (pending_version_keys) |*k| std.crypto.secureZero(u8, std.mem.asBytes(k));
             if (raw_pkt_type == .initial and self.hot.state == .idle) {
                 transitioning_from_idle = true;
                 self.initial_version = ver;
@@ -1927,21 +1929,21 @@ pub fn Connection(comptime max_streams: usize) type {
                 // Re-derive initial keys using the ORIGINAL client DCID (not the server's DCID
                 // in this packet). Both endpoints derive initial keys from the client's first
                 // Initial DCID; only the version-specific salt changes.
-                self.initial_version = ver;
-                self.quic_version = ver;
+                //
+                // These are candidate keys only: the version switch (initial_version,
+                // quic_version, initial_keys, TLS quic_version) is committed after the packet
+                // decrypts, so a forged Initial with a different version and a junk payload
+                // cannot change connection state (#122).
                 const odcid = self.first_initial_dcid[0..self.first_initial_dcid_len];
-                self.initial_keys = crypto.deriveInitialKeys(odcid, ver);
-                // Update TLS quic_version BEFORE ServerHello processing so handshake keys
-                // are derived with the correct version-specific labels (e.g., "quicv2 key").
-                switch (self.tls_state) {
-                    .client => |*c| c.quic_version = ver,
-                    else => {},
-                }
+                pending_version_keys = crypto.deriveInitialKeys(odcid, ver);
             }
 
             // Select the header-protection key for this packet type.
             const hp_keys: crypto.PacketKeys = switch (raw_pkt_type) {
-                .initial => self.rxInitialKeys(),
+                .initial => if (pending_version_keys) |k|
+                    (if (self.config.is_server) k.client else k.server)
+                else
+                    self.rxInitialKeys(),
                 .handshake => self.rxHsKeys() orelse return data.len,
                 .zero_rtt => if (self.zero_rtt_keys) |zk| zk else return data.len,
                 else => {
@@ -1996,7 +1998,7 @@ pub fn Connection(comptime max_streams: usize) type {
                     }
 
                     // Decrypt the Initial packet.
-                    const keys = self.rxInitialKeys();
+                    const keys = hp_keys;
                     const pn = packet.decodePacketNumber(
                         self.hot.rx_pn[0],
                         hdr.packet_number,
@@ -2021,6 +2023,19 @@ pub fn Connection(comptime max_streams: usize) type {
                     };
                     // Defense-in-depth: zero plaintext after frame processing (key material in Initial).
                     defer std.crypto.secureZero(u8, data[payload_start..][0..pt_len]);
+
+                    // Decryption succeeded — commit a pending compatible version switch.
+                    if (pending_version_keys) |k| {
+                        self.initial_version = ver;
+                        self.quic_version = ver;
+                        self.initial_keys = k;
+                        // Update TLS quic_version BEFORE ServerHello processing so handshake keys
+                        // are derived with the correct version-specific labels (e.g., "quicv2 key").
+                        switch (self.tls_state) {
+                            .client => |*c| c.quic_version = ver,
+                            else => {},
+                        }
+                    }
 
                     // Decryption succeeded — now commit the idle→handshake transition.
                     // This is deferred from the pre-HP block to prevent corrupted Initials
