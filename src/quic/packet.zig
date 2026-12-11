@@ -434,7 +434,7 @@ pub fn encodeRetry(
         };
 
     // Pseudo-header for AAD: [odcid_len] ++ odcid_bytes ++ retry_packet_without_tag
-    var aad_buf: [256]u8 = undefined;
+    var aad_buf: [2048]u8 = undefined;
     var aad_len: usize = 0;
     aad_buf[aad_len] = @intCast(odcid.len);
     aad_len += 1;
@@ -492,15 +492,17 @@ pub fn verifyRetryIntegrity(
             0x23, 0x98, 0x25, 0xbb,
         };
 
-    var aad_buf: [512]u8 = undefined;
+    // The tag covers the whole packet: one too long to fit is rejected rather
+    // than checked over a truncated prefix.
+    var aad_buf: [2048]u8 = undefined;
+    if (odcid.len > 255 or 1 + odcid.len + retry_without_tag.len > aad_buf.len) return false;
     var aad_len: usize = 0;
     aad_buf[aad_len] = @intCast(odcid.len);
     aad_len += 1;
     @memcpy(aad_buf[aad_len..][0..odcid.len], odcid);
     aad_len += odcid.len;
-    const copy_len = @min(retry_without_tag.len, aad_buf.len - aad_len);
-    @memcpy(aad_buf[aad_len..][0..copy_len], retry_without_tag[0..copy_len]);
-    aad_len += copy_len;
+    @memcpy(aad_buf[aad_len..][0..retry_without_tag.len], retry_without_tag);
+    aad_len += retry_without_tag.len;
 
     var expected_tag: [16]u8 = undefined;
     std.crypto.aead.aes_gcm.Aes128Gcm.encrypt(&.{}, &expected_tag, &.{}, aad_buf[0..aad_len], integrity_nonce, integrity_key);
