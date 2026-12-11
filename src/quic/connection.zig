@@ -1832,7 +1832,11 @@ pub fn Connection(comptime max_streams: usize) type {
                     // RFC 9000 §6: Version Negotiation packet (ver=0).
                     // Servers MUST NOT respond to VN packets; clients handle them during handshake.
                     if (ver == 0) {
-                        if (!self.config.is_server and self.hot.state == .handshake and !self.vn_handled) {
+                        if (!self.config.is_server and self.hot.state == .handshake and !self.vn_handled and
+                            // RFC 9000 §6.2: discard VN once any other packet (Retry or
+                            // server Initial) has been processed.
+                            !self.client_got_retry and !self.peer_initial_scid_set)
+                        {
                             self.handleVersionNegotiation(data, io) catch {};
                         }
                         return data.len;
@@ -4711,7 +4715,12 @@ pub fn Connection(comptime max_streams: usize) type {
             };
             // RFC 9000 §14.1: a client's Initial-carrying datagram is padded to 1200.
             if (!use_hs and !self.config.is_server) {
-                const target: usize = 1200 - self.cryptoOverhead(0);
+                // Pad the whole datagram, not just the payload: header is
+                // 1 + 4 + 1 + dcid + 1 + scid + varint(tok) + tok + 2 (length) + 4 (pn), plus a 16-byte tag.
+                const tok_len: usize = self.retry_token_len;
+                const overhead: usize = 7 + @as(usize, self.peer_scid_len) + self.ourScidBytes().len +
+                    varint.encodedLen(@intCast(tok_len)) + tok_len + 2 + 4 + 16;
+                const target: usize = 1200 -| overhead;
                 if (fpos < target) {
                     @memset(self.pkt_scratch[fpos..target], 0); // PADDING frames
                     fpos = target;

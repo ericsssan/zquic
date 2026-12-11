@@ -1053,3 +1053,90 @@ test "retry: 200- and 512-byte tokens are echoed whole; a longer one is discarde
 // ---------------------------------------------------------------------------
 // ECN integration tests (RFC 9000 §12.1, RFC 9002 §B.1)
 // ---------------------------------------------------------------------------
+
+/// A Version Negotiation packet to `client` listing only QUIC v2.
+fn vnToV2(buf: []u8, client: anytype) []u8 {
+    const scid: [8]u8 = @splat(0x5a);
+    var pos: usize = 0;
+    buf[pos] = 0x80;
+    pos += 1;
+    @memset(buf[pos..][0..4], 0);
+    pos += 4;
+    buf[pos] = client.local_cid.bytes.len;
+    pos += 1;
+    @memcpy(buf[pos..][0..client.local_cid.bytes.len], &client.local_cid.bytes);
+    pos += client.local_cid.bytes.len;
+    buf[pos] = scid.len;
+    pos += 1;
+    @memcpy(buf[pos..][0..scid.len], &scid);
+    pos += scid.len;
+    std.mem.writeInt(u32, buf[pos..][0..4], packet.QUIC_VERSION_2, .big);
+    return buf[0 .. pos + 4];
+}
+
+test "retry #116: Version Negotiation after a Retry is discarded (RFC 9000 §6.2)" {
+    const testing = std.testing;
+    const io = std.testing.io;
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
+    var out: [2048]u8 = undefined;
+    _ = client.send(&out, 0);
+    var odcid_buf: [20]u8 = undefined;
+    const odcid = odcid_buf[0..client.first_initial_dcid_len];
+    @memcpy(odcid, client.first_initial_dcid[0..odcid.len]);
+    const src: SocketAddr = .{ .v4 = .{ .addr = [4]u8{ 127, 0, 0, 1 }, .port = 4433 } };
+    var buf: [256]u8 = undefined;
+    try client.receive(retryFor(&buf, &client, 0xb1, "token-b", odcid, false), src, 1, 0, io);
+    try testing.expect(client.client_got_retry);
+
+    try client.receive(vnToV2(&buf, &client), src, 2, 0, io);
+    try testing.expect(!client.vn_handled);
+    try testing.expectEqual(packet.QUIC_VERSION_1, client.quic_version);
+    const b_scid: [8]u8 = @splat(0xb1);
+    try testing.expectEqualSlices(u8, &b_scid, client.peer_scid[0..client.peer_scid_len]);
+    try testing.expectEqualSlices(u8, "token-b", client.retry_token[0..client.retry_token_len]);
+}
+
+test "retry #116: Version Negotiation after the server's Initial is discarded (RFC 9000 §6.2)" {
+    const testing = std.testing;
+    const io = std.testing.io;
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
+    var server = try Connection(16).accept(.{}, io);
+    const client_addr: SocketAddr = .{ .v4 = .{ .addr = [4]u8{ 127, 0, 0, 1 }, .port = 5000 } };
+    const server_addr: SocketAddr = .{ .v4 = .{ .addr = [4]u8{ 127, 0, 0, 1 }, .port = 4433 } };
+    var out: [2048]u8 = undefined;
+    const n1 = client.send(&out, 0);
+    try server.receive(out[0..n1], client_addr, 1, 0, io);
+    const n2 = server.send(&out, 1);
+    try client.receive(out[0..firstLongHeaderPacketLen(out[0..n2])], server_addr, 2, 0, io);
+    try testing.expect(client.peer_initial_scid_set);
+    try testing.expect(client.hot.state == .handshake);
+
+    var buf: [256]u8 = undefined;
+    try client.receive(vnToV2(&buf, &client), server_addr, 3, 0, io);
+    try testing.expect(!client.vn_handled);
+    try testing.expectEqual(packet.QUIC_VERSION_1, client.quic_version);
+}
+
+test "retry #116: a client Initial CONNECTION_CLOSE datagram is padded to 1200 bytes" {
+    const testing = std.testing;
+    const io = std.testing.io;
+    const src: SocketAddr = .{ .v4 = .{ .addr = [4]u8{ 127, 0, 0, 1 }, .port = 4433 } };
+    for ([_]bool{ false, true }) |with_retry| {
+        var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
+        var out: [2048]u8 = undefined;
+        _ = client.send(&out, 0);
+        if (with_retry) {
+            var odcid_buf: [20]u8 = undefined;
+            const odcid = odcid_buf[0..client.first_initial_dcid_len];
+            @memcpy(odcid, client.first_initial_dcid[0..odcid.len]);
+            var buf: [256]u8 = undefined;
+            try client.receive(retryFor(&buf, &client, 0xb1, "token-b", odcid, false), src, 1, 0, io);
+            try testing.expect(client.client_got_retry);
+            while (client.send(&out, 1) > 0) {}
+        }
+        try client.close(0x0a, false, "");
+        const n = client.send(&out, 2);
+        try testing.expectEqual(@as(usize, 1200), n);
+        try testing.expectEqual(@as(usize, n), firstLongHeaderPacketLen(out[0..n]));
+    }
+}
