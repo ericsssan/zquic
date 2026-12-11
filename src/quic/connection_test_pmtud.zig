@@ -14,6 +14,7 @@ const cid_mod = @import("connection_id.zig");
 const ConnectionId = cid_mod.ConnectionId;
 const crypto = @import("crypto.zig");
 const transport_params = @import("transport_params.zig");
+const varint = @import("varint.zig");
 
 test "PMTUD: getNextPmtudSize probe sequence" {
     const testing = std.testing;
@@ -892,6 +893,99 @@ test "retry: validate_addr=true, wrong-address token: silent drop (RFC 9000 §8.
     // app_keys must be null — TLS did not complete.
     try testing.expect(conn.original_dcid == null);
     try testing.expect(conn.app_keys == null);
+}
+
+// ---------------------------------------------------------------------------
+// Client-side Retry handling (RFC 9000 §17.2.5.2)
+// ---------------------------------------------------------------------------
+
+/// A Retry for `client` with SCID `scid_byte` repeated, integrity-tagged against
+/// `odcid`. With `corrupt_tag`, the last tag byte is flipped.
+fn retryFor(buf: []u8, client: anytype, scid_byte: u8, token: []const u8, odcid: []const u8, corrupt_tag: bool) []u8 {
+    const scid: ConnectionId = .{ .bytes = @splat(scid_byte) };
+    const n = packet.encodeRetry(buf, &client.local_cid.bytes, scid, token, odcid, packet.QUIC_VERSION_1);
+    if (corrupt_tag) buf[n - 1] ^= 1;
+    return buf[0..n];
+}
+
+/// Length of the first (Initial) packet in a coalesced datagram.
+fn firstLongHeaderPacketLen(d: []const u8) usize {
+    var pos: usize = 6 + @as(usize, d[5]);
+    pos += 1 + @as(usize, d[pos]);
+    const token_len = varint.decode(d[pos..]).?;
+    pos += token_len.len + @as(usize, @intCast(token_len.value));
+    const len = varint.decode(d[pos..]).?;
+    return pos + len.len + @as(usize, @intCast(len.value));
+}
+
+test "retry: client accepts exactly one authentic Retry with a token" {
+    const testing = std.testing;
+    const io = std.testing.io;
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
+    var out: [2048]u8 = undefined;
+    _ = client.send(&out, 0);
+    try testing.expect(client.hot.state == .handshake);
+
+    var odcid_buf: [20]u8 = undefined;
+    const odcid = odcid_buf[0..client.first_initial_dcid_len];
+    @memcpy(odcid, client.first_initial_dcid[0..odcid.len]);
+    const src: SocketAddr = .{ .v4 = .{ .addr = [4]u8{ 127, 0, 0, 1 }, .port = 4433 } };
+    var buf: [256]u8 = undefined;
+
+    // A bad integrity tag and an empty token are both discarded.
+    try client.receive(retryFor(&buf, &client, 0xa1, "token-a", odcid, true), src, 1, 0, io);
+    try testing.expect(!client.client_got_retry);
+    try client.receive(retryFor(&buf, &client, 0xa2, "", odcid, false), src, 2, 0, io);
+    try testing.expect(!client.client_got_retry);
+    try testing.expectEqualSlices(u8, odcid, client.first_initial_dcid[0..client.first_initial_dcid_len]);
+
+    // The first authentic Retry is accepted.
+    try client.receive(retryFor(&buf, &client, 0xb1, "token-b", odcid, false), src, 3, 0, io);
+    try testing.expect(client.client_got_retry);
+    const b_scid: [8]u8 = @splat(0xb1);
+    try testing.expectEqualSlices(u8, &b_scid, client.client_retry_scid[0..client.client_retry_scid_len]);
+    try testing.expectEqualSlices(u8, "token-b", client.retry_token[0..client.retry_token_len]);
+
+    // Any further Retry is discarded, whichever ODCID its tag was computed over.
+    for ([_][]const u8{ odcid, &b_scid }) |tag_odcid| {
+        try client.receive(retryFor(&buf, &client, 0xc1, "token-c", tag_odcid, false), src, 4, 0, io);
+        try testing.expectEqualSlices(u8, &b_scid, client.client_retry_scid[0..client.client_retry_scid_len]);
+        try testing.expectEqualSlices(u8, &b_scid, client.first_initial_dcid[0..client.first_initial_dcid_len]);
+        try testing.expectEqualSlices(u8, "token-b", client.retry_token[0..client.retry_token_len]);
+    }
+}
+
+test "retry: a Retry after the server's first Initial is discarded" {
+    const testing = std.testing;
+    const io = std.testing.io;
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
+    var server = try Connection(16).accept(.{}, io);
+    var odcid_buf: [20]u8 = undefined;
+    const odcid = odcid_buf[0..client.first_initial_dcid_len];
+    @memcpy(odcid, client.first_initial_dcid[0..odcid.len]);
+    const client_addr: SocketAddr = .{ .v4 = .{ .addr = [4]u8{ 127, 0, 0, 1 }, .port = 5000 } };
+    const server_addr: SocketAddr = .{ .v4 = .{ .addr = [4]u8{ 127, 0, 0, 1 }, .port = 4433 } };
+
+    // ClientHello to the server; the server's first flight back to the client.
+    var out: [2048]u8 = undefined;
+    const n1 = client.send(&out, 0);
+    try testing.expect(n1 > 0);
+    try server.receive(out[0..n1], client_addr, 1, 0, io);
+    const n2 = server.send(&out, 1);
+    try testing.expect(n2 > 0);
+    // Deliver only the server's Initial (the datagram also carries its
+    // Handshake flight), so the client is still in the handshake.
+    try client.receive(out[0..firstLongHeaderPacketLen(out[0..n2])], server_addr, 2, 0, io);
+    try testing.expect(client.peer_initial_scid_set);
+    try testing.expect(client.hot.state == .handshake);
+
+    // An authentic-looking Retry (anyone who saw the first Initial can compute
+    // its tag) must not restart the handshake now.
+    var buf: [256]u8 = undefined;
+    try client.receive(retryFor(&buf, &client, 0xd1, "token-d", odcid, false), server_addr, 3, 0, io);
+    try testing.expect(!client.client_got_retry);
+    try testing.expect(client.retry_token_len == 0);
+    try testing.expectEqualSlices(u8, odcid, client.first_initial_dcid[0..client.first_initial_dcid_len]);
 }
 
 // ---------------------------------------------------------------------------

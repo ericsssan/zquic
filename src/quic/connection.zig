@@ -4351,17 +4351,22 @@ pub fn Connection(comptime max_streams: usize) type {
         /// Verifies the integrity tag, updates the DCID, stores the token, resets TLS,
         /// and re-queues the ClientHello with the token included in the next Initial.
         fn handleRetry(self: *Self, data: []const u8, ver: u32, io: std.Io) !void {
-            // Only clients handle Retry, only during handshake, and only once.
+            // Only clients handle Retry, and only during the handshake.
             if (self.config.is_server) return;
             if (self.hot.state != .handshake) return;
-            if (self.retry_token_len > 0) return; // already processed a Retry
+            // RFC 9000 §17.2.5.2: at most one Retry per connection attempt, and
+            // none once a server Initial has been processed. Keyed on whether a
+            // Retry was accepted, not on the stored token's length.
+            if (self.client_got_retry or self.peer_initial_scid_set) return;
 
             // Parse Retry structure:
             //   first(1) + ver(4) + dcid_len(1) + dcid + scid_len(1) + scid + token + tag(16)
             if (data.len < 7 + 16) return;
             const raw_dcid_len = data[5];
+            if (raw_dcid_len > 20) return; // RFC 9000 §17.2: v1/v2 CIDs are at most 20 bytes
             if (data.len < @as(usize, 6) + raw_dcid_len + 1 + 16) return;
             const raw_scid_len = data[6 + raw_dcid_len];
+            if (raw_scid_len > 20) return;
             const scid_start = 7 + raw_dcid_len;
             if (data.len < scid_start + raw_scid_len + 16) return;
             const scid = data[scid_start..][0..raw_scid_len];
@@ -4369,6 +4374,8 @@ pub fn Connection(comptime max_streams: usize) type {
             if (data.len < token_start + 16) return;
             const token_end = data.len - 16;
             const token = data[token_start..token_end];
+            // RFC 9000 §17.2.5.2: a Retry with an empty token MUST be discarded.
+            if (token.len == 0) return;
             const tag: *const [16]u8 = data[token_end..][0..16];
 
             // Verify Retry Integrity Tag against original DCID.
@@ -4381,7 +4388,7 @@ pub fn Connection(comptime max_streams: usize) type {
             self.retry_token_len = @intCast(store_len);
 
             // Update DCID to Retry's SCID.
-            const new_len = @min(raw_scid_len, @as(u8, 20));
+            const new_len = raw_scid_len;
             @memcpy(self.peer_scid[0..new_len], scid[0..new_len]);
             self.peer_scid_len = new_len;
             @memcpy(self.first_initial_dcid[0..new_len], scid[0..new_len]);
