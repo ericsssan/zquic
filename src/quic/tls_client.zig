@@ -155,7 +155,7 @@ pub const TlsClient = struct {
     early_keys: ?crypto.PacketKeys = null,
 
     // CRYPTO data accumulation buffer (matches TlsServer pattern for fragmented data).
-    read_buf: [8192]u8,
+    read_buf: [32 * 1024]u8,
     read_len: usize,
     /// Bytes of read_buf already fed to processHandshakeMessages (and added to
     /// transcript).  Prevents re-adding messages when Handshake CRYPTO arrives in
@@ -1487,6 +1487,33 @@ test "tls_client #84: a leaf certificate too large to hold fails instead of bein
     var buf: [2 * cert_verify.max_cert_len]u8 = undefined;
     const flight = concat(&buf, &.{ f.ee, &msg });
     try std.testing.expectError(error.BadCertificate, f.client.processHandshakeMessages(flight));
+}
+
+test "tls_client #116: a flight over 8 KiB reaches the leaf cap through processCrypto" {
+    // read_buf must hold a whole encrypted flight, so a chain whose leaf is just
+    // over the cap fails with BadCertificate, not BufferOverflow.
+    var f: TestFlight = undefined;
+    try f.init(std.testing.io, true);
+    try std.testing.expect(f.client.state == .wait_encrypted);
+    const cert_len: usize = cert_verify.max_cert_len + 1;
+    const body_len: usize = 1 + 3 + 3 + cert_len + 2;
+    var msg: [4 + 1 + 3 + 3 + cert_verify.max_cert_len + 1 + 2]u8 = @splat(0);
+    msg[0] = HS_CERTIFICATE;
+    msg[1] = @intCast(body_len >> 16);
+    msg[2] = @intCast((body_len >> 8) & 0xff);
+    msg[3] = @intCast(body_len & 0xff);
+    const list_len = 3 + cert_len + 2;
+    msg[5] = @intCast(list_len >> 16);
+    msg[6] = @intCast((list_len >> 8) & 0xff);
+    msg[7] = @intCast(list_len & 0xff);
+    msg[8] = @intCast(cert_len >> 16);
+    msg[9] = @intCast((cert_len >> 8) & 0xff);
+    msg[10] = @intCast(cert_len & 0xff);
+    var buf: [2 * cert_verify.max_cert_len]u8 = undefined;
+    const flight = concat(&buf, &.{ f.ee, &msg });
+    try std.testing.expect(flight.len > 8192);
+    var out: [256]u8 = undefined;
+    try std.testing.expectError(error.BadCertificate, f.client.processCrypto(flight, &out, std.testing.io));
 }
 
 test "tls_client #84: EncryptedExtensions without transport parameters is missing_extension" {
