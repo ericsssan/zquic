@@ -191,6 +191,26 @@ pub const TestClient = struct {
         return self.encrypt1Rtt(out, plaintext[0..pt_len]);
     }
 
+    /// Build a 1-RTT ACK packet acknowledging exactly [smallest_pn, largest_pn].
+    /// Packets below smallest_pn are left unacknowledged.
+    pub fn buildAckRange(self: *TestClient, out: []u8, largest_pn: u62, smallest_pn: u62) usize {
+        var plaintext: [128]u8 = undefined;
+        var ranges: [32]frame.AckRange = @as([32]frame.AckRange, @splat(.{ .gap = 0, .ack_range = 0 }));
+        ranges[0] = .{ .gap = 0, .ack_range = largest_pn - smallest_pn };
+        const pt_len = frame.encodeFrame(&plaintext, .{ .ack = .{
+            .largest_acked = largest_pn,
+            .ack_delay = 0,
+            .ranges = ranges,
+            .range_count = 1,
+            .ect0 = 0,
+            .ect1 = 0,
+            .ecn_ce = 0,
+            .has_ecn = false,
+        } });
+
+        return self.encrypt1Rtt(out, plaintext[0..pt_len]);
+    }
+
     // -----------------------------------------------------------------------
     // Process server datagrams
     // -----------------------------------------------------------------------
