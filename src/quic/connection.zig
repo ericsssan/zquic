@@ -1327,7 +1327,7 @@ pub fn Connection(comptime max_streams: usize) type {
 
             // Drain any deferred CRYPTO and stream retransmits before generating new traffic
             self.drainPendingCryptoRetx();
-            self.drainPendingStreamRetx();
+            self.drainPendingStreamRetx(false);
 
             // Re-arm PTO if drain sent packets but PTO was null (e.g., processAck set
             // pto_deadline_ns to null when bytes_in_flight dropped to 0, then loss
@@ -1375,7 +1375,7 @@ pub fn Connection(comptime max_streams: usize) type {
                                 self.sendPathChallenge(challenge) catch {};
                             } else {
                                 if (self.stream_pending_retx_count > 0) {
-                                    self.drainPendingStreamRetx();
+                                    self.drainPendingStreamRetx(false);
                                 }
                                 // After draining, if nothing remains queued, probe with the
                                 // oldest unacked in-flight 1-RTT stream data. This handles
@@ -1481,7 +1481,7 @@ pub fn Connection(comptime max_streams: usize) type {
                             );
                         }
                         if (tl_result.newly_lost > 0) {
-                            self.congestion.onPacketLost(tl_result.bytes_lost, now_ns);
+                            self.congestion.onPacketLost(tl_result.bytes_lost, tl_result.latest_lost_sent_ns, now_ns);
                             self.processLostFrames(tl_result);
                         }
                         // Reschedule if there are still candidates.
@@ -3142,6 +3142,7 @@ pub fn Connection(comptime max_streams: usize) type {
             if (result.newly_acked > 0) {
                 self.congestion.onAckReceived(
                     result.delivery_rate_sample,
+                    result.largest_acked_sent_ns,
                     self.current_time_ns,
                 );
                 self.loss.resetPtoCount();
@@ -3149,7 +3150,7 @@ pub fn Connection(comptime max_streams: usize) type {
 
             // One congestion event per loss detection (RFC 9438 §5.6)
             if (result.newly_lost > 0) {
-                self.congestion.onPacketLost(result.bytes_lost, self.current_time_ns);
+                self.congestion.onPacketLost(result.bytes_lost, result.latest_lost_sent_ns, self.current_time_ns);
             }
 
             // Persistent congestion: collapse cwnd when loss span > 3×PTO (RFC 9002 §6.1.2)
@@ -3164,8 +3165,8 @@ pub fn Connection(comptime max_streams: usize) type {
                 if (ce > self.ecn_ce_seen[epoch]) {
                     const ce_delta = ce - self.ecn_ce_seen[epoch];
                     self.ecn_ce_seen[epoch] = ce;
-                    if (result.largest_acked_sent_ns) |_| {
-                        self.congestion.onEcnCe(ce_delta, self.current_time_ns);
+                    if (result.largest_acked_sent_ns) |sent_ns| {
+                        self.congestion.onEcnCe(ce_delta, sent_ns, self.current_time_ns);
                     }
                 }
             }
@@ -3176,14 +3177,22 @@ pub fn Connection(comptime max_streams: usize) type {
             // processLostFrames could retransmit an earlier lost data packet for that stream.
             self.processLostFrames(result);
             self.processAckedFrames(result);
+            // Retransmissions that processLostFrames deferred (lost bytes exceeded
+            // cwnd, typical right after a multiplicative decrease) must go out as
+            // the ACK clock opens room, ahead of new stream data.  Draining them
+            // only from tick() starved them (issue #88): new data kept re-arming the
+            // PTO so it never fired, then bytes_in_flight hit 0, the PTO was
+            // disarmed, and the deferred bytes were never sent — the stream's send
+            // buffer filled behind the hole and the transfer stalled.
+            if (self.stream_pending_retx_count > 0) self.drainPendingStreamRetx(true);
 
             // Refresh PTO timer and time-loss alarm after any ACK.
             self.pto_deadline_ns = self.loss.ptoDeadline(max_ack_delay_ns);
             // With wire-time accounting, retransmissions queued by processLostFrames
             // are in bytes_queued (not bytes_in_flight).  ptoDeadline returns null
-            // when bytes_in_flight == 0.  Force-arm PTO when queued data exists so
-            // the server doesn't go silent while pacing drains retransmissions.
-            if (self.pto_deadline_ns == null and self.bytes_queued > 0) {
+            // when bytes_in_flight == 0.  Force-arm PTO when queued or still-deferred
+            // retransmissions exist so the sender never goes silent with data owed.
+            if (self.pto_deadline_ns == null and (self.bytes_queued > 0 or self.stream_pending_retx_count > 0)) {
                 const pto_base = self.loss.rtt.ptoBase(max_ack_delay_ns);
                 const max_i64: u64 = @as(u64, std.math.maxInt(i64));
                 self.pto_deadline_ns = self.current_time_ns +| @as(i64, @intCast(@min(pto_base, max_i64)));
@@ -3358,7 +3367,11 @@ pub fn Connection(comptime max_streams: usize) type {
             }
         }
 
-        fn drainPendingStreamRetx(self: *Self) void {
+        /// Send deferred stream retransmissions.  `cwnd_limited` applies the same
+        /// queueing cap as processLostFrames (used on the ACK path, where the
+        /// ACK has just opened room); PTO/tick callers pass false so probes are
+        /// never blocked by the congestion window.
+        fn drainPendingStreamRetx(self: *Self, cwnd_limited: bool) void {
             if (self.stream_pending_retx_count == 0) return;
             var stream_retx_buf: [MAX_SEND_PACKET_SIZE]u8 = undefined;
             var remaining: u8 = 0;
@@ -3375,6 +3388,11 @@ pub fn Connection(comptime max_streams: usize) type {
                 }
                 // Only attempt send if we have data or a FIN bit
                 if (n > 0 or p.fin) {
+                    if (cwnd_limited and self.bytes_queued + n + 64 > self.congestion.cwnd) {
+                        self.stream_pending_retx[remaining] = p;
+                        remaining += 1;
+                        continue;
+                    }
                     self.encryptAndEnqueueStreamFrame(p.stream_id, p.offset, stream_retx_buf[0..n], p.fin) catch {
                         // Send queue full — keep in queue and retry later
                         self.stream_pending_retx[remaining] = p;

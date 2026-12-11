@@ -20,12 +20,21 @@ permissions:
 
 jobs:
   test:
-    name: Test (${{ matrix.os }})
+    name: Test (${{ matrix.os }}${{ matrix.congestion != 'bbr' && format(', {0}', matrix.congestion) || '' }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, ubuntu-24.04-arm]
+        congestion: [bbr]
+        # CUBIC (-Dcongestion=cubic, RFC 9438) is the advertised alternative to
+        # the BBR default; run the full suite with it too so regressions like
+        # #88 are caught.
+        include:
+          - os: ubuntu-latest
+            congestion: cubic
+          - os: macos-latest
+            congestion: cubic
 
     steps:
       - uses: actions/checkout@v4
@@ -39,13 +48,13 @@ jobs:
         run: zig fmt --check src/ tools/
 
       - name: Build library + server
-        run: zig build
+        run: zig build -Dcongestion=${{ matrix.congestion }}
 
       - name: Test (Debug)
-        run: zig build test --summary all
+        run: zig build test -Dcongestion=${{ matrix.congestion }} --summary all
 
       - name: Test (ReleaseSafe)
-        run: zig build test -Doptimize=ReleaseSafe --summary all
+        run: zig build test -Doptimize=ReleaseSafe -Dcongestion=${{ matrix.congestion }} --summary all
 
   cross-compile:
     name: Cross-compile (${{ matrix.target }})

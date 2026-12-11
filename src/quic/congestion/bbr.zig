@@ -242,7 +242,9 @@ pub const Bbr = struct {
     }
 
     /// Called when an ACK is received with a delivery rate sample.
-    pub fn onAckReceived(self: *Bbr, sample: DeliveryRateSample, now_ns: i64) void {
+    /// The largest-acked send time is used only by CUBIC's recovery period;
+    /// BBR ignores it.
+    pub fn onAckReceived(self: *Bbr, sample: DeliveryRateSample, _: ?i64, now_ns: i64) void {
         // Increment round count (needed for filter windows), but DON'T reset
         // per-round loss counters yet — the state machine evaluates them first.
         if (sample.round_start) {
@@ -295,7 +297,7 @@ pub const Bbr = struct {
     }
 
     /// Called on packet loss. BBR v3 uses loss for inflight bounding.
-    pub fn onPacketLost(_: *Bbr, _: u64, _: i64) void {
+    pub fn onPacketLost(_: *Bbr, _: u64, _: ?i64, _: i64) void {
         // Loss-based bounding is handled in onAckReceived via sample.bytes_lost.
         // BBR v3 does not do multiplicative decrease on loss events.
     }
@@ -333,7 +335,7 @@ pub const Bbr = struct {
     }
 
     /// Called on ECN CE marks. BBR reduces inflight bounding, NOT multiplicative cwnd decrease.
-    pub fn onEcnCe(self: *Bbr, _: u64, _: i64) void {
+    pub fn onEcnCe(self: *Bbr, _: u64, _: ?i64, _: i64) void {
         // Treat ECN as a bounding signal: reduce inflight_hi.
         self.inflight_hi = @max(applyBeta(self.inflight_hi), @max(self.bdp(), BBR_MIN_CWND));
     }
@@ -907,7 +909,7 @@ test "bbr: ecn ce reduces inflight_hi" {
     b.inflight_hi = 200_000;
 
     const old_hi = b.inflight_hi;
-    b.onEcnCe(1, 0);
+    b.onEcnCe(1, null, 0);
     try std.testing.expect(b.inflight_hi < old_hi);
 }
 
@@ -920,7 +922,7 @@ test "bbr: startup grows cwnd on ack" {
         .rtt_ns = 50_000_000,
         .bytes_acked = MSS,
         .round_start = false,
-    }, 1_000_000_000);
+    }, null, 1_000_000_000);
     // Startup grows cwnd by bytes_acked.
     try std.testing.expect(b.cwnd > initial);
 }
@@ -940,7 +942,7 @@ test "bbr: full state machine startup to probe_bw" {
             .rtt_ns = 50_000_000,
             .bytes_acked = 10 * MSS,
             .round_start = true,
-        }, @intCast(round * 50_000_000));
+        }, null, @intCast(round * 50_000_000));
     }
 
     // BW stabilizes — should plateau and exit startup.
@@ -951,7 +953,7 @@ test "bbr: full state machine startup to probe_bw" {
             .rtt_ns = 50_000_000,
             .bytes_acked = 10 * MSS,
             .round_start = true,
-        }, @intCast(round * 50_000_000));
+        }, null, @intCast(round * 50_000_000));
     }
     // Should have transitioned through drain.
     try std.testing.expect(b.filled_pipe);
@@ -964,7 +966,7 @@ test "bbr: full state machine startup to probe_bw" {
             .bytes_acked = 10 * MSS,
             .prior_inflight = 1000, // way below BDP
             .round_start = true,
-        }, @intCast(round * 50_000_000));
+        }, null, @intCast(round * 50_000_000));
     }
     try std.testing.expectEqual(State.probe_bw, b.state);
 }
@@ -1090,15 +1092,15 @@ test "bbr: regression — loss counters evaluated before reset on round boundary
     b.bw_hi = std.math.maxInt(u64);
 
     // Accumulate loss data over several non-round-start ACKs.
-    b.onAckReceived(.{ .bytes_acked = 5000, .bytes_lost = 0 }, 100_000_000);
-    b.onAckReceived(.{ .bytes_acked = 5000, .bytes_lost = 0 }, 200_000_000);
-    b.onAckReceived(.{ .bytes_acked = 5000, .bytes_lost = 400 }, 300_000_000);
+    b.onAckReceived(.{ .bytes_acked = 5000, .bytes_lost = 0 }, null, 100_000_000);
+    b.onAckReceived(.{ .bytes_acked = 5000, .bytes_lost = 0 }, null, 200_000_000);
+    b.onAckReceived(.{ .bytes_acked = 5000, .bytes_lost = 400 }, null, 300_000_000);
     // Now: bytes_in_round=15000, loss_in_round=400 (2.67% > 2%)
     try std.testing.expect(b.isExcessiveLoss());
 
     // The round_start ACK should see the accumulated loss and transition.
     const hi_before = b.inflight_hi;
-    b.onAckReceived(.{ .bytes_acked = 1000, .round_start = true }, 400_000_000);
+    b.onAckReceived(.{ .bytes_acked = 1000, .round_start = true }, null, 400_000_000);
 
     // inflight_hi must have been reduced (loss bounding triggered).
     try std.testing.expect(b.inflight_hi < hi_before);
@@ -1156,7 +1158,7 @@ test "bbr: regression — ProbeRTT only enters from ProbeBW" {
         .delivery_rate = 500_000,
         .rtt_ns = 50_000_000,
         .bytes_acked = MSS,
-    }, 10_000_000_001);
+    }, null, 10_000_000_001);
 
     // Must still be in Startup (or Drain if BW plateau hit), NOT ProbeRTT.
     try std.testing.expect(b.state != .probe_rtt);
