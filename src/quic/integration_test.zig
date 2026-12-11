@@ -91,7 +91,7 @@ test "pair: handshake under 30% loss (5 seeds)" {
         var sim = NetSim.init(.{ .delay_ns = 25_000_000, .loss_pct = 30, .seed = 100 + seed_offset });
         var server = try Connection(16).accept(.{}, io);
         server.current_time_ns = sim.now_ns;
-        var client = try Connection(16).connect(.{}, io);
+        var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
         client.current_time_ns = sim.now_ns;
         if (try sim.runPairHandshake(&client, &server, io)) {
             passed += 1;
@@ -109,7 +109,7 @@ test "pair: handshake under 10% corruption (5 seeds)" {
         var sim = NetSim.init(.{ .delay_ns = 25_000_000, .corruption_pct = 10, .seed = seed });
         var server = try Connection(16).accept(.{}, io);
         server.current_time_ns = sim.now_ns;
-        var client = try Connection(16).connect(.{}, io);
+        var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
         client.current_time_ns = sim.now_ns;
         if (try sim.runPairHandshake(&client, &server, io)) {
             passed += 1;
@@ -396,7 +396,7 @@ test "pair: bidirectional handshake reaches established" {
     var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9000 });
     var server = try Connection(16).accept(.{}, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = sim.now_ns;
 
     const ok = try sim.runPairHandshake(&client, &server, io);
@@ -405,29 +405,12 @@ test "pair: bidirectional handshake reaches established" {
     try std.testing.expectEqual(ConnState.established, server.hot.state);
 }
 
-test "pair: handshake with verify_peer validates server CertificateVerify (#2)" {
-    const io = std.testing.io;
-    var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9100 });
-    var server = try Connection(16).accept(.{}, io);
-    server.current_time_ns = sim.now_ns;
-    // verify_peer=true: the client verifies the server's CertificateVerify
-    // signature against the leaf cert. A wrong signed-content construction
-    // (context string / transcript point) would reject the valid signature and
-    // fail the handshake, so reaching `established` proves the check is correct.
-    var client = try Connection(16).connect(.{ .verify_peer = true }, io);
-    client.current_time_ns = sim.now_ns;
-
-    const ok = try sim.runPairHandshake(&client, &server, io);
-    try std.testing.expect(ok);
-    try std.testing.expectEqual(ConnState.established, client.hot.state);
-}
-
 test "pair: client → server data transfer" {
     const io = std.testing.io;
     var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9001 });
     var server = try Connection(16).accept(.{}, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = sim.now_ns;
 
     try std.testing.expect(try sim.runPairHandshake(&client, &server, io));
@@ -443,7 +426,7 @@ test "pair: server → client data transfer" {
     var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9002 });
     var server = try Connection(16).accept(.{}, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = sim.now_ns;
 
     try std.testing.expect(try sim.runPairHandshake(&client, &server, io));
@@ -461,7 +444,7 @@ test "pair: handshake under 5% loss" {
         var sim = NetSim.init(.{ .delay_ns = 25_000_000, .loss_pct = 5, .seed = seed });
         var server = try Connection(16).accept(.{}, io);
         server.current_time_ns = sim.now_ns;
-        var client = try Connection(16).connect(.{}, io);
+        var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
         client.current_time_ns = sim.now_ns;
         try std.testing.expect(try sim.runPairHandshake(&client, &server, io));
     }
@@ -472,7 +455,7 @@ test "pair: key update mid-connection" {
     var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9020 });
     var server = try Connection(16).accept(.{}, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = sim.now_ns;
 
     try std.testing.expect(try sim.runPairHandshake(&client, &server, io));
@@ -497,7 +480,7 @@ test "pair: NAT rebinding — server accepts new address" {
     var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9030 });
     var server = try Connection(16).accept(.{}, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = sim.now_ns;
 
     try testing.expect(try sim.runPairHandshake(&client, &server, io));
@@ -527,7 +510,7 @@ test "pair: PATH_CHALLENGE/PATH_RESPONSE round-trip" {
     var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9031 });
     var server = try Connection(16).accept(.{}, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = sim.now_ns;
 
     try testing.expect(try sim.runPairHandshake(&client, &server, io));
@@ -564,7 +547,7 @@ test "pair: migration with continued transfer" {
     var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9032 });
     var server = try Connection(16).accept(.{}, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = sim.now_ns;
 
     try testing.expect(try sim.runPairHandshake(&client, &server, io));
@@ -606,7 +589,7 @@ test "pair: V1 handshake (default)" {
     var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9040 });
     var server = try Connection(16).accept(.{}, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = sim.now_ns;
 
     try std.testing.expect(try sim.runPairHandshake(&client, &server, io));
@@ -621,7 +604,7 @@ test "pair: V2 handshake with version_information" {
     var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9041 });
     var server = try Connection(16).accept(.{ .initial_quic_version = packet.QUIC_VERSION_2 }, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{ .initial_quic_version = packet.QUIC_VERSION_2 }, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true, .initial_quic_version = packet.QUIC_VERSION_2 }, io);
     client.current_time_ns = sim.now_ns;
 
     try std.testing.expect(try sim.runPairHandshake(&client, &server, io));
@@ -640,7 +623,7 @@ test "pair: ECN bits tracked across handshake" {
     var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9050 });
     var server = try Connection(16).accept(.{}, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = sim.now_ns;
 
     try std.testing.expect(try sim.runPairHandshake(&client, &server, io));
@@ -672,7 +655,7 @@ test "pair: PSK resumption — server issues ticket, client resumes" {
     var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9060 });
     var server = try Connection(16).accept(.{ .ticket_key = &ticket_key }, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = sim.now_ns;
 
     // Full handshake
@@ -691,7 +674,7 @@ test "pair: PSK resumption — server issues ticket, client resumes" {
     var sim2 = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9061 });
     var server2 = try Connection(16).accept(.{ .ticket_key = &ticket_key }, io);
     server2.current_time_ns = sim2.now_ns;
-    var client2 = try Connection(16).connect(.{ .session_ticket = ticket }, io);
+    var client2 = try Connection(16).connect(.{ .insecure_skip_server_verification = true, .session_ticket = ticket }, io);
     client2.current_time_ns = sim2.now_ns;
 
     // PSK resumption handshake
@@ -716,7 +699,7 @@ test "pair: 0-RTT early data accepted by server" {
     var sim1 = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9200 });
     var server1 = try Connection(16).accept(.{ .ticket_key = &ticket_key }, io);
     server1.current_time_ns = sim1.now_ns;
-    var client1 = try Connection(16).connect(.{}, io);
+    var client1 = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client1.current_time_ns = sim1.now_ns;
 
     try testing.expect(try sim1.runPairHandshake(&client1, &server1, io));
@@ -729,7 +712,7 @@ test "pair: 0-RTT early data accepted by server" {
     var sim2 = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9201 });
     var server2 = try Connection(16).accept(.{ .ticket_key = &ticket_key }, io);
     server2.current_time_ns = sim2.now_ns;
-    var client2 = try Connection(16).connect(.{ .session_ticket = ticket }, io);
+    var client2 = try Connection(16).connect(.{ .insecure_skip_server_verification = true, .session_ticket = ticket }, io);
     client2.current_time_ns = sim2.now_ns;
 
     // Client should have 0-RTT keys
@@ -761,7 +744,7 @@ test "pair: 0-RTT early data survives 15% packet loss" {
     var sim1 = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9202 });
     var server1 = try Connection(16).accept(.{ .ticket_key = &ticket_key }, io);
     server1.current_time_ns = sim1.now_ns;
-    var client1 = try Connection(16).connect(.{}, io);
+    var client1 = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client1.current_time_ns = sim1.now_ns;
     try testing.expect(try sim1.runPairHandshake(&client1, &server1, io));
     try sim1.runPairIdle(&client1, &server1, io);
@@ -773,7 +756,7 @@ test "pair: 0-RTT early data survives 15% packet loss" {
     var sim2 = NetSim.init(.{ .delay_ns = 25_000_000, .loss_pct = 15, .seed = 9203 });
     var server2 = try Connection(16).accept(.{ .ticket_key = &ticket_key }, io);
     server2.current_time_ns = sim2.now_ns;
-    var client2 = try Connection(16).connect(.{ .session_ticket = ticket }, io);
+    var client2 = try Connection(16).connect(.{ .insecure_skip_server_verification = true, .session_ticket = ticket }, io);
     client2.current_time_ns = sim2.now_ns;
 
     try testing.expect(client2.zero_rtt_keys != null);
@@ -801,7 +784,7 @@ test "pair: PSK resumption handshake survives 20% reordering" {
     var sim1 = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9204 });
     var server1 = try Connection(16).accept(.{ .ticket_key = &ticket_key }, io);
     server1.current_time_ns = sim1.now_ns;
-    var client1 = try Connection(16).connect(.{}, io);
+    var client1 = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client1.current_time_ns = sim1.now_ns;
     try testing.expect(try sim1.runPairHandshake(&client1, &server1, io));
     try sim1.runPairIdle(&client1, &server1, io);
@@ -813,7 +796,7 @@ test "pair: PSK resumption handshake survives 20% reordering" {
     var sim2 = NetSim.init(.{ .delay_ns = 25_000_000, .reorder_pct = 20, .seed = 9205 });
     var server2 = try Connection(16).accept(.{ .ticket_key = &ticket_key }, io);
     server2.current_time_ns = sim2.now_ns;
-    var client2 = try Connection(16).connect(.{ .session_ticket = ticket }, io);
+    var client2 = try Connection(16).connect(.{ .insecure_skip_server_verification = true, .session_ticket = ticket }, io);
     client2.current_time_ns = sim2.now_ns;
 
     try testing.expect(try sim2.runPairHandshake(&client2, &server2, io));
@@ -829,7 +812,7 @@ test "pair: bidirectional simultaneous transfer" {
     var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9070 });
     var server = try Connection(16).accept(.{}, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = sim.now_ns;
 
     try testing.expect(try sim.runPairHandshake(&client, &server, io));
@@ -865,7 +848,7 @@ test "pair: transfer under 2% loss" {
     var sim = NetSim.init(.{ .delay_ns = 25_000_000, .loss_pct = 2, .seed = 9080 });
     var server = try Connection(16).accept(.{}, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = sim.now_ns;
 
     try testing.expect(try sim.runPairHandshake(&client, &server, io));
@@ -882,7 +865,7 @@ test "pair: STOP_SENDING resets sender" {
     var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9090 });
     var server = try Connection(16).accept(.{}, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = sim.now_ns;
 
     try testing.expect(try sim.runPairHandshake(&client, &server, io));
@@ -920,7 +903,7 @@ test "pair: amplification limit respected during handshake" {
     server.current_time_ns = 1_000_000_000;
 
     // Manually send a small client Initial to test amplification limit
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = 1_000_000_000;
     const now: i64 = 1_000_000_000;
 
@@ -954,7 +937,7 @@ test "pair: MAX_STREAMS allows opening more streams after close" {
     var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9110 });
     var server = try Connection(16).accept(.{ .initial_max_streams_bidi = 2 }, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{ .initial_max_streams_bidi = 2 }, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true, .initial_max_streams_bidi = 2 }, io);
     client.current_time_ns = sim.now_ns;
 
     try testing.expect(try sim.runPairHandshake(&client, &server, io));
@@ -987,7 +970,7 @@ test "pair: NEW_CONNECTION_ID stored by client after handshake" {
     var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9170 });
     var server = try Connection(16).accept(.{}, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = sim.now_ns;
 
     try testing.expect(try sim.runPairHandshake(&client, &server, io));
@@ -1008,7 +991,7 @@ test "pair: client-initiated close and draining" {
     var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9120 });
     var server = try Connection(16).accept(.{}, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = sim.now_ns;
 
     try testing.expect(try sim.runPairHandshake(&client, &server, io));
@@ -1051,7 +1034,7 @@ test "pair: stream FIN verified by receiver" {
     var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9130 });
     var server = try Connection(16).accept(.{}, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = sim.now_ns;
 
     try testing.expect(try sim.runPairHandshake(&client, &server, io));
@@ -1078,7 +1061,7 @@ test "pair: 1MB transfer" {
     var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9140 });
     var server = try Connection(16).accept(.{}, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = sim.now_ns;
 
     try std.testing.expect(try sim.runPairHandshake(&client, &server, io));
@@ -1093,7 +1076,7 @@ test "pair: transfer at 200ms RTT" {
     var sim = NetSim.init(.{ .delay_ns = 100_000_000, .seed = 9150 }); // 200ms RTT
     var server = try Connection(16).accept(.{}, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = sim.now_ns;
 
     try std.testing.expect(try sim.runPairHandshake(&client, &server, io));
@@ -1110,7 +1093,7 @@ test "pair: flow control with small initial_max_data" {
     var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9160 });
     var server = try Connection(16).accept(.{ .initial_max_data = 4096 }, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{ .initial_max_data = 4096 }, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true, .initial_max_data = 4096 }, io);
     client.current_time_ns = sim.now_ns;
 
     try testing.expect(try sim.runPairHandshake(&client, &server, io));
@@ -1136,21 +1119,21 @@ test "pair: three independent connections via same netsim" {
     // Connection 1
     var s1 = try Connection(16).accept(.{}, io);
     s1.current_time_ns = sim.now_ns;
-    var c1 = try Connection(16).connect(.{}, io);
+    var c1 = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     c1.current_time_ns = sim.now_ns;
     try testing.expect(try sim.runPairHandshake(&c1, &s1, io));
 
     // Connection 2
     var s2 = try Connection(16).accept(.{}, io);
     s2.current_time_ns = sim.now_ns;
-    var c2 = try Connection(16).connect(.{}, io);
+    var c2 = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     c2.current_time_ns = sim.now_ns;
     try testing.expect(try sim.runPairHandshake(&c2, &s2, io));
 
     // Connection 3
     var s3 = try Connection(16).accept(.{}, io);
     s3.current_time_ns = sim.now_ns;
-    var c3 = try Connection(16).connect(.{}, io);
+    var c3 = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     c3.current_time_ns = sim.now_ns;
     try testing.expect(try sim.runPairHandshake(&c3, &s3, io));
 
@@ -1178,7 +1161,7 @@ test "pair: key update then continued transfer" {
     var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9190 });
     var server = try Connection(16).accept(.{}, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = sim.now_ns;
 
     try testing.expect(try sim.runPairHandshake(&client, &server, io));
@@ -1204,7 +1187,7 @@ test "pair: two sequential key updates" {
     var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9191 });
     var server = try Connection(16).accept(.{}, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = sim.now_ns;
 
     try testing.expect(try sim.runPairHandshake(&client, &server, io));
@@ -1239,7 +1222,7 @@ test "pair: transfer under 5% loss" {
     var sim = NetSim.init(.{ .delay_ns = 25_000_000, .loss_pct = 5, .seed = 9210 });
     var server = try Connection(16).accept(.{}, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = sim.now_ns;
 
     try std.testing.expect(try sim.runPairHandshake(&client, &server, io));
@@ -1254,7 +1237,7 @@ test "pair: handshake with 10% reorder" {
     var sim = NetSim.init(.{ .delay_ns = 25_000_000, .reorder_pct = 10, .seed = 9220 });
     var server = try Connection(16).accept(.{}, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = sim.now_ns;
 
     try std.testing.expect(try sim.runPairHandshake(&client, &server, io));
@@ -1268,7 +1251,7 @@ test "pair: 8 concurrent streams x 1KB" {
     var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9230 });
     var server = try Connection(16).accept(.{}, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = sim.now_ns;
 
     try testing.expect(try sim.runPairHandshake(&client, &server, io));
@@ -1290,7 +1273,7 @@ test "pair: bidirectional transfer under 2% loss" {
     var sim = NetSim.init(.{ .delay_ns = 25_000_000, .loss_pct = 2, .seed = 9240 });
     var server = try Connection(16).accept(.{}, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = sim.now_ns;
 
     try testing.expect(try sim.runPairHandshake(&client, &server, io));
@@ -1309,7 +1292,7 @@ test "pair: handshake at 500ms RTT" {
     var sim = NetSim.init(.{ .delay_ns = 250_000_000, .seed = 9250 }); // 500ms RTT
     var server = try Connection(16).accept(.{}, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = sim.now_ns;
 
     try std.testing.expect(try sim.runPairHandshake(&client, &server, io));
@@ -1322,7 +1305,7 @@ test "pair: transfer after migration" {
     var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9260 });
     var server = try Connection(16).accept(.{}, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = sim.now_ns;
 
     try testing.expect(try sim.runPairHandshake(&client, &server, io));
@@ -1354,7 +1337,7 @@ test "pair: server → client 64KB under 2% loss" {
     var sim = NetSim.init(.{ .delay_ns = 25_000_000, .loss_pct = 2, .seed = 9270 });
     var server = try Connection(16).accept(.{}, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = sim.now_ns;
 
     try std.testing.expect(try sim.runPairHandshake(&client, &server, io));
@@ -1370,7 +1353,7 @@ test "pair: multiple streams both directions simultaneously" {
     var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9280 });
     var server = try Connection(16).accept(.{}, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = sim.now_ns;
 
     try testing.expect(try sim.runPairHandshake(&client, &server, io));
@@ -1396,7 +1379,7 @@ test "pair: streamReadable returns true when data available" {
     var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9300 });
     var server = try Connection(16).accept(.{}, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = sim.now_ns;
 
     try testing.expect(try sim.runPairHandshake(&client, &server, io));
@@ -1438,7 +1421,7 @@ test "pair: Retry — server validates address, handshake completes" {
         .token_secret = token_secret,
     }, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = sim.now_ns;
 
     const ok = try sim.runPairHandshake(&client, &server, io);
@@ -1458,7 +1441,7 @@ test "pair: Retry — transfer completes after address validation" {
         .token_secret = token_secret,
     }, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = sim.now_ns;
 
     const ok = try sim.runPairHandshake(&client, &server, io);
@@ -1481,7 +1464,7 @@ test "pair: Retry under 5% loss — handshake still completes" {
         .token_secret = token_secret,
     }, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = sim.now_ns;
 
     const ok = try sim.runPairHandshake(&client, &server, io);
@@ -1500,7 +1483,7 @@ test "pair: VN — client discards VN containing its own version (RFC 9000 §6.2
     var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 1 });
     var server = try Connection(16).accept(.{}, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io);
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client.current_time_ns = sim.now_ns;
 
     // Drain client's initial CH so it's in-flight.
@@ -1531,7 +1514,7 @@ test "pair: VN — client switches v1→v2 when VN lists only v2" {
     // Server configured for v2.
     var server = try Connection(16).accept(.{ .initial_quic_version = packet_mod.QUIC_VERSION_2 }, io);
     server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{}, io); // client starts with v1
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io); // client starts with v1
     client.current_time_ns = sim.now_ns;
 
     // Deliver VN to client BEFORE draining its send queue.

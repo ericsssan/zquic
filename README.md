@@ -15,6 +15,24 @@ A QUIC protocol library for Zig. Sans-I/O — you own the socket; the library ow
 - Packet coalescing (RFC 9000 §12.2)
 - PMTUD, retry tokens, key rotation, ECN
 - Ed25519 and P-256 certificates
+- Client verifies the server by default: chain to the system trust store or a
+  custom CA bundle, validity, hostname / IP (RFC 9525), CertificateVerify
+
+## Client certificate verification
+
+A client connection authenticates the server unless told not to:
+
+```zig
+var ca = try quic.cert_verify.loadPemFile(gpa, io, "ca.pem"); // optional
+defer ca.deinit(gpa);
+var conn = try quic.Connection(16).connect(.{
+    .server_name = "example.com", // SNI + certificate name check; required
+    .trust_store = &ca,           // omit to use the OS trust store
+}, io);
+```
+
+`insecure_skip_server_verification = true` accepts any server and is meant only
+for tests and interop harnesses.
 - Zero external dependencies
 
 ## Build

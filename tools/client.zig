@@ -130,6 +130,20 @@ pub noinline fn main(init: std.process.Init) !void {
         }
     }
 
+    // Server authentication is on by default: the server certificate must chain
+    // to CA_BUNDLE (a PEM file) or, if unset, the system trust store, and match
+    // SERVER_NAME (default: the URL host). INSECURE_SKIP_VERIFY=1 turns all of
+    // that off; the quic-interop-runner needs it, as it gives clients no CA.
+    const insecure = init.environ_map.get("INSECURE_SKIP_VERIFY") != null;
+    var ca_bundle: ?quic.cert_verify.Bundle = null;
+    if (!insecure) if (init.environ_map.get("CA_BUNDLE")) |path| {
+        ca_bundle = quic.cert_verify.loadPemFile(page_allocator, io, path) catch |err| {
+            std.debug.print("CA_BUNDLE {s}: {s}\n", .{ path, @errorName(err) });
+            std.process.exit(1);
+        };
+    };
+    const server_name = init.environ_map.get("SERVER_NAME") orelse host_buf[0..host_len];
+
     const is_h3 = std.mem.eql(u8, testcase, "http3");
     const config: quic.Config = .{
         .is_server = false,
@@ -138,10 +152,9 @@ pub noinline fn main(init: std.process.Init) !void {
         .initial_max_streams_bidi = 1024,
         .initial_max_streams_uni = 1024,
         .advertise_v2 = std.mem.eql(u8, testcase, "v2"),
-        // Opt-in cert validation (ECDSA-P256 / Ed25519 leaf): set VERIFY_PEER to
-        // verify the server's CertificateVerify (#2). Off by default for interop
-        // against servers using unsupported signature schemes (e.g. RSA).
-        .verify_peer = init.environ_map.get("VERIFY_PEER") != null,
+        .server_name = server_name,
+        .trust_store = if (ca_bundle) |*b| b else null,
+        .insecure_skip_server_verification = insecure,
     };
 
     if (std.mem.eql(u8, testcase, "multiconnect")) {
