@@ -36,6 +36,11 @@ pub const Cubic = struct {
     /// Fractional growth accumulator: prevents integer division from stalling cwnd
     /// growth when (target - cwnd) * MSS < cwnd.
     cwnd_remainder: u64,
+    /// Start of the current congestion recovery period (ns), or null when not
+    /// in recovery.  RFC 9438 §4.6 / RFC 9002 §7.3.2: the window is reduced at
+    /// most once per congestion event, so losses (or CE marks) on packets sent
+    /// at or before this instant belong to the event already reacted to.
+    recovery_start_ns: ?i64,
 
     /// Pacing state (shared token bucket).
     pacing: common.Pacing,
@@ -50,6 +55,7 @@ pub const Cubic = struct {
             .cwnd_at_epoch = 0,
             .w_est = 0,
             .cwnd_remainder = 0,
+            .recovery_start_ns = null,
             .pacing = .{},
         };
     }
@@ -93,15 +99,49 @@ pub const Cubic = struct {
         self.ssthresh = self.cwnd;
         self.epoch_start_ns = null;
         self.cwnd_remainder = 0;
+        // RFC 9002 §B.8: leave recovery so the next loss is a fresh event.
+        self.recovery_start_ns = null;
         // Reset pacing so stale rate/tokens from the old path don't cause bursts.
         self.pacing = .{};
     }
 
     /// Called on packet loss (e.g., timeout or three duplicate ACKs).
     /// `bytes_lost` — total bytes lost (unused by CUBIC, used by BBR).
+    /// `largest_lost_sent_ns` — send time of the newest packet declared lost in
+    ///   this batch, or null if unknown (treated as a new congestion event).
     /// `now_ns` — current time in nanoseconds.
-    pub fn onPacketLost(self: *Cubic, bytes_lost: u64, now_ns: i64) void {
+    pub fn onPacketLost(self: *Cubic, bytes_lost: u64, largest_lost_sent_ns: ?i64, now_ns: i64) void {
         _ = bytes_lost;
+        self.onCongestionEvent(largest_lost_sent_ns, now_ns);
+    }
+
+    /// Called on ECN CE marks. CUBIC treats ECN the same as packet loss
+    /// (RFC 9438 §4.6), including the once-per-recovery-period rule.
+    /// `largest_acked_sent_ns` — send time of the largest packet acknowledged
+    ///   by the ACK that reported the new CE marks (RFC 9002 §B.7).
+    pub fn onEcnCe(self: *Cubic, ce_count: u64, largest_acked_sent_ns: ?i64, now_ns: i64) void {
+        _ = ce_count;
+        self.onCongestionEvent(largest_acked_sent_ns, now_ns);
+    }
+
+    /// True if a packet sent at `sent_ns` was sent before the current recovery
+    /// period began (RFC 9002 §B.5 InCongestionRecovery).
+    pub fn inRecovery(self: *const Cubic, sent_ns: i64) bool {
+        const start = self.recovery_start_ns orelse return false;
+        return sent_ns <= start;
+    }
+
+    /// Multiplicative decrease (RFC 9438 §4.6), at most once per congestion
+    /// event.  Without the recovery-period guard, every ACK that declares more
+    /// packets from the same loss burst lost would cut cwnd by β again — three
+    /// back-to-back cuts in one RTT collapse a 44 KB window to 15 KB and reset
+    /// W_max to the collapsed value, so CUBIC never regains its previous window
+    /// (issue #88).
+    fn onCongestionEvent(self: *Cubic, sent_ns: ?i64, now_ns: i64) void {
+        if (sent_ns) |s| {
+            if (self.inRecovery(s)) return;
+        }
+        self.recovery_start_ns = now_ns;
         const MIN_CWND: u64 = 8 * MSS;
         self.w_max = @floatFromInt(self.cwnd);
         self.cwnd = @intFromFloat(@as(f64, @floatFromInt(self.cwnd)) * BETA_CUBIC);
@@ -118,12 +158,6 @@ pub const Cubic = struct {
         self.cwnd_at_epoch = @floatFromInt(self.cwnd);
         self.w_est = self.cwnd_at_epoch; // reset TCP-friendly estimate to post-loss cwnd
         self.k = computeK(self.w_max, self.cwnd_at_epoch);
-    }
-
-    /// Called on ECN CE marks. CUBIC treats ECN the same as packet loss.
-    pub fn onEcnCe(self: *Cubic, ce_count: u64, now_ns: i64) void {
-        _ = ce_count;
-        self.onPacketLost(0, now_ns);
     }
 
     /// Refill pacing tokens. Delegates to shared Pacing.
@@ -216,7 +250,7 @@ test "cubic: loss reduces window" {
     var c = Cubic.init();
     c.cwnd = 100 * MSS;
     const before = c.cwnd;
-    c.onPacketLost(0, 1_000_000_000);
+    c.onPacketLost(0, null, 1_000_000_000);
     try testing.expect(c.cwnd < before);
     try testing.expectEqual(c.cwnd, c.ssthresh);
 }
@@ -225,7 +259,7 @@ test "cubic: cwnd grows after loss" {
     const testing = std.testing;
     var c = Cubic.init();
     c.cwnd = 50 * MSS;
-    c.onPacketLost(0, 0);
+    c.onPacketLost(0, null, 0);
     const after_loss = c.cwnd;
     const rtt_ns: u64 = 50_000_000; // 50ms
     // Simulate several ACK events
@@ -270,7 +304,7 @@ test "cubic: epoch_start_ns null sentinel prevents spurious reset at clock=0" {
     var c = Cubic.init();
     // Force into CUBIC phase by setting ssthresh below cwnd
     c.cwnd = 50 * MSS;
-    c.onPacketLost(0, 0); // epoch_start_ns = Some(0), not null
+    c.onPacketLost(0, null, 0); // epoch_start_ns = Some(0), not null
     const cwnd_after_loss = c.cwnd;
 
     // ACK at t=1ms: epoch should NOT reinitialize (epoch_start_ns is Some(0), not null)
@@ -285,7 +319,7 @@ test "cubic: w_est accumulates across ACKs in CUBIC phase" {
     const testing = std.testing;
     var c = Cubic.init();
     c.cwnd = 50 * MSS;
-    c.onPacketLost(0, 0);
+    c.onPacketLost(0, null, 0);
     const w_est_after_loss = c.w_est;
 
     // Set up a scenario where w_cubic < w_est so TCP-friendly phase is active.
@@ -304,7 +338,7 @@ test "cubic: non-monotonic clock (negative t_ns) is a no-op" {
     const testing = std.testing;
     var c = Cubic.init();
     c.cwnd = 50 * MSS;
-    c.onPacketLost(0, 1_000_000_000);
+    c.onPacketLost(0, null, 1_000_000_000);
     const cwnd_before = c.cwnd;
 
     c.onAckReceived(.{ .bytes_acked = MSS, .rtt_ns = 50_000_000 }, 500_000_000);
@@ -324,7 +358,7 @@ test "cubic: single loss event reduces cwnd by exactly BETA_CUBIC" {
     var c = Cubic.init();
     c.cwnd = 100 * MSS; // 120000 bytes
     const before = c.cwnd;
-    c.onPacketLost(0, 1_000_000_000);
+    c.onPacketLost(0, null, 1_000_000_000);
     // Expected: floor(120000 * 0.7) = 84000, but minimum is 8*MSS
     const expected: u64 = @intFromFloat(@as(f64, @floatFromInt(before)) * BETA_CUBIC);
     const MIN_CWND: u64 = 8 * MSS;
@@ -374,7 +408,7 @@ test "cubic: loss reduction is exactly BETA_CUBIC * cwnd" {
     const testing = std.testing;
     var c = Cubic.init();
     c.cwnd = 10 * MSS; // 12000 bytes
-    c.onPacketLost(0, 0);
+    c.onPacketLost(0, null, 0);
     // Expected: floor(12000 * 0.7) = 8400, but floored to MIN_CWND = 8*MSS = 9600.
     // When floor applies, w_max is clipped to MIN_CWND to prevent K ≈ 18s pathology.
     try testing.expectEqual(@as(u64, 8 * MSS), c.cwnd);
@@ -400,4 +434,61 @@ test "cubic: cwnd_remainder uses saturating arithmetic on extreme target" {
 
     try testing.expect(c.cwnd >= MSS);
     try testing.expect(c.cwnd > MSS);
+}
+
+test "cubic: losses from one congestion event reduce cwnd only once (RFC 9438 §4.6)" {
+    // Regression for issue #88: each ACK that declared more packets from the same
+    // burst lost cut cwnd by β again (44 KB → 31 KB → 21 KB → 15 KB in one RTT).
+    const testing = std.testing;
+    var c = Cubic.init();
+    c.cwnd = 40 * MSS;
+    const t_loss: i64 = 2_000_000_000;
+
+    // First ACK reveals a loss of a packet sent at t=1.95s: new congestion event.
+    c.onPacketLost(MSS, t_loss - 50_000_000, t_loss);
+    const after_first = c.cwnd;
+    const w_max_first = c.w_max;
+    try testing.expectEqual(@as(u64, @intFromFloat(40.0 * @as(f64, @floatFromInt(MSS)) * BETA_CUBIC)), after_first);
+    try testing.expectEqual(@as(?i64, t_loss), c.recovery_start_ns);
+
+    // Later ACKs in the same round declare more packets lost — all sent before
+    // recovery started.  No further reduction, W_max unchanged.
+    c.onPacketLost(MSS, t_loss - 40_000_000, t_loss + 10_000_000);
+    c.onPacketLost(3 * MSS, t_loss, t_loss + 25_000_000);
+    try testing.expectEqual(after_first, c.cwnd);
+    try testing.expectEqual(w_max_first, c.w_max);
+    try testing.expectEqual(@as(?i64, t_loss), c.recovery_start_ns);
+
+    // A CE mark for a packet sent before recovery is the same event.
+    c.onEcnCe(1, t_loss - 1, t_loss + 30_000_000);
+    try testing.expectEqual(after_first, c.cwnd);
+
+    // A loss of a packet sent after recovery started is a new event.
+    const t2: i64 = t_loss + 100_000_000;
+    c.onPacketLost(MSS, t_loss + 1, t2);
+    try testing.expect(c.cwnd < after_first);
+    try testing.expectEqual(@as(?i64, t2), c.recovery_start_ns);
+}
+
+test "cubic: unknown lost-packet send time is treated as a new event" {
+    const testing = std.testing;
+    var c = Cubic.init();
+    c.cwnd = 100 * MSS;
+    c.onPacketLost(0, null, 1_000_000_000);
+    const first = c.cwnd;
+    c.onPacketLost(0, null, 1_000_000_001);
+    try testing.expect(c.cwnd < first);
+}
+
+test "cubic: persistent congestion ends the recovery period" {
+    const testing = std.testing;
+    var c = Cubic.init();
+    c.cwnd = 40 * MSS;
+    c.onPacketLost(MSS, 900_000_000, 1_000_000_000);
+    c.onPersistentCongestion();
+    try testing.expectEqual(@as(?i64, null), c.recovery_start_ns);
+    // The next loss — even of an old packet — reacts again from the minimum window.
+    c.cwnd = 20 * MSS;
+    c.onPacketLost(MSS, 900_000_000, 1_100_000_000);
+    try testing.expect(c.cwnd < 20 * MSS);
 }

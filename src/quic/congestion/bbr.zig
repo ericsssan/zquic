@@ -295,7 +295,7 @@ pub const Bbr = struct {
     }
 
     /// Called on packet loss. BBR v3 uses loss for inflight bounding.
-    pub fn onPacketLost(_: *Bbr, _: u64, _: i64) void {
+    pub fn onPacketLost(_: *Bbr, _: u64, _: ?i64, _: i64) void {
         // Loss-based bounding is handled in onAckReceived via sample.bytes_lost.
         // BBR v3 does not do multiplicative decrease on loss events.
     }
@@ -333,7 +333,7 @@ pub const Bbr = struct {
     }
 
     /// Called on ECN CE marks. BBR reduces inflight bounding, NOT multiplicative cwnd decrease.
-    pub fn onEcnCe(self: *Bbr, _: u64, _: i64) void {
+    pub fn onEcnCe(self: *Bbr, _: u64, _: ?i64, _: i64) void {
         // Treat ECN as a bounding signal: reduce inflight_hi.
         self.inflight_hi = @max(applyBeta(self.inflight_hi), @max(self.bdp(), BBR_MIN_CWND));
     }
@@ -907,7 +907,7 @@ test "bbr: ecn ce reduces inflight_hi" {
     b.inflight_hi = 200_000;
 
     const old_hi = b.inflight_hi;
-    b.onEcnCe(1, 0);
+    b.onEcnCe(1, null, 0);
     try std.testing.expect(b.inflight_hi < old_hi);
 }
 

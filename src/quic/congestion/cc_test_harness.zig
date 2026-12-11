@@ -69,9 +69,10 @@ pub fn CcTestHarness(comptime CC: type) type {
             self.recordCwnd();
         }
 
-        /// Report a loss event.
+        /// Report a loss event for packets sent just before now (always a new
+        /// congestion event).
         pub fn loss(self: *Self, bytes_lost: u64) void {
-            self.cc.onPacketLost(bytes_lost, self.now_ns);
+            self.cc.onPacketLost(bytes_lost, null, self.now_ns);
             self.recordCwnd();
         }
 

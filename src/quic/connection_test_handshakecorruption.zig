@@ -396,6 +396,48 @@ test "pending stream retransmit arms PTO when drained via tick" {
     try testing.expect(conn.pto_deadline_ns != null);
 }
 
+test "deferred stream retransmit is sent on the next ACK, not stranded when bif reaches 0 (#88)" {
+    // Regression for issue #88: under CUBIC a loss burst larger than the reduced
+    // cwnd makes processLostFrames defer retransmits into stream_pending_retx.
+    // They used to drain only from tick(); once the remaining in-flight data was
+    // ACKed, bytes_in_flight hit 0, the PTO was disarmed, and no timer was left
+    // to call tick() — the hole stayed unfilled and the transfer stalled.
+    const io = std.testing.io;
+    var conn = try Conn.accept(.{}, io);
+    defer conn.deinit();
+    setupEstablished(&conn);
+    const t0: i64 = 1_000_000_000;
+    conn.current_time_ns = t0;
+    conn.pmtud_next_probe_ns = t0 + 999_000_000_000;
+
+    // One in-flight packet on stream 0 (pn 0, epoch 2).
+    conn.streamSend(0, &(@as([100]u8, @splat(0xAA))), false) catch return error.TestUnexpectedResult;
+    var buf: [1500]u8 = undefined;
+    while (conn.send(&buf, t0) > 0) {}
+    try testing.expect(conn.loss.bytes_in_flight > 0);
+
+    // A deferred retransmit for stream 4 (data buffered, not in flight).
+    const st = (try conn.streams.getOrCreate(4)) orelse return error.TestUnexpectedResult;
+    st.send_max = 1_000_000;
+    _ = st.bufferSendData(&(@as([50]u8, @splat(0xBB))));
+    conn.stream_pending_retx[0] = .{ .stream_id = 4, .offset = 0, .len = 50, .fin = false };
+    conn.stream_pending_retx_count = 1;
+
+    // ACK everything in flight: bytes_in_flight drops to 0.
+    conn.current_time_ns = t0 + 50_000_000;
+    var ranges: [32]frame.AckRange = @splat(.{ .gap = 0, .ack_range = 0 });
+    ranges[0] = .{ .gap = 0, .ack_range = 0 };
+    try conn.processAck(makeAck(0, 1, ranges), 2);
+    try testing.expectEqual(@as(u64, 0), conn.loss.bytes_in_flight);
+
+    // The ACK path must have queued the deferred retransmit and kept a timer armed.
+    try testing.expectEqual(@as(u8, 0), conn.stream_pending_retx_count);
+    try testing.expect(conn.bytes_queued > 0);
+    try testing.expect(conn.pto_deadline_ns != null);
+    try testing.expect(conn.send(&buf, conn.current_time_ns) > 0);
+    try testing.expect(conn.loss.bytes_in_flight > 0);
+}
+
 test "processShortHeaderPacket silently drops when app_keys is null" {
     const io = std.testing.io;
     var conn = try Conn.accept(.{}, io);
