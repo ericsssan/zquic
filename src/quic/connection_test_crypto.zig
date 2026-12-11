@@ -2228,3 +2228,50 @@ test "crypto: RFC 9369 Appendix A v2 deterministic key derivation" {
     try testing.expectEqual(@as(usize, 12), keys_v2_1.client.iv.len);
     try testing.expectEqual(@as(usize, 32), keys_v2_1.client.hp.len);
 }
+
+/// Build a server→client Initial for `ver` addressed to `client`, sealed with
+/// `seal_keys` (the server direction) while header protection uses `hp_keys`.
+fn buildServerInitial(buf: []u8, client: anytype, ver: u32, hp_keys: crypto.PacketKeys, seal_keys: crypto.PacketKeys) usize {
+    const scid_bytes = [_]u8{ 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58 };
+    const pt: [32]u8 = @splat(0); // PADDING
+    const ct_len = pt.len + 16;
+    const hdr_len = packet.encodeLongHeader(buf, .initial, ver, &client.local_cid.bytes, &scid_bytes, &.{}, 0, ct_len);
+    crypto.encryptPayload(seal_keys, 0, buf[0..hdr_len], &pt, buf[hdr_len..][0..ct_len]);
+    crypto.applyHeaderProtection(hp_keys, &buf[0], buf[hdr_len - 4 ..][0..4], buf[hdr_len..][0..16]);
+    return hdr_len + ct_len;
+}
+
+test "connection: client keeps version and Initial keys when a different-version Initial fails to decrypt (#122)" {
+    const testing = std.testing;
+    const io = std.testing.io;
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
+    try testing.expectEqual(ConnState.handshake, client.hot.state);
+    try testing.expectEqual(packet.QUIC_VERSION_1, client.initial_version);
+
+    const odcid = client.first_initial_dcid[0..client.first_initial_dcid_len];
+    const v1_keys = crypto.deriveInitialKeys(odcid, packet.QUIC_VERSION_1);
+    const v2_keys = crypto.deriveInitialKeys(odcid, packet.QUIC_VERSION_2);
+    const src: SocketAddr = .{ .v4 = .{ .addr = @splat(0), .port = 4433 } };
+
+    // Forged v2 Initial: header protection with v2 keys, junk payload (sealed
+    // with unrelated keys), so AEAD fails.
+    const junk = crypto.deriveInitialKeys(&[_]u8{ 0xde, 0xad, 0xbe, 0xef }, packet.QUIC_VERSION_2);
+    var buf: [256]u8 = undefined;
+    var n = buildServerInitial(&buf, &client, packet.QUIC_VERSION_2, v2_keys.server, junk.server);
+    _ = client.receive(buf[0..n], src, 0, 0, io) catch {};
+
+    try testing.expectEqual(packet.QUIC_VERSION_1, client.initial_version);
+    try testing.expectEqual(packet.QUIC_VERSION_1, client.quic_version);
+    try testing.expectEqual(packet.QUIC_VERSION_1, client.tls_state.client.quic_version);
+    try testing.expectEqualSlices(u8, &v1_keys.server.key, &client.initial_keys.server.key);
+    try testing.expectEqualSlices(u8, &v1_keys.client.key, &client.initial_keys.client.key);
+
+    // A v2 Initial that decrypts still switches the version and keys.
+    n = buildServerInitial(&buf, &client, packet.QUIC_VERSION_2, v2_keys.server, v2_keys.server);
+    _ = client.receive(buf[0..n], src, 0, 0, io) catch {};
+
+    try testing.expectEqual(packet.QUIC_VERSION_2, client.initial_version);
+    try testing.expectEqual(packet.QUIC_VERSION_2, client.quic_version);
+    try testing.expectEqual(packet.QUIC_VERSION_2, client.tls_state.client.quic_version);
+    try testing.expectEqualSlices(u8, &v2_keys.server.key, &client.initial_keys.server.key);
+}

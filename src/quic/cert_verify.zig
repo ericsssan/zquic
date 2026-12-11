@@ -182,9 +182,13 @@ fn addPemToBundle(bundle: *Bundle, gpa: std.mem.Allocator, pem: []const u8, now_
 /// Add `der` as a trust anchor unless it fails `certShapeOk`. std's Bundle
 /// keeps one certificate per subject (the first loaded), so a malformed root
 /// allowed in would hide a well-formed root with the same subject; skipping it
-/// here leaves the slot to the good one.
+/// here leaves the slot to the good one. A skipped root is logged at debug
+/// level so an operator chasing UnknownCa can see it was dropped.
 fn addAnchor(bundle: *Bundle, gpa: std.mem.Allocator, der: []const u8, now_sec: i64) !void {
-    if (!certShapeOk(der)) return;
+    if (!certShapeOk(der)) {
+        std.log.scoped(.cert_verify).debug("skipping malformed trust anchor ({d} bytes)", .{der.len});
+        return;
+    }
     const start: u32 = @intCast(bundle.bytes.items.len);
     try bundle.bytes.appendSlice(gpa, der);
     try bundle.parseCert(gpa, start, now_sec);
