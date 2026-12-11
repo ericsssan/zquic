@@ -14,6 +14,7 @@ const netsim = @import("netsim.zig");
 const NetSim = netsim.NetSim;
 
 const packet_mod = @import("packet.zig");
+const MAX_SEND_PACKET_SIZE = conn_mod.MAX_SEND_PACKET_SIZE;
 
 const CLIENT_ADDR: SocketAddr = .{ .v4 = .{ .addr = .{ 127, 0, 0, 1 }, .port = 12345 } };
 const NOW: i64 = 1_000_000_000;
@@ -1537,4 +1538,59 @@ test "pair: VN — client switches v1→v2 when VN lists only v2" {
     try testing.expect(ok);
     try testing.expectEqual(ConnState.established, client.hot.state);
     try testing.expectEqual(ConnState.established, server.hot.state);
+}
+
+// ---------------------------------------------------------------------------
+// PTO stalled-tail probe must fit in pkt_scratch
+// ---------------------------------------------------------------------------
+
+test "PTO stalled-tail probe with >1440 unacked bytes does not overrun pkt_scratch" {
+    const testing = std.testing;
+    const io = std.testing.io;
+    var sim = NetSim.init(.{ .delay_ns = 1_000_000, .seed = 401 });
+    var server = try Connection(16).accept(.{}, io);
+    server.current_time_ns = sim.now_ns;
+    var client = TestClient.init(server.local_cid.bytes, io);
+    try testing.expect(try sim.runHandshake(&client, &server, io));
+
+    // Flush anything the server still has queued so the data packets get
+    // consecutive packet numbers starting at first_pn.
+    var out: [1500]u8 = undefined;
+    var now = sim.now_ns;
+    while (server.send(&out, now) > 0) {}
+
+    // 8 KB on stream 1 in 1000-byte chunks: one packet per chunk.
+    const stream_id: u62 = 1;
+    var chunk: [1000]u8 = undefined;
+    for (&chunk, 0..) |*b, i| b.* = @truncate(i);
+    const first_pn: u62 = @intCast(server.hot.tx_pn[2]);
+    for (0..8) |_| {
+        try server.streamSend(stream_id, &chunk, false);
+        try testing.expect(server.send(&out, now) > 0);
+    }
+    try testing.expectEqual(@as(u64, first_pn + 8), server.hot.tx_pn[2]);
+
+    // Peer ACKs data packets 1..7 but not 0. Packet 0 is declared lost
+    // (packet threshold) and its retransmit is queued, but not sent yet, so the
+    // sent table holds no in-flight stream packet while send_acked stays 0.
+    now += 10_000_000;
+    var ack_buf: [256]u8 = undefined;
+    const ack_len = client.buildAckRange(&ack_buf, first_pn + 7, first_pn + 1);
+    try server.receive(ack_buf[0..ack_len], CLIENT_ADDR, now, 0, io);
+    const st = server.streams.get(stream_id).?;
+    try testing.expectEqual(@as(u64, 0), st.send_acked);
+    try testing.expect(st.send_offset - st.send_acked > MAX_SEND_PACKET_SIZE);
+
+    // tick() after the PTO deadline, before send(): probeUnackedStreamData finds
+    // nothing in flight and falls through to probeStalledStreamTail, which must
+    // cap its read so the STREAM frame fits in pkt_scratch.
+    const deadline = server.pto_deadline_ns orelse return error.PtoNotArmed;
+    server.tick(deadline + 1);
+
+    // Everything queued must be a well-formed datagram within the send limit.
+    while (true) {
+        const n = server.send(&out, deadline + 1);
+        if (n == 0) break;
+        try testing.expect(n <= MAX_SEND_PACKET_SIZE);
+    }
 }
