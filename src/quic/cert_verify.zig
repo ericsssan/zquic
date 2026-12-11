@@ -14,7 +14,11 @@
 //!   * when the leaf or an issuer carries extendedKeyUsage, it includes
 //!     serverAuth or anyExtendedKeyUsage (RFC 5280 §4.2.1.12; for issuers, the
 //!     EKU-chaining rule used by browsers and Go), so a certificate restricted
-//!     to client authentication or e-mail cannot authenticate a server;
+//!     to client authentication or e-mail cannot authenticate a server; the
+//!     trust anchor's own extendedKeyUsage is held to the same rule;
+//!   * no certificate the server presented has a critical extension this
+//!     module does not process (RFC 5280 §4.2), and no issuer it presented
+//!     carries nameConstraints, which are not processed yet (fail closed);
 //!   * the chain ends at a trust anchor in the caller's `Certificate.Bundle`;
 //!   * the leaf matches the reference name per RFC 9525: DNS names against
 //!     dNSName SANs (exact or a whole leftmost-label wildcard), IP literals
@@ -81,6 +85,9 @@ pub fn verifyChain(body: []const u8, trust: *const Bundle, server_name: []const 
             // RFC 5280 §6.1.4 (k), (l), (m), (n): an issuer must be a CA allowed
             // to sign certificates, with no more CAs below it than its pathLen.
             try checkIssuer(parsed, cas_below);
+            // nameConstraints are not processed yet: fail closed rather than
+            // let a constrained CA issue for names outside its subtrees.
+            if (findExtension(parsed, &oid_name_constraints) != null) return error.BadCertificate;
             try issuerSignatureSane(parsed);
             subject.verify(parsed, now_sec) catch |err| return mapVerifyError(err);
             if (!isSelfIssued(parsed)) cas_below += 1;
@@ -88,6 +95,7 @@ pub fn verifyChain(body: []const u8, trust: *const Bundle, server_name: []const 
             try verifyServerName(parsed, server_name);
             if (!ekuAllowsServerAuth(parsed)) return error.BadCertificate;
         }
+        if (hasUnhandledCriticalExtension(parsed)) return error.BadCertificate;
 
         const anchor = (try findAnchor(trust, parsed)) orelse {
             prev = parsed;
@@ -96,6 +104,9 @@ pub fn verifyChain(body: []const u8, trust: *const Bundle, server_name: []const 
         // A trust anchor's own pathLenConstraint still bounds the CAs below it.
         // Its other constraints are not checked: the caller chose to trust it.
         if (pathLenOf(anchor)) |limit| if (cas_below > limit) return error.BadCertificate;
+        // An anchor whose extendedKeyUsage excludes serverAuth (an e-mail-only
+        // root, say) does not authenticate servers.
+        if (!ekuAllowsServerAuth(anchor)) return error.BadCertificate;
         try issuerSignatureSane(anchor);
         parsed.verify(anchor, now_sec) catch |err| return mapVerifyError(err);
         return;
@@ -437,6 +448,7 @@ fn findExtension(parsed: Certificate.Parsed, oid: []const u8) ?[]const u8 {
 const oid_basic_constraints = [_]u8{ 0x55, 0x1d, 0x13 };
 const oid_key_usage = [_]u8{ 0x55, 0x1d, 0x0f };
 const oid_ext_key_usage = [_]u8{ 0x55, 0x1d, 0x25 };
+const oid_name_constraints = [_]u8{ 0x55, 0x1d, 0x1e };
 const oid_any_ext_key_usage = [_]u8{ 0x55, 0x1d, 0x25, 0x00 };
 const oid_kp_server_auth = [_]u8{ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01 };
 
@@ -458,7 +470,12 @@ fn basicConstraints(parsed: Certificate.Parsed) ?BasicConstraints {
     if (pos < seq.end and bc[pos] == 0x01) {
         const ca = readTlv(bc, pos, seq.end) orelse return null;
         if (ca.end - ca.start != 1) return null;
-        out.ca = bc[ca.start] != 0;
+        // DER (X.690 §11.1): TRUE is 0xFF. Any other non-zero octet is malformed.
+        out.ca = switch (bc[ca.start]) {
+            0xff => true,
+            0x00 => false,
+            else => return null,
+        };
         pos = ca.end;
     }
     if (pos < seq.end) {
@@ -516,6 +533,37 @@ fn ekuAllowsServerAuth(parsed: Certificate.Parsed) bool {
         pos = oid.end;
     }
     return allowed;
+}
+
+/// True when `parsed` has a critical extension other than the ones this module
+/// processes: basicConstraints, keyUsage, extendedKeyUsage, subjectAltName
+/// (RFC 5280 §4.2: such a certificate MUST be rejected). std ignores the
+/// critical flag. The DER was shape-checked by `certShapeOk`.
+fn hasUnhandledCriticalExtension(parsed: Certificate.Parsed) bool {
+    const handled = [_][]const u8{ &oid_basic_constraints, &oid_key_usage, &oid_ext_key_usage, &oid_subject_alt_name };
+    const bytes = parsed.certificate.buffer;
+    const cert = readTlv(bytes, parsed.certificate.index, bytes.len) orelse return true;
+    const tbs = readTlv(bytes, cert.start, cert.end) orelse return true;
+    var pos = tbs.start;
+    while (pos < tbs.end) {
+        const field = readTlv(bytes, pos, tbs.end) orelse return true;
+        pos = field.end;
+        if (field.id != 0xa3) continue;
+        const exts = readTlv(bytes, field.start, field.end) orelse return true;
+        var e = exts.start;
+        while (e < exts.end) {
+            const ext = readTlv(bytes, e, exts.end) orelse return true;
+            e = ext.end;
+            const oid = readTlv(bytes, ext.start, ext.end) orelse return true;
+            const crit = readTlv(bytes, oid.end, ext.end) orelse return true;
+            if (crit.id != 0x01 or crit.end - crit.start != 1 or bytes[crit.start] == 0) continue;
+            const id = bytes[oid.start..oid.end];
+            for (handled) |h| {
+                if (std.mem.eql(u8, id, h)) break;
+            } else return true;
+        }
+    }
+    return false;
 }
 
 /// Issuer and subject names are identical (RFC 5280 §6.1: self-issued
@@ -979,4 +1027,45 @@ test "cert_verify: a repeated extension is rejected" {
     try std.testing.expect(!certShapeOk(mutated));
     // The same reconstruction without the repeat is accepted.
     try std.testing.expect(certShapeOk(leaf));
+}
+
+test "cert_verify: an issuer with nameConstraints is rejected (not processed yet)" {
+    const gpa = std.testing.allocator;
+    var trust = try rsa_pki.trust(gpa);
+    defer trust.deinit(gpa);
+    const d = rsa_pki.der;
+    // nc is constrained to corp.example and issued a localhost leaf.
+    try std.testing.expectError(error.BadCertificate, rsa_pki.verify(&trust, "localhost", &.{ d("leaf_nc"), d("nc") }));
+}
+
+test "cert_verify: a certificate with an unhandled critical extension is rejected" {
+    const gpa = std.testing.allocator;
+    var trust = try rsa_pki.trust(gpa);
+    defer trust.deinit(gpa);
+    const d = rsa_pki.der;
+    try std.testing.expectError(error.BadCertificate, rsa_pki.verify(&trust, "localhost", &.{ d("leaf_crit"), d("inter") }));
+    // The same leaf profile without it verifies (leaf.der).
+    try rsa_pki.verify(&trust, "localhost", &.{ d("leaf"), d("inter") });
+}
+
+test "cert_verify: a trust anchor whose extendedKeyUsage excludes serverAuth does not authenticate servers" {
+    const gpa = std.testing.allocator;
+    var trust: Bundle = .empty;
+    defer trust.deinit(gpa);
+    try addDerToBundle(&trust, gpa, rsa_pki.der("root_ekuemail"), 0);
+    try std.testing.expectError(error.BadCertificate, rsa_pki.verify(&trust, "localhost", &.{rsa_pki.der("leaf_root_ekuemail")}));
+}
+
+test "cert_verify: basicConstraints cA is TRUE only as the DER octet 0xFF" {
+    const inter = @embedFile("testdata/pki/rsa/inter.der");
+    // extnValue of basicConstraints CA:TRUE: SEQUENCE { BOOLEAN 0xFF }.
+    const bc_true = [_]u8{ 0x04, 0x05, 0x30, 0x03, 0x01, 0x01, 0xff };
+    const at = std.mem.indexOf(u8, inter, &bc_true) orelse return error.TestUnexpectedResult;
+    var buf: [max_cert_len + pad_len]u8 = undefined;
+    try checkIssuer(try parseUntrusted(&buf, inter), 0);
+    var m: [inter.len]u8 = inter.*;
+    for ([_]u8{ 0x01, 0x80, 0xfe }) |v| {
+        m[at + bc_true.len - 1] = v;
+        try std.testing.expectError(error.BadCertificate, checkIssuer(try parseUntrusted(&buf, &m), 0));
+    }
 }

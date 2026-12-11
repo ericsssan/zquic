@@ -31,6 +31,14 @@
 #   root_pl0.der -> r0_inter.der -> leaf_r0_inter.der
 #                                                 anchor's pathlen 0     (rejected)
 #   root_pl0.der -> leaf_r0.der                                          (accepted)
+#
+# Not processed, so rejected (fail closed):
+#   nc.der -> leaf_nc.der           nc has nameConstraints permitted;DNS:corp.example
+#                                   and issued a localhost leaf               (rejected)
+#   leaf_crit.der                   localhost leaf from inter with an unknown
+#                                   critical extension                         (rejected)
+#   root_ekuemail.der -> leaf_root_ekuemail.der
+#                                   anchor restricted to EKU emailProtection   (rejected)
 set -euo pipefail
 cd "$(dirname "$0")"
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
@@ -89,6 +97,17 @@ server_leaf leaf_pl1_sub pl1_sub
 signed r0_inter "zquic RSA test CA under pathlen-0 root" root_pl0 "$(ca '' '')"
 server_leaf leaf_r0_inter r0_inter
 server_leaf leaf_r0 root_pl0
+
+signed nc "zquic RSA test name-constrained CA" root "$(ca '' 'nameConstraints=critical,permitted;DNS:corp.example')"
+server_leaf leaf_nc nc
+signed leaf_crit localhost inter "$(leaf_ext extendedKeyUsage=serverAuth)
+1.3.6.1.4.1.99999.1=critical,ASN1:NULL"
+key root_ekuemail
+openssl req -new -x509 -key "$T/root_ekuemail.key" -subj "/CN=zquic RSA test e-mail-only root CA" -days $DAYS -sha256 \
+  -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
+  -addext "extendedKeyUsage=emailProtection" -outform DER -out root_ekuemail.der
+pem root_ekuemail
+server_leaf leaf_root_ekuemail root_ekuemail
 
 rm -f ./*.srl
 ls -l
