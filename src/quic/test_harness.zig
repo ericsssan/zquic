@@ -58,8 +58,17 @@ pub const TestClient = struct {
     pub fn init(server_dcid_bytes: [CID_LEN]u8, io: std.Io) TestClient {
         var client_scid: [CID_LEN]u8 = undefined;
         io.random(&client_scid);
+        var tls_c = TlsClient.init(io);
+        // Drives a server under test that uses its ephemeral self-signed cert.
+        tls_c.verify_peer = false;
+        // RFC 9000 §7.3: initial_source_connection_id must equal the SCID of our
+        // Initial packets; the server rejects the handshake otherwise.
+        var isci: [20]u8 = @as([20]u8, @splat(0));
+        @memcpy(isci[0..CID_LEN], &client_scid);
+        tls_c.our_transport_params.initial_source_connection_id = isci;
+        tls_c.our_transport_params.initial_source_connection_id_len = CID_LEN;
         return .{
-            .tls = TlsClient.init(io),
+            .tls = tls_c,
             .initial_dcid = server_dcid_bytes,
             .server_scid = @as([CID_LEN]u8, @splat(0)),
             .server_scid_valid = false,
@@ -168,6 +177,26 @@ pub const TestClient = struct {
         var plaintext: [128]u8 = undefined;
         var ranges: [32]frame.AckRange = @as([32]frame.AckRange, @splat(.{ .gap = 0, .ack_range = 0 }));
         ranges[0] = .{ .gap = 0, .ack_range = largest_pn };
+        const pt_len = frame.encodeFrame(&plaintext, .{ .ack = .{
+            .largest_acked = largest_pn,
+            .ack_delay = 0,
+            .ranges = ranges,
+            .range_count = 1,
+            .ect0 = 0,
+            .ect1 = 0,
+            .ecn_ce = 0,
+            .has_ecn = false,
+        } });
+
+        return self.encrypt1Rtt(out, plaintext[0..pt_len]);
+    }
+
+    /// Build a 1-RTT ACK packet acknowledging exactly [smallest_pn, largest_pn].
+    /// Packets below smallest_pn are left unacknowledged.
+    pub fn buildAckRange(self: *TestClient, out: []u8, largest_pn: u62, smallest_pn: u62) usize {
+        var plaintext: [128]u8 = undefined;
+        var ranges: [32]frame.AckRange = @as([32]frame.AckRange, @splat(.{ .gap = 0, .ack_range = 0 }));
+        ranges[0] = .{ .gap = 0, .ack_range = largest_pn - smallest_pn };
         const pt_len = frame.encodeFrame(&plaintext, .{ .ack = .{
             .largest_acked = largest_pn,
             .ack_delay = 0,

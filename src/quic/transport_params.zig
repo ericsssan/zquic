@@ -5,8 +5,6 @@
 
 const std = @import("std");
 const varint = @import("varint.zig");
-const cid = @import("connection_id.zig");
-const ConnectionId = cid.ConnectionId;
 
 // ---------------------------------------------------------------------------
 // Transport parameter IDs (RFC 9000 §18.2)
@@ -55,9 +53,10 @@ pub const TransportParams = struct {
     /// RFC 9000 §18.2 parameter 0x00.  Variable length 0–20 bytes.
     original_destination_connection_id: ?[20]u8 = null,
     original_destination_connection_id_len: u8 = 0,
-    /// Retry source CID from the Retry packet we sent.
-    /// RFC 9000 §18.2 parameter 0x10.
-    retry_source_connection_id: ?ConnectionId = null,
+    /// Retry source CID: the SCID of the Retry packet the server sent.
+    /// RFC 9000 §18.2 parameter 0x10.  Variable length 0–20 bytes.
+    retry_source_connection_id: ?[20]u8 = null,
+    retry_source_connection_id_len: u8 = 0,
     /// Version information: list of supported QUIC versions.
     /// RFC 9369 parameter 0x11. Stored as raw bytes (4 bytes per version).
     version_information: ?[20]u8 = null,
@@ -140,10 +139,11 @@ pub fn encode(params: TransportParams, buf: []u8) usize {
     }
 
     if (params.retry_source_connection_id) |scid| {
+        const scid_len = params.retry_source_connection_id_len;
         pos += varint.encode(buf[pos..], TP_RETRY_SOURCE_CONNECTION_ID);
-        pos += varint.encode(buf[pos..], cid.len);
-        @memcpy(buf[pos..][0..cid.len], &scid.bytes);
-        pos += cid.len;
+        pos += varint.encode(buf[pos..], scid_len);
+        @memcpy(buf[pos..][0..scid_len], scid[0..scid_len]);
+        pos += scid_len;
     }
 
     if (params.version_information) |vi| {
@@ -189,6 +189,27 @@ pub fn encode(params: TransportParams, buf: []u8) usize {
 // ---------------------------------------------------------------------------
 // Decoding
 // ---------------------------------------------------------------------------
+
+/// True when an optional connection-ID parameter is present and equals `expected`
+/// byte for byte (RFC 9000 §7.3 authentication of handshake CIDs).
+pub fn cidEquals(value: ?[20]u8, value_len: u8, expected: []const u8) bool {
+    const v = value orelse return false;
+    if (value_len != expected.len) return false;
+    return std.mem.eql(u8, v[0..value_len], expected);
+}
+
+/// RFC 9000 §18.2: a server MUST treat receipt of original_destination_connection_id,
+/// preferred_address, retry_source_connection_id or stateless_reset_token from a
+/// client as a connection error of type TRANSPORT_PARAMETER_ERROR.
+pub fn checkSentByClient(params: TransportParams) error{TransportParameterError}!void {
+    if (params.original_destination_connection_id != null or
+        params.preferred_address != null or
+        params.retry_source_connection_id != null or
+        params.stateless_reset_token != null)
+    {
+        return error.TransportParameterError;
+    }
+}
 
 /// Decode transport parameters from `buf`.
 /// Unknown parameter IDs are silently skipped (RFC 9000 §18.1).
@@ -297,11 +318,13 @@ pub fn decode(buf: []const u8) !TransportParams {
                 params.active_connection_id_limit = v.value;
             },
             TP_INITIAL_SOURCE_CONNECTION_ID => {
-                const copy_len: u8 = @intCast(@min(param_len, 20));
-                var isci: [20]u8 = undefined;
-                @memcpy(isci[0..copy_len], param_data[0..copy_len]);
+                // RFC 9000 §17.2: connection IDs are at most 20 bytes. Truncating a
+                // longer value would let a mismatching CID compare equal (§7.3).
+                if (param_len > 20) return error.InvalidParams;
+                var isci: [20]u8 = @as([20]u8, @splat(0));
+                @memcpy(isci[0..param_len], param_data);
                 params.initial_source_connection_id = isci;
-                params.initial_source_connection_id_len = copy_len;
+                params.initial_source_connection_id_len = @intCast(param_len);
             },
             TP_ORIGINAL_DESTINATION_CONNECTION_ID => {
                 if (param_len > 20) return error.InvalidParams;
@@ -311,10 +334,11 @@ pub fn decode(buf: []const u8) !TransportParams {
                 params.original_destination_connection_id_len = @intCast(param_len);
             },
             TP_RETRY_SOURCE_CONNECTION_ID => {
-                if (param_len != cid.len) return error.InvalidParams;
-                var scid: ConnectionId = .{};
-                @memcpy(&scid.bytes, param_data);
+                if (param_len > 20) return error.InvalidParams;
+                var scid: [20]u8 = @as([20]u8, @splat(0));
+                @memcpy(scid[0..param_len], param_data);
                 params.retry_source_connection_id = scid;
+                params.retry_source_connection_id_len = @intCast(param_len);
             },
             TP_VERSION_INFORMATION => {
                 // RFC 9369: version_information is a list of 32-bit version numbers.
@@ -702,15 +726,18 @@ test "transport_params: retry_source_connection_id round-trip" {
     const testing = std.testing;
     var buf: [512]u8 = undefined;
 
-    const scid = ConnectionId{ .bytes = .{ 9, 10, 11, 12, 13, 14, 15, 16 } };
+    // 18 bytes: a non-default length (ngtcp2 uses 18-byte CIDs) must round-trip.
+    var scid: [20]u8 = @as([20]u8, @splat(0));
+    for (scid[0..18], 0..) |*b, i| b.* = @intCast(i + 9);
     const params = TransportParams{
         .retry_source_connection_id = scid,
+        .retry_source_connection_id_len = 18,
     };
     const n = encode(params, &buf);
     const decoded = try decode(buf[0..n]);
 
     try testing.expect(decoded.retry_source_connection_id != null);
-    try testing.expect(ConnectionId.eql(scid, decoded.retry_source_connection_id.?));
+    try testing.expect(cidEquals(decoded.retry_source_connection_id, decoded.retry_source_connection_id_len, scid[0..18]));
 }
 
 test "transport_params: both retry params encode/decode together" {
@@ -720,11 +747,13 @@ test "transport_params: both retry params encode/decode together" {
     const odcid_bytes = [8]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
     var odcid_raw: [20]u8 = @as([20]u8, @splat(0));
     @memcpy(odcid_raw[0..8], &odcid_bytes);
-    const scid = ConnectionId{ .bytes = .{ 9, 10, 11, 12, 13, 14, 15, 16 } };
+    var scid: [20]u8 = @as([20]u8, @splat(0));
+    scid[0..8].* = .{ 9, 10, 11, 12, 13, 14, 15, 16 };
     const params = TransportParams{
         .original_destination_connection_id = odcid_raw,
         .original_destination_connection_id_len = 8,
         .retry_source_connection_id = scid,
+        .retry_source_connection_id_len = 8,
     };
     const n = encode(params, &buf);
     const decoded = try decode(buf[0..n]);
@@ -732,7 +761,7 @@ test "transport_params: both retry params encode/decode together" {
     try testing.expect(decoded.original_destination_connection_id != null);
     try testing.expect(decoded.retry_source_connection_id != null);
     try testing.expectEqualSlices(u8, &odcid_bytes, decoded.original_destination_connection_id.?[0..8]);
-    try testing.expect(ConnectionId.eql(scid, decoded.retry_source_connection_id.?));
+    try testing.expect(cidEquals(decoded.retry_source_connection_id, decoded.retry_source_connection_id_len, scid[0..8]));
 }
 
 test "transport_params: original_destination_connection_id with length > 20 returns error" {
@@ -926,4 +955,31 @@ test "transport_params: preferred_address with invalid length returns error" {
     pos += 40;
 
     try testing.expectError(error.InvalidParams, decode(buf[0..pos]));
+}
+
+test "transport_params: initial_source_connection_id longer than 20 bytes is rejected" {
+    var buf: [64]u8 = undefined;
+    var pos: usize = 0;
+    pos += varint.encode(buf[pos..], TP_INITIAL_SOURCE_CONNECTION_ID);
+    pos += varint.encode(buf[pos..], 21);
+    @memset(buf[pos..][0..21], 0xaa);
+    pos += 21;
+    try std.testing.expectError(error.InvalidParams, decode(buf[0..pos]));
+}
+
+test "transport_params: server-only parameters from a client are rejected (RFC 9000 §18.2)" {
+    const testing = std.testing;
+    try checkSentByClient(.{});
+    try testing.expectError(error.TransportParameterError, checkSentByClient(.{ .original_destination_connection_id = @as([20]u8, @splat(1)), .original_destination_connection_id_len = 8 }));
+    try testing.expectError(error.TransportParameterError, checkSentByClient(.{ .retry_source_connection_id = @as([20]u8, @splat(1)), .retry_source_connection_id_len = 8 }));
+    try testing.expectError(error.TransportParameterError, checkSentByClient(.{ .stateless_reset_token = @as([16]u8, @splat(1)) }));
+    try testing.expectError(error.TransportParameterError, checkSentByClient(.{ .preferred_address = .{
+        .ipv4_addr = .{ 127, 0, 0, 1 },
+        .ipv4_port = 443,
+        .ipv6_addr = @as([16]u8, @splat(0)),
+        .ipv6_port = 0,
+        .cid = @as([20]u8, @splat(0)),
+        .cid_len = 8,
+        .reset_token = @as([16]u8, @splat(0)),
+    } }));
 }

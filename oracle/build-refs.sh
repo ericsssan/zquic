@@ -12,13 +12,25 @@ WWW="$ORACLE/www"
 mkdir -p "$BIN" "$CERTS" "$WWW" "$ORACLE/downloads"
 
 # ---- test fixtures ----------------------------------------------------------
-if [ ! -f "$CERTS/cert.pem" ] || [ ! -f "$CERTS/priv.key" ]; then
-  echo "==> generating P-256 cert + PKCS#8 key"
-  openssl ecparam -name prime256v1 -genkey -noout -out "$CERTS/ec.key" 2>/dev/null
-  openssl pkcs8 -topk8 -nocrypt -in "$CERTS/ec.key" -out "$CERTS/priv.key" 2>/dev/null
-  openssl req -new -x509 -key "$CERTS/priv.key" -out "$CERTS/cert.pem" -days 825 \
-    -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost,DNS:server,IP:127.0.0.1" 2>/dev/null
-  rm -f "$CERTS/ec.key"
+# A test CA (ca.pem) and a P-256 server leaf (cert.pem + priv.key) it signs, for
+# localhost / 127.0.0.1. Every client in the harness trusts ca.pem only, so the
+# zquic client exercises real chain + name verification (#86). Older fixture
+# dirs with a self-signed cert.pem (no ca.pem) are regenerated.
+if [ ! -f "$CERTS/ca.pem" ] || [ ! -f "$CERTS/cert.pem" ] || [ ! -f "$CERTS/priv.key" ]; then
+  echo "==> generating test CA + P-256 server cert + PKCS#8 key"
+  _ct=$(mktemp -d)
+  openssl ecparam -name prime256v1 -genkey -noout -out "$_ct/ca.key" 2>/dev/null
+  openssl req -new -x509 -key "$_ct/ca.key" -out "$CERTS/ca.pem" -days 825 \
+    -subj "/CN=zquic oracle test CA" \
+    -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" 2>/dev/null
+  openssl ecparam -name prime256v1 -genkey -noout -out "$_ct/ec.key" 2>/dev/null
+  openssl pkcs8 -topk8 -nocrypt -in "$_ct/ec.key" -out "$CERTS/priv.key" 2>/dev/null
+  openssl req -new -key "$CERTS/priv.key" -subj "/CN=localhost" -out "$_ct/leaf.csr" 2>/dev/null
+  printf '%s\n' "basicConstraints=critical,CA:FALSE" "keyUsage=critical,digitalSignature" \
+    "extendedKeyUsage=serverAuth" "subjectAltName=DNS:localhost,DNS:server,IP:127.0.0.1" > "$_ct/leaf.ext"
+  openssl x509 -req -in "$_ct/leaf.csr" -CA "$CERTS/ca.pem" -CAkey "$_ct/ca.key" -CAcreateserial \
+    -CAserial "$_ct/ca.srl" -days 825 -extfile "$_ct/leaf.ext" -out "$CERTS/cert.pem" 2>/dev/null
+  rm -rf "$_ct"
 fi
 if [ ! -f "$WWW/big.bin" ]; then
   echo "==> generating www test files"

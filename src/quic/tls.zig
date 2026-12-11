@@ -203,6 +203,8 @@ const ClientHelloData = struct {
     client_p256_pub: [65]u8,
     has_p256: bool,
     peer_transport_params: transport_params.TransportParams,
+    /// True when the ClientHello carried quic_transport_parameters (RFC 9001 §8.2).
+    has_transport_params: bool = false,
     alpn_names: [4][32]u8 = @splat(@splat(0)),
     alpn_lens: [4]u8 = @as([4]u8, @splat(0)),
     alpn_count: u8 = 0,
@@ -519,6 +521,12 @@ pub const TlsServer = struct {
             }
             if (!matched) return error.AlpnMismatch;
         }
+
+        // RFC 9001 §8.2: a ClientHello without quic_transport_parameters is fatal
+        // (missing_extension). RFC 9000 §18.2: server-only parameters from a client
+        // are TRANSPORT_PARAMETER_ERROR.
+        if (!ch.has_transport_params) return error.MissingExtension;
+        try transport_params.checkSentByClient(ch.peer_transport_params);
 
         // Store the client's transport parameters.
         self.peer_params = ch.peer_transport_params;
@@ -1160,7 +1168,10 @@ pub fn parseClientHello(data: []const u8) !ClientHelloData {
         }
 
         if (ext_type == EXT_QUIC_TRANSPORT_PARAMS) {
-            ch.peer_transport_params = try transport_params.decode(ext_data);
+            if (ch.has_transport_params) return error.IllegalParameter; // duplicate extension
+            ch.peer_transport_params = transport_params.decode(ext_data) catch
+                return error.TransportParameterError;
+            ch.has_transport_params = true;
         }
 
         if (ext_type == EXT_ALPN) {
@@ -1987,6 +1998,7 @@ test "tls: full handshake roundtrip: client Finished verifies correctly" {
         .client_p256_pub = @as([65]u8, @splat(0)),
         .has_p256 = false,
         .peer_transport_params = .{},
+        .has_transport_params = true,
         .has_aes_128_gcm = true,
     };
     @memcpy(ch.alpn_names[0][0..10], "hq-interop");
@@ -2092,6 +2104,7 @@ test "tls: P-256 ECDH: server accepts P-256-only client and produces handshake k
         .client_p256_pub = client_pub,
         .has_p256 = true,
         .peer_transport_params = .{},
+        .has_transport_params = true,
         .has_aes_128_gcm = true,
     };
 

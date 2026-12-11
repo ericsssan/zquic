@@ -7,5 +7,7 @@
 if [ "$ROLE" = "server" ]; then
   exec /server
 else
-  exec /client "$@"
+  # The quic-interop-runner gives clients no CA for the servers' certificates,
+  # so server verification has to be switched off explicitly here.
+  INSECURE_SKIP_VERIFY=1 exec /client "$@"
 fi

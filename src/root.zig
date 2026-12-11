@@ -22,6 +22,9 @@ pub const crypto = @import("quic/crypto.zig");
 pub const packet = @import("quic/packet.zig");
 pub const frame = @import("quic/frame.zig");
 pub const tls = @import("quic/tls.zig");
+/// Server certificate verification: trust stores (system or custom CA bundle),
+/// chain and RFC 9525 name checks used by the TLS client.
+pub const cert_verify = @import("quic/cert_verify.zig");
 pub const stream = @import("quic/stream.zig");
 pub const flow_control = @import("quic/flow_control.zig");
 pub const congestion = struct {
