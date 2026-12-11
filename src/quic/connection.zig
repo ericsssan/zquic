@@ -3467,7 +3467,11 @@ pub fn Connection(comptime max_streams: usize) type {
             while (it.next()) |st| {
                 if (st.send_offset <= st.send_acked) continue; // nothing unacked to re-drive
                 const off = st.send_acked;
-                const n = st.getSendData(off, &buf);
+                // Cap the read so the STREAM frame header plus data fits in
+                // pkt_scratch (MAX_SEND_PACKET_SIZE), matching the CRYPTO
+                // retransmit path. Reading a full MAX_SEND_PACKET_SIZE here let
+                // encodeFrame write past the end of pkt_scratch.
+                const n = st.getSendData(off, buf[0 .. MAX_SEND_PACKET_SIZE - 100]);
                 const fin = st.send_fin and (off + n >= st.send_offset);
                 if (n > 0 or fin) {
                     self.encryptAndEnqueueStreamFrame(st.id, @intCast(off), buf[0..n], fin) catch return false;
@@ -4532,6 +4536,7 @@ pub fn Connection(comptime max_streams: usize) type {
         /// Low-level: encrypt and enqueue a STREAM frame at an explicit offset.
         /// Does NOT advance stream.send_offset (caller is responsible for that).
         fn encryptAndEnqueueStreamFrame(self: *Self, id: u62, offset: u62, data: []const u8, fin: bool) !void {
+            if (streamFrameLen(id, offset, data.len) > self.pkt_scratch.len) return error.PacketTooLarge;
             self.idle_ping_count = 0; // real data → reset idle PING counter
             var fpos: usize = 0;
             fpos += frame.encodeFrame(self.pkt_scratch[fpos..], .{ .stream = .{
@@ -4552,7 +4557,17 @@ pub fn Connection(comptime max_streams: usize) type {
         }
 
         /// Build a 0-RTT long header packet containing a STREAM frame.
+        /// Encoded size of a STREAM frame (with LEN; OFF only when offset != 0),
+        /// mirroring frame.encodeFrame. Used to refuse a frame that would not
+        /// fit in pkt_scratch before anything is written to it.
+        fn streamFrameLen(id: u62, offset: u62, data_len: usize) usize {
+            const off_len: usize = if (offset != 0) varint.encodedLen(offset) else 0;
+            const len_len: usize = if (data_len > std.math.maxInt(u62)) 8 else varint.encodedLen(@intCast(data_len));
+            return 1 + @as(usize, varint.encodedLen(id)) + off_len + len_len + data_len;
+        }
+
         fn encryptAndEnqueueZeroRttStreamFrame(self: *Self, id: u62, offset: u62, data: []const u8, fin: bool, zk: crypto.PacketKeys) !void {
+            if (streamFrameLen(id, offset, data.len) > self.pkt_scratch.len) return error.PacketTooLarge;
             self.idle_ping_count = 0;
             var fpos: usize = 0;
             fpos += frame.encodeFrame(self.pkt_scratch[fpos..], .{ .stream = .{
