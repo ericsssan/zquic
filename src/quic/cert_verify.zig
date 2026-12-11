@@ -8,7 +8,24 @@
 //!   * each certificate is signed by the next one, and every issuer the server
 //!     presented is a CA (basicConstraints cA=TRUE, and keyCertSign when
 //!     keyUsage is present) — otherwise any leaf could mint certificates;
-//!   * the chain ends at a trust anchor in the caller's `Certificate.Bundle`;
+//!   * no issuer, trust anchor included, has more CA certificates below it
+//!     than its pathLenConstraint allows (RFC 5280 §4.2.1.9; self-issued
+//!     certificates are not counted);
+//!   * when the leaf or an issuer carries extendedKeyUsage, it includes
+//!     serverAuth or anyExtendedKeyUsage (RFC 5280 §4.2.1.12; for issuers, the
+//!     EKU-chaining rule used by browsers and Go), so a certificate restricted
+//!     to client authentication or e-mail cannot authenticate a server; the
+//!     trust anchor's own extendedKeyUsage is held to the same rule;
+//!   * no certificate the server presented has a critical extension this
+//!     module does not process (RFC 5280 §4.2), and no issuer it presented
+//!     carries nameConstraints, which are not processed yet (fail closed);
+//!   * the chain ends at a trust anchor in the caller's `Certificate.Bundle`.
+//!     The anchor is held to the same fail-closed rules as a presented issuer:
+//!     it is rejected when it carries nameConstraints (critical or not) or a
+//!     critical extension this module does not process, when its
+//!     basicConstraints is malformed, when its pathLenConstraint is exceeded,
+//!     and when its extendedKeyUsage excludes serverAuth. Its cA flag and
+//!     keyUsage are not checked: the caller chose to trust it as an issuer;
 //!   * the leaf matches the reference name per RFC 9525: DNS names against
 //!     dNSName SANs (exact or a whole leftmost-label wildcard), IP literals
 //!     against iPAddress SANs. The subject CN is never consulted (§6.3).
@@ -51,6 +68,9 @@ pub fn verifyChain(body: []const u8, trust: *const Bundle, server_name: []const 
     // the buffer, and the previous certificate is needed to check the next.
     var bufs: [2][max_cert_len + pad_len]u8 = undefined;
     var prev: ?Certificate.Parsed = null;
+    // Non-self-issued intermediate CAs between the leaf and the certificate
+    // being processed, for pathLenConstraint (RFC 5280 §6.1.4 (l), (m)).
+    var cas_below: usize = 0;
     var n: usize = 0;
     while (p < body.len) : (n += 1) {
         if (n == max_chain_len) return error.BadCertificate;
@@ -68,28 +88,57 @@ pub fn verifyChain(body: []const u8, trust: *const Bundle, server_name: []const 
         const parsed = try parseUntrusted(&bufs[n % 2], der);
 
         if (prev) |subject| {
-            // RFC 5280 §6.1.4 (k), (n): an issuer must be a CA allowed to sign certs.
-            if (!isCaForCertSigning(parsed)) return error.BadCertificate;
+            // RFC 5280 §6.1.4 (k), (l), (m), (n): an issuer must be a CA allowed
+            // to sign certificates, with no more CAs below it than its pathLen.
+            try checkIssuer(parsed, cas_below);
+            // nameConstraints are not processed yet: fail closed rather than
+            // let a constrained CA issue for names outside its subtrees.
+            if (findExtension(parsed, &oid_name_constraints) != null) return error.BadCertificate;
             try issuerSignatureSane(parsed);
             subject.verify(parsed, now_sec) catch |err| return mapVerifyError(err);
+            if (!isSelfIssued(parsed)) cas_below += 1;
         } else {
             try verifyServerName(parsed, server_name);
+            if (!ekuAllowsServerAuth(parsed)) return error.BadCertificate;
         }
+        if (hasUnhandledCriticalExtension(parsed)) return error.BadCertificate;
 
-        if (trust.verify(parsed, now_sec)) |_| {
-            return;
-        } else |err| switch (err) {
-            error.CertificateIssuerNotFound => {},
-            else => |e| return mapVerifyError(e),
-        }
-        prev = parsed;
+        const anchor = (try findAnchor(trust, parsed)) orelse {
+            prev = parsed;
+            continue;
+        };
+        // A malformed basicConstraints would read as no pathLenConstraint.
+        if (findExtension(anchor, &oid_basic_constraints) != null and basicConstraints(anchor) == null)
+            return error.BadCertificate;
+        // A trust anchor's own pathLenConstraint still bounds the CAs below it.
+        // Its cA flag and keyUsage are not checked: the caller chose to trust it.
+        if (pathLenOf(anchor)) |limit| if (cas_below > limit) return error.BadCertificate;
+        // An anchor whose extendedKeyUsage excludes serverAuth (an e-mail-only
+        // root, say) does not authenticate servers.
+        if (!ekuAllowsServerAuth(anchor)) return error.BadCertificate;
+        // What is not processed fails closed on an anchor too: a name-
+        // constrained root (critical or not) would otherwise anchor any name,
+        // and this also covers a constrained CA that the caller trusts directly
+        // and the server presents as an issuer.
+        if (findExtension(anchor, &oid_name_constraints) != null or hasUnhandledCriticalExtension(anchor))
+            return error.BadCertificate;
+        try issuerSignatureSane(anchor);
+        parsed.verify(anchor, now_sec) catch |err| return mapVerifyError(err);
+        return;
     }
     return error.UnknownCa;
 }
 
 /// Add one DER certificate to `bundle` (std only loads bundles from PEM files).
+/// The certificate gets the same structural checks as one from the network,
+/// including its RSA key, which std parses whenever the anchor signs a chain.
 pub fn addDerToBundle(bundle: *Bundle, gpa: std.mem.Allocator, der: []const u8, now_sec: i64) !void {
     if (!certShapeOk(der)) return error.BadCertificate;
+    {
+        const buf = try gpa.alloc(u8, der.len + pad_len);
+        defer gpa.free(buf);
+        try issuerSignatureSane(try parseUntrusted(buf, der));
+    }
     const start: u32 = @intCast(bundle.bytes.items.len);
     try bundle.bytes.appendSlice(gpa, der);
     try bundle.parseCert(gpa, start, now_sec);
@@ -151,8 +200,10 @@ fn readU24(b: *const [3]u8) usize {
     return (@as(usize, b[0]) << 16) | (@as(usize, b[1]) << 8) | b[2];
 }
 
-fn parseUntrusted(buf: *[max_cert_len + pad_len]u8, der: []const u8) Error!Certificate.Parsed {
+/// Parse `der` from a zero-padded copy in `buf` (at least der.len + pad_len).
+fn parseUntrusted(buf: []u8, der: []const u8) Error!Certificate.Parsed {
     if (!certShapeOk(der)) return error.BadCertificate;
+    if (buf.len < der.len + pad_len) return error.BadCertificate;
     @memcpy(buf[0..der.len], der);
     @memset(buf[der.len..][0..pad_len], 0);
     const cert: Certificate = .{ .buffer = buf[0 .. der.len + pad_len], .index = 0 };
@@ -164,6 +215,14 @@ fn parseUntrusted(buf: *[max_cert_len + pad_len]u8, der: []const u8) Error!Certi
     };
     for (slices) |s| if (s.start > s.end or s.end > der.len) return error.BadCertificate;
     return parsed;
+}
+
+/// The trust anchor in `trust` named as `subject`'s issuer, or null.
+/// Anchors were parsed by std when the bundle was loaded.
+fn findAnchor(trust: *const Bundle, subject: Certificate.Parsed) Error!?Certificate.Parsed {
+    const index = trust.find(subject.issuer()) orelse return null;
+    const cert: Certificate = .{ .buffer = trust.bytes.items, .index = index };
+    return cert.parse() catch error.BadCertificate;
 }
 
 /// An RSA issuer key is DER inside a BIT STRING, which `certShapeOk` does not
@@ -320,17 +379,36 @@ fn extensions(der: []const u8, outer: Tlv) bool {
         var val = readTlv(der, oid.end, ext.end) orelse return false;
         if (val.id & 0x1f == 0x01) { // std treats any tag number 1 as `critical`
             if (val.id != 0x01) return false;
+            // A DER BOOLEAN is one octet, 0x00 or 0xFF (X.690 §8.2, §11.1).
+            if (val.end - val.start != 1) return false;
+            if (der[val.start] != 0x00 and der[val.start] != 0xff) return false;
             val = readTlv(der, val.end, ext.end) orelse return false;
         }
         if (val.id != 0x04 or val.end != ext.end) return false;
         if (std.mem.eql(u8, der[oid.start..oid.end], &oid_subject_alt_name) and
             !generalNames(der[val.start..val.end])) return false;
+        // RFC 5280 §4.2: at most one instance of each extension. std keeps the
+        // last subjectAltName and findExtension the first of the others, so a
+        // repeated extension could be read two ways.
+        if (oidSeenBefore(der, exts.start, pos, der[oid.start..oid.end])) return false;
         pos = ext.end;
     }
     return true;
 }
 
 const oid_subject_alt_name = [_]u8{ 0x55, 0x1d, 0x11 };
+
+/// True when an Extension in der[start..end] (already shape-checked) has `oid`.
+fn oidSeenBefore(der: []const u8, start: usize, end: usize, oid: []const u8) bool {
+    var pos = start;
+    while (pos < end) {
+        const ext = readTlv(der, pos, end) orelse return false;
+        const id = readTlv(der, ext.start, ext.end) orelse return false;
+        if (std.mem.eql(u8, der[id.start..id.end], oid)) return true;
+        pos = ext.end;
+    }
+    return false;
+}
 
 /// GeneralNames ::= SEQUENCE OF GeneralName, filling the extnValue exactly.
 fn generalNames(value: []const u8) bool {
@@ -387,22 +465,135 @@ fn findExtension(parsed: Certificate.Parsed, oid: []const u8) ?[]const u8 {
 
 const oid_basic_constraints = [_]u8{ 0x55, 0x1d, 0x13 };
 const oid_key_usage = [_]u8{ 0x55, 0x1d, 0x0f };
+const oid_ext_key_usage = [_]u8{ 0x55, 0x1d, 0x25 };
+const oid_name_constraints = [_]u8{ 0x55, 0x1d, 0x1e };
+const oid_any_ext_key_usage = [_]u8{ 0x55, 0x1d, 0x25, 0x00 };
+const oid_kp_server_auth = [_]u8{ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01 };
 
-/// basicConstraints cA=TRUE, and keyCertSign set when keyUsage is present.
-fn isCaForCertSigning(parsed: Certificate.Parsed) bool {
-    const bc = findExtension(parsed, &oid_basic_constraints) orelse return false;
-    const seq = readTlv(bc, 0, bc.len) orelse return false;
-    if (seq.id != 0x30) return false;
-    const ca = readTlv(bc, seq.start, seq.end) orelse return false; // cA DEFAULT FALSE
-    if (ca.id != 0x01 or ca.end - ca.start != 1 or bc[ca.start] == 0) return false;
+/// pathLenConstraint values at or above this are treated as unlimited.
+const path_len_unlimited = std.math.maxInt(u32);
+
+/// A parsed basicConstraints extension.
+const BasicConstraints = struct { ca: bool, path_len: ?u32 };
+
+/// BasicConstraints ::= SEQUENCE { cA BOOLEAN DEFAULT FALSE,
+///                                 pathLenConstraint INTEGER (0..MAX) OPTIONAL }
+/// Null when absent or malformed.
+fn basicConstraints(parsed: Certificate.Parsed) ?BasicConstraints {
+    const bc = findExtension(parsed, &oid_basic_constraints) orelse return null;
+    const seq = expect(bc, 0, bc.len, 0x30) orelse return null;
+    if (seq.end != bc.len) return null;
+    var out: BasicConstraints = .{ .ca = false, .path_len = null };
+    var pos = seq.start;
+    if (pos < seq.end and bc[pos] == 0x01) {
+        const ca = readTlv(bc, pos, seq.end) orelse return null;
+        if (ca.end - ca.start != 1) return null;
+        // DER (X.690 §11.1): TRUE is 0xFF. Any other non-zero octet is malformed.
+        out.ca = switch (bc[ca.start]) {
+            0xff => true,
+            0x00 => false,
+            else => return null,
+        };
+        pos = ca.end;
+    }
+    if (pos < seq.end) {
+        const pl = expect(bc, pos, seq.end, 0x02) orelse return null;
+        const digits = bc[pl.start..pl.end];
+        if (digits.len == 0 or digits[0] & 0x80 != 0) return null; // negative
+        var v: u64 = 0;
+        for (digits) |d| {
+            v = (v << 8) | d;
+            if (v >= path_len_unlimited) break;
+        }
+        out.path_len = @intCast(@min(v, path_len_unlimited));
+        pos = pl.end;
+    }
+    if (pos != seq.end) return null;
+    return out;
+}
+
+/// The pathLenConstraint of a CA certificate, or null when it has none.
+fn pathLenOf(parsed: Certificate.Parsed) ?u32 {
+    const bc = basicConstraints(parsed) orelse return null;
+    return if (bc.ca) bc.path_len else null;
+}
+
+/// An issuer the server presented, with `cas_below` non-self-issued CA
+/// certificates between it and the leaf: basicConstraints cA=TRUE, no
+/// pathLenConstraint smaller than `cas_below`, keyCertSign when keyUsage is
+/// present, and serverAuth when extendedKeyUsage is present.
+fn checkIssuer(parsed: Certificate.Parsed, cas_below: usize) Error!void {
+    const bc = basicConstraints(parsed) orelse return error.BadCertificate;
+    if (!bc.ca) return error.BadCertificate;
+    if (bc.path_len) |limit| if (cas_below > limit) return error.BadCertificate;
 
     if (findExtension(parsed, &oid_key_usage)) |ku| {
-        const bits = readTlv(ku, 0, ku.len) orelse return false;
-        if (bits.id != 0x03 or bits.end - bits.start < 2) return false;
+        const bits = expect(ku, 0, ku.len, 0x03) orelse return error.BadCertificate;
+        if (bits.end - bits.start < 2) return error.BadCertificate;
         // KeyUsage bit 5 (keyCertSign) is 0x04 in the first content octet.
-        if (ku[bits.start + 1] & 0x04 == 0) return false;
+        if (ku[bits.start + 1] & 0x04 == 0) return error.BadCertificate;
     }
-    return true;
+    if (!ekuAllowsServerAuth(parsed)) return error.BadCertificate;
+}
+
+/// True when `parsed` has no extendedKeyUsage, or one that lists serverAuth
+/// or anyExtendedKeyUsage. A malformed extension never allows anything.
+fn ekuAllowsServerAuth(parsed: Certificate.Parsed) bool {
+    const eku = findExtension(parsed, &oid_ext_key_usage) orelse return true;
+    const seq = expect(eku, 0, eku.len, 0x30) orelse return false;
+    if (seq.end != eku.len or seq.end == seq.start) return false;
+    var pos = seq.start;
+    var allowed = false;
+    while (pos < seq.end) {
+        const oid = expect(eku, pos, seq.end, 0x06) orelse return false;
+        const v = eku[oid.start..oid.end];
+        if (std.mem.eql(u8, v, &oid_kp_server_auth) or std.mem.eql(u8, v, &oid_any_ext_key_usage)) allowed = true;
+        pos = oid.end;
+    }
+    return allowed;
+}
+
+/// True when `parsed` has a critical extension other than the ones this module
+/// processes: basicConstraints, keyUsage, extendedKeyUsage, subjectAltName
+/// (RFC 5280 §4.2: such a certificate MUST be rejected). std ignores the
+/// critical flag. The DER was shape-checked by `certShapeOk`.
+fn hasUnhandledCriticalExtension(parsed: Certificate.Parsed) bool {
+    return unhandledCriticalAt(parsed.certificate.buffer, parsed.certificate.index);
+}
+
+fn unhandledCriticalAt(bytes: []const u8, index: usize) bool {
+    const handled = [_][]const u8{ &oid_basic_constraints, &oid_key_usage, &oid_ext_key_usage, &oid_subject_alt_name };
+    const cert = readTlv(bytes, index, bytes.len) orelse return true;
+    const tbs = readTlv(bytes, cert.start, cert.end) orelse return true;
+    var pos = tbs.start;
+    while (pos < tbs.end) {
+        const field = readTlv(bytes, pos, tbs.end) orelse return true;
+        pos = field.end;
+        if (field.id != 0xa3) continue;
+        const exts = readTlv(bytes, field.start, field.end) orelse return true;
+        var e = exts.start;
+        while (e < exts.end) {
+            const ext = readTlv(bytes, e, exts.end) orelse return true;
+            e = ext.end;
+            const oid = readTlv(bytes, ext.start, ext.end) orelse return true;
+            const crit = readTlv(bytes, oid.end, ext.end) orelse return true;
+            if (crit.id != 0x01) continue;
+            // Anything but a one-octet BOOLEAN is malformed: fail closed.
+            if (crit.end - crit.start != 1) return true;
+            if (bytes[crit.start] == 0) continue;
+            const id = bytes[oid.start..oid.end];
+            for (handled) |h| {
+                if (std.mem.eql(u8, id, h)) break;
+            } else return true;
+        }
+    }
+    return false;
+}
+
+/// Issuer and subject names are identical (RFC 5280 §6.1: self-issued
+/// certificates do not count towards pathLenConstraint).
+fn isSelfIssued(parsed: Certificate.Parsed) bool {
+    return std.mem.eql(u8, parsed.issuer(), parsed.subject());
 }
 
 /// RFC 9525 §6: match the reference identity against the leaf's SANs.
@@ -714,4 +905,298 @@ test "cert_verify: bounded fuzz of verifyChain over a mutated leaf never panics"
     }
     // Only edits that leave the signed bytes intact can still verify.
     try std.testing.expect(accepted < 50_000 / 64);
+}
+
+// ---------------------------------------------------------------------------
+// RSA chains and issuer constraints (RFC 5280 §4.2.1.3, §4.2.1.9, §4.2.1.12),
+// using the fixtures from testdata/pki/rsa/gen.sh
+// ---------------------------------------------------------------------------
+
+const rsa_pki = struct {
+    fn der(comptime name: []const u8) []const u8 {
+        return @embedFile("testdata/pki/rsa/" ++ name ++ ".der");
+    }
+
+    /// Anchors: the RSA root, and a root with pathLenConstraint 0.
+    fn trust(gpa: std.mem.Allocator) !Bundle {
+        var b: Bundle = .empty;
+        errdefer b.deinit(gpa);
+        try addDerToBundle(&b, gpa, der("root"), 0);
+        try addDerToBundle(&b, gpa, der("root_pl0"), 0);
+        return b;
+    }
+
+    fn verify(store: *const Bundle, name: []const u8, ders: []const []const u8) Error!void {
+        var buf: [4 * max_cert_len]u8 = undefined;
+        return verifyChain(test_pki.body(&buf, ders), store, name, test_pki.now(std.testing.io));
+    }
+};
+
+test "cert_verify: an RSA root, intermediate and leaf chain verifies" {
+    const gpa = std.testing.allocator;
+    var trust = try rsa_pki.trust(gpa);
+    defer trust.deinit(gpa);
+    const d = rsa_pki.der;
+    try rsa_pki.verify(&trust, "localhost", &.{ d("leaf"), d("inter") });
+    try rsa_pki.verify(&trust, "127.0.0.1", &.{ d("leaf"), d("inter") });
+    // The server may also send the root.
+    try rsa_pki.verify(&trust, "localhost", &.{ d("leaf"), d("inter"), d("root") });
+    // The name and the anchor are still required.
+    try std.testing.expectError(error.CertificateHostMismatch, rsa_pki.verify(&trust, "example.com", &.{ d("leaf"), d("inter") }));
+    try std.testing.expectError(error.UnknownCa, rsa_pki.verify(&trust, "localhost", &.{d("leaf")}));
+    var p256_only = try test_pki.trust(gpa);
+    defer p256_only.deinit(gpa);
+    try std.testing.expectError(error.UnknownCa, rsa_pki.verify(&p256_only, "localhost", &.{ d("leaf"), d("inter") }));
+}
+
+test "cert_verify: an issuer that is not a CA allowed to sign certificates is rejected" {
+    const gpa = std.testing.allocator;
+    var trust = try rsa_pki.trust(gpa);
+    defer trust.deinit(gpa);
+    const d = rsa_pki.der;
+    const cases = [_][2][]const u8{
+        .{ d("leaf_noca"), d("noca") }, // basicConstraints cA=FALSE
+        .{ d("leaf_nobc"), d("nobc") }, // no basicConstraints
+        .{ d("leaf_nokcs"), d("nokcs") }, // keyUsage without keyCertSign
+    };
+    for (cases) |c| try std.testing.expectError(error.BadCertificate, rsa_pki.verify(&trust, "localhost", &c));
+}
+
+test "cert_verify: extendedKeyUsage must allow serverAuth on the leaf and on issuers" {
+    const gpa = std.testing.allocator;
+    var trust = try rsa_pki.trust(gpa);
+    defer trust.deinit(gpa);
+    const d = rsa_pki.der;
+    // Leaf: no EKU, serverAuth or anyExtendedKeyUsage are accepted.
+    try rsa_pki.verify(&trust, "localhost", &.{ d("leaf_noeku"), d("inter") });
+    try rsa_pki.verify(&trust, "localhost", &.{ d("leaf_anyeku"), d("inter") });
+    // A client-authentication certificate cannot authenticate a server.
+    try std.testing.expectError(error.BadCertificate, rsa_pki.verify(&trust, "localhost", &.{ d("leaf_clientauth"), d("inter") }));
+    // Issuers: a CA restricted to serverAuth may issue server certificates;
+    // one restricted to e-mail protection may not.
+    try rsa_pki.verify(&trust, "localhost", &.{ d("leaf_ekuserver"), d("ekuserver") });
+    try std.testing.expectError(error.BadCertificate, rsa_pki.verify(&trust, "localhost", &.{ d("leaf_ekuemail"), d("ekuemail") }));
+}
+
+test "cert_verify: pathLenConstraint bounds the CAs below an issuer or trust anchor" {
+    const gpa = std.testing.allocator;
+    var trust = try rsa_pki.trust(gpa);
+    defer trust.deinit(gpa);
+    const d = rsa_pki.der;
+    // pathlen 0: the CA may issue only end-entity certificates.
+    try std.testing.expectError(error.BadCertificate, rsa_pki.verify(&trust, "localhost", &.{ d("leaf_pl0_sub"), d("pl0_sub"), d("pl0") }));
+    // pathlen 1 allows one CA below it.
+    try rsa_pki.verify(&trust, "localhost", &.{ d("leaf_pl1_sub"), d("pl1_sub"), d("pl1") });
+    // A self-issued certificate (key rollover) does not count.
+    try rsa_pki.verify(&trust, "localhost", &.{ d("leaf_pl0_rollover"), d("pl0_rollover"), d("pl0") });
+    // The anchor's own pathlen 0 applies too.
+    try rsa_pki.verify(&trust, "localhost", &.{d("leaf_r0")});
+    try std.testing.expectError(error.BadCertificate, rsa_pki.verify(&trust, "localhost", &.{ d("leaf_r0_inter"), d("r0_inter") }));
+}
+
+test "cert_verify: an RSA trust anchor with a malformed public key is refused" {
+    const gpa = std.testing.allocator;
+    const root = @embedFile("testdata/pki/rsa/root.der");
+    // RSAPublicKey ::= SEQUENCE { modulus INTEGER, ... } inside the BIT STRING:
+    // retag the modulus so std would misread it.
+    const rsa_key_prefix = [_]u8{ 0x30, 0x82, 0x01, 0x0a, 0x02, 0x82, 0x01, 0x01 };
+    const at = std.mem.indexOf(u8, root, &rsa_key_prefix) orelse return error.TestUnexpectedResult;
+    var bad: [root.len]u8 = root[0..root.len].*;
+    bad[at + 4] = 0x04;
+    var b: Bundle = .empty;
+    defer b.deinit(gpa);
+    try std.testing.expectError(error.BadCertificate, addDerToBundle(&b, gpa, &bad, 0));
+    try addDerToBundle(&b, gpa, root, 0);
+}
+
+test "cert_verify: a repeated extension is rejected" {
+    // Repeat the leaf's first extension. Signature validity is irrelevant: the
+    // shape check runs first.
+    const leaf = test_pki.leaf;
+    const cert = readTlv(leaf, 0, leaf.len).?;
+    const tbs = readTlv(leaf, cert.start, cert.end).?;
+    var pos = tbs.start;
+    const ext_field_start = while (pos < tbs.end) {
+        const f = readTlv(leaf, pos, tbs.end).?;
+        if (f.id == 0xa3) break pos;
+        pos = f.end;
+    } else return error.TestUnexpectedResult;
+    const ext_field = readTlv(leaf, ext_field_start, tbs.end).?;
+    const exts = readTlv(leaf, ext_field.start, ext_field.end).?;
+    const first = readTlv(leaf, exts.start, exts.end).?;
+    const first_bytes = leaf[exts.start..first.end];
+
+    var a: [max_cert_len]u8 = undefined;
+    var b: [max_cert_len]u8 = undefined;
+    var n: usize = 0;
+    for ([_][]const u8{ leaf[exts.start..exts.end], first_bytes }) |part| {
+        @memcpy(a[n..][0..part.len], part);
+        n += part.len;
+    }
+    const new_exts = encodeTlv(&b, 0x30, a[0..n]);
+    var c: [max_cert_len]u8 = undefined;
+    const new_field = encodeTlv(&c, 0xa3, new_exts);
+    n = 0;
+    for ([_][]const u8{ leaf[tbs.start..ext_field_start], new_field }) |part| {
+        @memcpy(a[n..][0..part.len], part);
+        n += part.len;
+    }
+    const new_tbs = encodeTlv(&b, 0x30, a[0..n]);
+    n = 0;
+    for ([_][]const u8{ new_tbs, leaf[tbs.end..cert.end] }) |part| {
+        @memcpy(a[n..][0..part.len], part);
+        n += part.len;
+    }
+    const mutated = encodeTlv(&c, 0x30, a[0..n]);
+    try std.testing.expect(!certShapeOk(mutated));
+    // The same reconstruction without the repeat is accepted.
+    try std.testing.expect(certShapeOk(leaf));
+}
+
+test "cert_verify: an issuer with nameConstraints is rejected (not processed yet)" {
+    const gpa = std.testing.allocator;
+    var trust = try rsa_pki.trust(gpa);
+    defer trust.deinit(gpa);
+    const d = rsa_pki.der;
+    // nc is constrained to corp.example and issued a localhost leaf.
+    try std.testing.expectError(error.BadCertificate, rsa_pki.verify(&trust, "localhost", &.{ d("leaf_nc"), d("nc") }));
+}
+
+test "cert_verify: a certificate with an unhandled critical extension is rejected" {
+    const gpa = std.testing.allocator;
+    var trust = try rsa_pki.trust(gpa);
+    defer trust.deinit(gpa);
+    const d = rsa_pki.der;
+    try std.testing.expectError(error.BadCertificate, rsa_pki.verify(&trust, "localhost", &.{ d("leaf_crit"), d("inter") }));
+    // The same leaf profile without it verifies (leaf.der).
+    try rsa_pki.verify(&trust, "localhost", &.{ d("leaf"), d("inter") });
+}
+
+test "cert_verify: a trust anchor whose extendedKeyUsage excludes serverAuth does not authenticate servers" {
+    const gpa = std.testing.allocator;
+    var trust: Bundle = .empty;
+    defer trust.deinit(gpa);
+    try addDerToBundle(&trust, gpa, rsa_pki.der("root_ekuemail"), 0);
+    try std.testing.expectError(error.BadCertificate, rsa_pki.verify(&trust, "localhost", &.{rsa_pki.der("leaf_root_ekuemail")}));
+}
+
+test "cert_verify: basicConstraints cA is TRUE only as the DER octet 0xFF" {
+    const inter = @embedFile("testdata/pki/rsa/inter.der");
+    // extnValue of basicConstraints CA:TRUE: SEQUENCE { BOOLEAN 0xFF }.
+    const bc_true = [_]u8{ 0x04, 0x05, 0x30, 0x03, 0x01, 0x01, 0xff };
+    const at = std.mem.indexOf(u8, inter, &bc_true) orelse return error.TestUnexpectedResult;
+    var buf: [max_cert_len + pad_len]u8 = undefined;
+    try checkIssuer(try parseUntrusted(&buf, inter), 0);
+    var m: [inter.len]u8 = inter.*;
+    for ([_]u8{ 0x01, 0x80, 0xfe }) |v| {
+        m[at + bc_true.len - 1] = v;
+        try std.testing.expectError(error.BadCertificate, checkIssuer(try parseUntrusted(&buf, &m), 0));
+    }
+}
+
+test "cert_verify: an issuer with non-critical nameConstraints is rejected too" {
+    const gpa = std.testing.allocator;
+    var trust = try rsa_pki.trust(gpa);
+    defer trust.deinit(gpa);
+    const d = rsa_pki.der;
+    // Not caught by the critical-extension rule, only by the nameConstraints one.
+    try std.testing.expectError(error.BadCertificate, rsa_pki.verify(&trust, "localhost", &.{ d("leaf_nc_noncrit"), d("nc_noncrit") }));
+}
+
+test "cert_verify: a trust anchor with nameConstraints or an unhandled critical extension is rejected" {
+    const gpa = std.testing.allocator;
+    const d = rsa_pki.der;
+    const cases = [_][2][]const u8{
+        .{ d("root_nc"), d("leaf_root_nc") }, // critical nameConstraints
+        .{ d("root_nc_noncrit"), d("leaf_root_nc_noncrit") }, // non-critical nameConstraints
+        .{ d("root_crit"), d("leaf_root_crit") }, // unknown critical extension
+    };
+    for (cases) |c| {
+        var trust: Bundle = .empty;
+        defer trust.deinit(gpa);
+        try addDerToBundle(&trust, gpa, c[0], 0);
+        try std.testing.expectError(error.BadCertificate, rsa_pki.verify(&trust, "localhost", &.{c[1]}));
+        // Sending the anchor along changes nothing.
+        try std.testing.expectError(error.BadCertificate, rsa_pki.verify(&trust, "localhost", &.{ c[1], c[0] }));
+    }
+}
+
+test "cert_verify: a name-constrained CA that is itself trusted cannot skip the issuer rule" {
+    const gpa = std.testing.allocator;
+    const d = rsa_pki.der;
+    const cases = [_][2][]const u8{
+        .{ d("nc"), d("leaf_nc") },
+        .{ d("nc_noncrit"), d("leaf_nc_noncrit") },
+    };
+    for (cases) |c| {
+        var trust = try rsa_pki.trust(gpa);
+        defer trust.deinit(gpa);
+        try addDerToBundle(&trust, gpa, c[0], 0);
+        // findAnchor matches the constrained CA directly as the leaf's issuer.
+        try std.testing.expectError(error.BadCertificate, rsa_pki.verify(&trust, "localhost", &.{ c[1], c[0] }));
+        try std.testing.expectError(error.BadCertificate, rsa_pki.verify(&trust, "localhost", &.{c[1]}));
+    }
+}
+
+/// A certificate-shaped DER blob, SEQUENCE { SEQUENCE { [3] { SEQUENCE {
+/// Extension { nameConstraints, critical, extnValue } } } } }, with `crit`
+/// as the full critical TLV. Returns the cert and its [3] field.
+fn testCritCert(buf: *[4][64]u8, crit: []const u8) struct { cert: []const u8, field: []const u8 } {
+    var content: [32]u8 = undefined;
+    const parts = [_][]const u8{ &.{ 0x06, 0x03, 0x55, 0x1d, 0x1e }, crit, &.{ 0x04, 0x02, 0x30, 0x00 } };
+    var n: usize = 0;
+    for (parts) |p| {
+        @memcpy(content[n..][0..p.len], p);
+        n += p.len;
+    }
+    const ext = encodeTlv(&buf[0], 0x30, content[0..n]);
+    const exts = encodeTlv(&buf[1], 0x30, ext);
+    const field = encodeTlv(&buf[2], 0xa3, exts);
+    const tbs = encodeTlv(&buf[3], 0x30, field);
+    const cert = encodeTlv(&buf[0], 0x30, tbs);
+    return .{ .cert = cert, .field = field };
+}
+
+test "cert_verify: a critical flag that is not a one-octet DER BOOLEAN fails closed" {
+    var buf: [4][64]u8 = undefined;
+    // Two-octet BOOLEAN: malformed, so neither the shape check nor the
+    // critical-extension scan may read it as "not critical".
+    for ([_][]const u8{ &.{ 0x01, 0x02, 0x00, 0xff }, &.{ 0x01, 0x02, 0x00, 0x00 }, &.{ 0x01, 0x00 } }) |crit| {
+        const t = testCritCert(&buf, crit);
+        try std.testing.expect(!extensions(t.field, readTlv(t.field, 0, t.field.len).?));
+        try std.testing.expect(unhandledCriticalAt(t.cert, 0));
+    }
+    // One octet, but neither 0x00 nor 0xFF: not DER.
+    {
+        const t = testCritCert(&buf, &.{ 0x01, 0x01, 0x01 });
+        try std.testing.expect(!extensions(t.field, readTlv(t.field, 0, t.field.len).?));
+    }
+    // Well-formed FALSE and TRUE.
+    {
+        const t = testCritCert(&buf, &.{ 0x01, 0x01, 0x00 });
+        try std.testing.expect(extensions(t.field, readTlv(t.field, 0, t.field.len).?));
+        try std.testing.expect(!unhandledCriticalAt(t.cert, 0));
+    }
+    {
+        const t = testCritCert(&buf, &.{ 0x01, 0x01, 0xff });
+        try std.testing.expect(extensions(t.field, readTlv(t.field, 0, t.field.len).?));
+        try std.testing.expect(unhandledCriticalAt(t.cert, 0));
+    }
+}
+
+test "cert_verify: a trust anchor with a malformed cA flag keeps no unlimited pathLen" {
+    const gpa = std.testing.allocator;
+    const d = rsa_pki.der;
+    const root = @embedFile("testdata/pki/rsa/root_pl0.der");
+    // extnValue of basicConstraints CA:TRUE, pathlen:0.
+    const bc = [_]u8{ 0x30, 0x06, 0x01, 0x01, 0xff, 0x02, 0x01, 0x00 };
+    const at = std.mem.indexOf(u8, root, &bc) orelse return error.TestUnexpectedResult;
+    var m: [root.len]u8 = root[0..root.len].*;
+    m[at + 4] = 0x01; // cA BOOLEAN 0x01: not DER
+    var trust: Bundle = .empty;
+    defer trust.deinit(gpa);
+    try addDerToBundle(&trust, gpa, &m, 0);
+    // The sub-CA would exceed pathlen 0 if it were read; a malformed anchor is refused.
+    try std.testing.expectError(error.BadCertificate, rsa_pki.verify(&trust, "localhost", &.{ d("leaf_r0_inter"), d("r0_inter") }));
+    try std.testing.expectError(error.BadCertificate, rsa_pki.verify(&trust, "localhost", &.{d("leaf_r0")}));
 }
