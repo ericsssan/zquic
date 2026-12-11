@@ -39,6 +39,13 @@
 #                                   critical extension                         (rejected)
 #   root_ekuemail.der -> leaf_root_ekuemail.der
 #                                   anchor restricted to EKU emailProtection   (rejected)
+#   nc_noncrit.der -> leaf_nc_noncrit.der
+#                                   as nc, but nameConstraints not critical    (rejected)
+#   root_nc.der -> leaf_root_nc.der anchor with critical nameConstraints       (rejected)
+#   root_nc_noncrit.der -> leaf_root_nc_noncrit.der
+#                                   anchor with non-critical nameConstraints   (rejected)
+#   root_crit.der -> leaf_root_crit.der
+#                                   anchor with an unknown critical extension  (rejected)
 set -euo pipefail
 cd "$(dirname "$0")"
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
@@ -47,11 +54,11 @@ DAYS=36500
 key() { openssl genrsa -out "$T/$1.key" 2048 2>/dev/null; }
 pem() { openssl x509 -inform DER -in "$1.der" -out "$T/$1.pem"; }
 
-root() { # name cn extra-basic-constraints
+root() { # name cn extra-basic-constraints [extra-extension]
   key "$1"
   openssl req -new -x509 -key "$T/$1.key" -subj "/CN=$2" -days $DAYS -sha256 \
     -addext "basicConstraints=critical,CA:TRUE$3" -addext "keyUsage=critical,keyCertSign,cRLSign" \
-    -outform DER -out "$1.der"
+    ${4:+-addext "$4"} -outform DER -out "$1.der"
   pem "$1"
 }
 signed() { # name cn issuer extfile-content
@@ -108,6 +115,15 @@ openssl req -new -x509 -key "$T/root_ekuemail.key" -subj "/CN=zquic RSA test e-m
   -addext "extendedKeyUsage=emailProtection" -outform DER -out root_ekuemail.der
 pem root_ekuemail
 server_leaf leaf_root_ekuemail root_ekuemail
+
+signed nc_noncrit "zquic RSA test non-critical name-constrained CA" root "$(ca '' 'nameConstraints=permitted;DNS:corp.example')"
+server_leaf leaf_nc_noncrit nc_noncrit
+root root_nc "zquic RSA test name-constrained root CA" "" "nameConstraints=critical,permitted;DNS:corp.example"
+server_leaf leaf_root_nc root_nc
+root root_nc_noncrit "zquic RSA test non-critical name-constrained root CA" "" "nameConstraints=permitted;DNS:corp.example"
+server_leaf leaf_root_nc_noncrit root_nc_noncrit
+root root_crit "zquic RSA test root CA with an unknown critical extension" "" "1.3.6.1.4.1.99999.1=critical,ASN1:NULL"
+server_leaf leaf_root_crit root_crit
 
 rm -f ./*.srl
 ls -l
