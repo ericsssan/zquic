@@ -675,14 +675,17 @@ test "retry: transport params wiring with original_dcid and retry_scid" {
         test_params.original_destination_connection_id = odcid;
         test_params.original_destination_connection_id_len = conn.original_dcid_len;
         if (conn.retry_scid) |scid| {
-            test_params.retry_source_connection_id = scid;
+            var rs: [20]u8 = @as([20]u8, @splat(0));
+            @memcpy(rs[0..scid.bytes.len], &scid.bytes);
+            test_params.retry_source_connection_id = rs;
+            test_params.retry_source_connection_id_len = scid.bytes.len;
         }
     }
 
     // Verify the params were set correctly
     try testing.expect(test_params.original_destination_connection_id != null);
     try testing.expectEqualSlices(u8, &original_dcid.bytes, test_params.original_destination_connection_id.?[0..test_params.original_destination_connection_id_len]);
-    try testing.expectEqual(conn.retry_scid, test_params.retry_source_connection_id);
+    try testing.expect(transport_params.cidEquals(test_params.retry_source_connection_id, test_params.retry_source_connection_id_len, &conn.retry_scid.?.bytes));
 
     // Test encoding/decoding the params with the new fields
     var encoded_buf: [256]u8 = undefined;
@@ -693,7 +696,7 @@ test "retry: transport params wiring with original_dcid and retry_scid" {
     const decoded = try transport_params.decode(encoded_buf[0..encoded_len]);
     try testing.expect(decoded.original_destination_connection_id != null);
     try testing.expectEqualSlices(u8, &original_dcid.bytes, decoded.original_destination_connection_id.?[0..decoded.original_destination_connection_id_len]);
-    try testing.expectEqual(test_params.retry_source_connection_id, decoded.retry_source_connection_id);
+    try testing.expect(transport_params.cidEquals(decoded.retry_source_connection_id, decoded.retry_source_connection_id_len, &conn.retry_scid.?.bytes));
 }
 
 // ---------------------------------------------------------------------------

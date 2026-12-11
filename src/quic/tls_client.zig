@@ -24,7 +24,11 @@ const TLS_VERSION_LEGACY: u16 = 0x0303;
 const TLS_VERSION_1_3: u16 = 0x0304;
 const HS_CLIENT_HELLO: u8 = 1;
 const HS_SERVER_HELLO: u8 = 2;
+const HS_ENCRYPTED_EXTENSIONS: u8 = 8;
+const HS_CERTIFICATE: u8 = 11;
+const HS_CERTIFICATE_VERIFY: u8 = 15;
 const HS_FINISHED: u8 = 20;
+const EXT_PRE_SHARED_KEY: u16 = 0x0029;
 const EXT_SUPPORTED_VERSIONS: u16 = 0x002b;
 const EXT_KEY_SHARE: u16 = 0x0033;
 const EXT_QUIC_TRANSPORT_PARAMS: u16 = 0x0039;
@@ -37,6 +41,18 @@ pub const TlsClientState = enum(u8) {
     wait_server_hello,
     wait_encrypted,
     established,
+};
+
+/// The next server handshake message the client will accept in the Handshake
+/// epoch (RFC 8446 §4.4, §A.1). Anything else is `unexpected_message`.
+///
+///   full handshake:   EncryptedExtensions → Certificate → CertificateVerify → Finished
+///   PSK resumption:   EncryptedExtensions → Finished
+pub const HsExpect = enum(u8) {
+    encrypted_extensions,
+    certificate,
+    certificate_verify,
+    finished,
 };
 
 /// Opaque session ticket for PSK resumption across connections.
@@ -121,6 +137,19 @@ pub const TlsClient = struct {
     verify_peer: bool = false,
     server_leaf_der: [4096]u8 = undefined,
     server_leaf_der_len: usize = 0,
+
+    /// Next handshake message accepted in the Handshake epoch (RFC 8446 §4.4).
+    hs_expect: HsExpect = .encrypted_extensions,
+    /// True when the server selected our PSK in ServerHello (pre_shared_key
+    /// extension). Only then may it skip Certificate/CertificateVerify.
+    psk_accepted: bool = false,
+    /// True once the server's CertificateVerify signature has been verified
+    /// against the leaf certificate. With `verify_peer`, Finished is rejected
+    /// unless this is set.
+    cert_verified: bool = false,
+    /// True once EncryptedExtensions carried a decodable
+    /// quic_transport_parameters extension (RFC 9001 §8.2).
+    has_peer_transport_params: bool = false,
 
     pub fn init(io: std.Io) TlsClient {
         const ecdh_kp = X25519.KeyPair.generate(io);
@@ -459,8 +488,12 @@ pub const TlsClient = struct {
                     @memcpy(&server_pub, data[pos + 4 ..][0..32]);
                     has_key_share = true;
                 }
-            } else if (ext_type == 0x0029 and ext_len == 2) {
-                // pre_shared_key extension: server selected our PSK (index 0).
+            } else if (ext_type == EXT_PRE_SHARED_KEY and ext_len == 2) {
+                // pre_shared_key extension: server selected one of our PSKs. We
+                // offer exactly one identity, so selected_identity must be 0
+                // (RFC 8446 §4.2.11), and only if we offered one at all.
+                const selected = std.mem.readInt(u16, data[pos..][0..2], .big);
+                if (!(self.offer_ticket and self.has_ticket) or selected != 0) return error.IllegalParameter;
                 psk_accepted = true;
             }
             pos += ext_len;
@@ -476,9 +509,12 @@ pub const TlsClient = struct {
 
         // Run TLS 1.3 key schedule (RFC 8446 §7.1)
         // When PSK is accepted, early_secret uses the PSK; otherwise zero.
-        const psk_value: [32]u8 = if (psk_accepted and self.offer_ticket) self.ticket_psk else @as([32]u8, @splat(0));
+        const psk_value: [32]u8 = if (psk_accepted) self.ticket_psk else @as([32]u8, @splat(0));
         try self.runKeySchedule(shared, psk_value);
 
+        self.psk_accepted = psk_accepted;
+        self.hs_expect = .encrypted_extensions;
+        self.cert_verified = false;
         self.state = .wait_encrypted;
     }
 
@@ -518,15 +554,19 @@ pub const TlsClient = struct {
     // Handshake messages: EE + Cert + CertVerify + Finished
     // -----------------------------------------------------------------------
 
-    /// Process Handshake-epoch CRYPTO data: EncryptedExtensions + Certificate +
-    /// CertificateVerify + Finished.  Skips cert verification; verifies Finished.
-    /// After this call, app_keys are available.
+    /// Process Handshake-epoch CRYPTO data: EncryptedExtensions, Certificate,
+    /// CertificateVerify and Finished, strictly in that order (RFC 8446 §4.4).
+    /// In a PSK-resumed handshake (server selected `pre_shared_key`) the only
+    /// valid sequence is EncryptedExtensions → Finished. Any out-of-order,
+    /// duplicate or unknown message fails with `error.UnexpectedMessage`. With
+    /// `verify_peer`, Finished is only accepted after CertificateVerify has been
+    /// verified against the leaf certificate. After this call completes the
+    /// handshake, app_keys are available.
     ///
     /// Returns the number of bytes consumed from `data`.  Incomplete messages (not
     /// enough bytes yet) are signalled by returning the consumed count without
     /// advancing past the incomplete message — the caller should retry with more
-    /// data starting at the returned offset.  Fatal errors (BadFinished) are still
-    /// returned as errors.
+    /// data starting at the returned offset.  Fatal errors are returned as errors.
     pub fn processHandshakeMessages(self: *TlsClient, data: []const u8) !usize {
         if (self.state != .wait_encrypted) return error.UnexpectedState;
 
@@ -540,47 +580,68 @@ pub const TlsClient = struct {
             const msg_end = pos + 4 + msg_len;
             // Incomplete body — need more data.
             if (msg_end > data.len) return pos;
+            const body = data[pos + 4 .. msg_end];
 
-            if (msg_type == HS_FINISHED) {
-                if (msg_len != 32) return error.BadFinished;
+            switch (self.hs_expect) {
+                .encrypted_extensions => {
+                    if (msg_type != HS_ENCRYPTED_EXTENSIONS) return error.UnexpectedMessage;
+                    try self.parseEncryptedExtensions(body);
+                    // RFC 8446 §2.2: a PSK-resumed handshake has no certificate.
+                    self.hs_expect = if (self.psk_accepted) .finished else .certificate;
+                },
+                .certificate => {
+                    if (msg_type != HS_CERTIFICATE) return error.UnexpectedMessage;
+                    // Remember the leaf for CertificateVerify.
+                    try self.storeLeafCert(body);
+                    self.hs_expect = .certificate_verify;
+                },
+                .certificate_verify => {
+                    if (msg_type != HS_CERTIFICATE_VERIFY) return error.UnexpectedMessage;
+                    // Verify the signature over H(CH..Cert) BEFORE this message is
+                    // folded into the transcript below.
+                    if (self.verify_peer) {
+                        try self.verifyCertVerify(body);
+                        self.cert_verified = true;
+                    }
+                    self.hs_expect = .finished;
+                },
+                .finished => {
+                    if (msg_type != HS_FINISHED) return error.UnexpectedMessage;
+                    if (msg_len != 32) return error.BadFinished;
+                    // Nothing may follow the server Finished in the Handshake
+                    // epoch (RFC 8446 §5.1: messages must not span a key change).
+                    if (msg_end != data.len) return error.UnexpectedMessage;
+                    // Defense in depth: with verify_peer, a full handshake must have
+                    // authenticated the server before we accept its Finished.
+                    if (self.verify_peer and !self.psk_accepted and !self.cert_verified) {
+                        return error.UnexpectedMessage;
+                    }
 
-                // Transcript hash before Finished = H(CH || SH || EE || Cert || CV)
-                var snap = self.transcript;
-                var transcript_hash: [32]u8 = undefined;
-                snap.final(&transcript_hash);
+                    // Transcript hash before Finished = H(CH || SH || EE || Cert || CV)
+                    var snap = self.transcript;
+                    var transcript_hash: [32]u8 = undefined;
+                    snap.final(&transcript_hash);
 
-                // Verify server Finished
-                var finished_key: [32]u8 = undefined;
-                crypto.hkdfExpandLabel(&finished_key, self.server_hs_secret, "finished", "");
-                var expected: [32]u8 = undefined;
-                Hmac256.create(&expected, &transcript_hash, &finished_key);
+                    // Verify server Finished
+                    var finished_key: [32]u8 = undefined;
+                    crypto.hkdfExpandLabel(&finished_key, self.server_hs_secret, "finished", "");
+                    var expected: [32]u8 = undefined;
+                    Hmac256.create(&expected, &transcript_hash, &finished_key);
 
-                if (!std.crypto.timing_safe.eql([32]u8, expected, data[pos + 4 ..][0..32].*)) {
-                    return error.BadFinished;
-                }
+                    if (!std.crypto.timing_safe.eql([32]u8, expected, data[pos + 4 ..][0..32].*)) {
+                        return error.BadFinished;
+                    }
 
-                // Add ServerFinished to transcript
-                self.transcript.update(data[pos..msg_end]);
+                    // Add ServerFinished to transcript
+                    self.transcript.update(data[pos..msg_end]);
 
-                // Derive application keys using H(CH || SH || ... || SF)
-                self.deriveAppKeys();
-                self.state = .established;
-                return msg_end;
+                    // Derive application keys using H(CH || SH || ... || SF)
+                    self.deriveAppKeys();
+                    self.state = .established;
+                    return msg_end;
+                },
             }
 
-            // EncryptedExtensions: extract server's transport parameters.
-            if (msg_type == 8) {
-                self.parseEncryptedExtensions(data[pos + 4 .. msg_end]);
-            } else if (msg_type == 11) {
-                // Certificate: remember the leaf for CertificateVerify.
-                if (self.verify_peer) self.storeLeafCert(data[pos + 4 .. msg_end]);
-            } else if (msg_type == 15) {
-                // CertificateVerify: verify the signature over H(CH..Cert) BEFORE
-                // this message is folded into the transcript below.
-                if (self.verify_peer) try self.verifyCertVerify(data[pos + 4 .. msg_end]);
-            }
-
-            // Non-Finished message: add to transcript and skip
             self.transcript.update(data[pos..msg_end]);
             pos = msg_end;
         }
@@ -606,15 +667,23 @@ pub const TlsClient = struct {
     /// Store the leaf certificate DER from a TLS 1.3 Certificate message.
     /// struct { opaque certificate_request_context<0..255>;
     ///          CertificateEntry certificate_list<0..2^24-1>; }
-    fn storeLeafCert(self: *TlsClient, body: []const u8) void {
-        if (body.len < 1) return;
-        var p: usize = 1 + body[0]; // skip request context
-        if (p + 3 > body.len) return;
-        p += 3; // skip certificate_list length
-        if (p + 3 > body.len) return;
+    /// A Certificate the client cannot parse or hold is fatal (`bad_certificate`)
+    /// rather than skipped, so a later CertificateVerify can never be checked
+    /// against a stale or empty leaf.
+    fn storeLeafCert(self: *TlsClient, body: []const u8) !void {
+        if (body.len < 1) return error.BadCertificate;
+        var p: usize = 1 + @as(usize, body[0]); // skip request context
+        // RFC 8446 §4.4.2: the server's certificate_request_context is empty.
+        if (body[0] != 0) return error.BadCertificate;
+        if (p + 3 > body.len) return error.BadCertificate;
+        const list_len = readU24(body[p..][0..3]);
+        p += 3;
+        if (p + list_len != body.len) return error.BadCertificate;
+        if (p + 3 > body.len) return error.BadCertificate; // empty certificate_list
         const cert_len = readU24(body[p..][0..3]);
         p += 3;
-        if (cert_len == 0 or p + cert_len > body.len or cert_len > self.server_leaf_der.len) return;
+        if (cert_len == 0 or p + cert_len > body.len) return error.BadCertificate;
+        if (cert_len > self.server_leaf_der.len) return error.BadCertificate;
         @memcpy(self.server_leaf_der[0..cert_len], body[p..][0..cert_len]);
         self.server_leaf_der_len = cert_len;
     }
@@ -859,22 +928,35 @@ pub const TlsClient = struct {
 
     /// Parse EncryptedExtensions body to extract QUIC transport params and
     /// perform compatible version negotiation (RFC 9369).
-    fn parseEncryptedExtensions(self: *TlsClient, body: []const u8) void {
-        if (body.len < 2) return;
+    ///
+    /// A malformed extension block is `decode_error`; a quic_transport_parameters
+    /// extension that fails to decode is TRANSPORT_PARAMETER_ERROR; a missing one
+    /// is `missing_extension` (RFC 9001 §8.2). None of these fall back to
+    /// defaults.
+    fn parseEncryptedExtensions(self: *TlsClient, body: []const u8) !void {
+        if (body.len < 2) return error.DecodeError;
         const ext_list_len = @as(u16, body[0]) << 8 | body[1];
+        if (2 + @as(usize, ext_list_len) != body.len) return error.DecodeError;
         var epos: usize = 2;
-        const ext_end = @min(2 + @as(usize, ext_list_len), body.len);
-        while (epos + 4 <= ext_end) {
+        const ext_end = body.len;
+        var found = false;
+        while (epos < ext_end) {
+            if (epos + 4 > ext_end) return error.DecodeError;
             const ext_type = @as(u16, body[epos]) << 8 | body[epos + 1];
             const ext_len = @as(u16, body[epos + 2]) << 8 | body[epos + 3];
             epos += 4;
-            if (epos + ext_len > ext_end) break;
+            if (epos + ext_len > ext_end) return error.DecodeError;
             if (ext_type == EXT_QUIC_TRANSPORT_PARAMS) {
-                self.peer_transport_params = transport_params.decode(body[epos..][0..ext_len]) catch .{};
+                if (found) return error.IllegalParameter; // duplicate extension
+                found = true;
+                self.peer_transport_params = transport_params.decode(body[epos..][0..ext_len]) catch
+                    return error.TransportParameterError;
                 self.negotiateVersion();
             }
             epos += ext_len;
         }
+        if (!found) return error.MissingExtension;
+        self.has_peer_transport_params = true;
     }
 
     /// Compatible version negotiation (RFC 9369): if we sent version_information
@@ -1005,4 +1087,246 @@ test "verify_peer rejects a tampered CertificateVerify signature (#2)" {
     // signature {r=1, s=1} — well-formed but does NOT match the cert's key.
     const cv = [_]u8{ 0x04, 0x03, 0x00, 0x08, 0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01 };
     try std.testing.expectError(error.CertVerifyFailed, c.verifyCertVerify(&cv));
+}
+
+// ---------------------------------------------------------------------------
+// Handshake message order / authentication regressions (issue #84)
+// ---------------------------------------------------------------------------
+
+/// A client that has processed a real TlsServer's ServerHello, plus the
+/// server's Handshake-epoch flight split into its messages.
+const TestFlight = struct {
+    client: TlsClient,
+    server: tls.TlsServer,
+    buf: [8192]u8,
+    ee: []const u8 = &.{},
+    cert: []const u8 = &.{},
+    cv: []const u8 = &.{},
+    fin: []const u8 = &.{},
+
+    fn init(self: *TestFlight, io: std.Io, verify_peer: bool) !void {
+        self.client = TlsClient.init(io);
+        self.client.verify_peer = verify_peer;
+        var ch_buf: [1024]u8 = undefined;
+        const ch_len = self.client.buildClientHello(&ch_buf);
+        self.server = try tls.TlsServer.init(io);
+        const n = try self.server.processCrypto(ch_buf[0..ch_len], &self.buf, io);
+        const sh_len = 4 + readU24(self.buf[1..4]);
+        try self.client.processServerHello(self.buf[0..sh_len]);
+        var pos = sh_len;
+        while (pos < n) {
+            const end = pos + 4 + readU24(self.buf[pos + 1 ..][0..3]);
+            const msg = self.buf[pos..end];
+            switch (msg[0]) {
+                HS_ENCRYPTED_EXTENSIONS => self.ee = msg,
+                HS_CERTIFICATE => self.cert = msg,
+                HS_CERTIFICATE_VERIFY => self.cv = msg,
+                HS_FINISHED => self.fin = msg,
+                else => return error.UnexpectedTestMessage,
+            }
+            pos = end;
+        }
+    }
+};
+
+/// What an on-path attacker that completed the ECDHE exchange can do: compute a
+/// valid server Finished over whatever messages it chose to send (`prior`).
+fn forgeServerFinished(client: *const TlsClient, prior: []const u8) [36]u8 {
+    var t = client.transcript;
+    t.update(prior);
+    var th: [32]u8 = undefined;
+    t.final(&th);
+    var finished_key: [32]u8 = undefined;
+    crypto.hkdfExpandLabel(&finished_key, client.server_hs_secret, "finished", "");
+    var out: [36]u8 = .{ HS_FINISHED, 0, 0, 32 } ++ @as([32]u8, @splat(0));
+    Hmac256.create(out[4..36], &th, &finished_key);
+    return out;
+}
+
+fn concat(buf: []u8, parts: []const []const u8) []const u8 {
+    var n: usize = 0;
+    for (parts) |p| {
+        @memcpy(buf[n..][0..p.len], p);
+        n += p.len;
+    }
+    return buf[0..n];
+}
+
+test "tls_client #84: verify_peer accepts the honest EE→Cert→CV→Finished flight" {
+    var f: TestFlight = undefined;
+    try f.init(std.testing.io, true);
+    var buf: [8192]u8 = undefined;
+    const flight = concat(&buf, &.{ f.ee, f.cert, f.cv, f.fin });
+    _ = try f.client.processHandshakeMessages(flight);
+    try std.testing.expect(f.client.state == .established);
+    try std.testing.expect(f.client.cert_verified);
+}
+
+test "tls_client #84: EE + forged Finished without Certificate/CertificateVerify is rejected" {
+    // The authentication bypass: the attacker omits Cert and CV and sends a
+    // Finished it computed itself. Rejected with and without verify_peer — a
+    // full (non-PSK) handshake must authenticate the server (RFC 8446 §4.4).
+    for ([_]bool{ true, false }) |verify| {
+        var f: TestFlight = undefined;
+        try f.init(std.testing.io, verify);
+        const fin = forgeServerFinished(&f.client, f.ee);
+        var buf: [8192]u8 = undefined;
+        const flight = concat(&buf, &.{ f.ee, &fin });
+        try std.testing.expectError(error.UnexpectedMessage, f.client.processHandshakeMessages(flight));
+        try std.testing.expect(f.client.state != .established);
+    }
+}
+
+test "tls_client #84: Certificate + forged Finished without CertificateVerify is rejected" {
+    var f: TestFlight = undefined;
+    try f.init(std.testing.io, true);
+    var prior_buf: [8192]u8 = undefined;
+    const prior = concat(&prior_buf, &.{ f.ee, f.cert });
+    const fin = forgeServerFinished(&f.client, prior);
+    var buf: [8192]u8 = undefined;
+    const flight = concat(&buf, &.{ prior, &fin });
+    try std.testing.expectError(error.UnexpectedMessage, f.client.processHandshakeMessages(flight));
+    try std.testing.expect(f.client.state != .established);
+}
+
+test "tls_client #84: CertificateVerify before Certificate is rejected" {
+    var f: TestFlight = undefined;
+    try f.init(std.testing.io, true);
+    var buf: [8192]u8 = undefined;
+    const flight = concat(&buf, &.{ f.ee, f.cv, f.cert, f.fin });
+    try std.testing.expectError(error.UnexpectedMessage, f.client.processHandshakeMessages(flight));
+    try std.testing.expect(f.client.state != .established);
+}
+
+test "tls_client #84: a duplicate Certificate is rejected" {
+    var f: TestFlight = undefined;
+    try f.init(std.testing.io, true);
+    var buf: [8192]u8 = undefined;
+    const flight = concat(&buf, &.{ f.ee, f.cert, f.cert, f.cv, f.fin });
+    try std.testing.expectError(error.UnexpectedMessage, f.client.processHandshakeMessages(flight));
+}
+
+test "tls_client #84: Certificate after CertificateVerify cannot replace the leaf" {
+    var f: TestFlight = undefined;
+    try f.init(std.testing.io, true);
+    var buf: [8192]u8 = undefined;
+    const flight = concat(&buf, &.{ f.ee, f.cert, f.cv, f.cert, f.fin });
+    try std.testing.expectError(error.UnexpectedMessage, f.client.processHandshakeMessages(flight));
+}
+
+test "tls_client #84: unknown and misplaced handshake messages are rejected, not skipped" {
+    const bogus = [_][]const u8{
+        &.{ 99, 0, 0, 0 }, // unknown type
+        &.{ 4, 0, 0, 0 }, // NewSessionTicket in the Handshake epoch
+        &.{ 13, 0, 0, 0 }, // CertificateRequest (client auth unsupported)
+    };
+    for (bogus) |msg| {
+        var f: TestFlight = undefined;
+        try f.init(std.testing.io, true);
+        var buf: [8192]u8 = undefined;
+        const flight = concat(&buf, &.{ f.ee, msg, f.cert, f.cv, f.fin });
+        try std.testing.expectError(error.UnexpectedMessage, f.client.processHandshakeMessages(flight));
+    }
+    // A second EncryptedExtensions.
+    var f: TestFlight = undefined;
+    try f.init(std.testing.io, true);
+    var buf: [8192]u8 = undefined;
+    const flight = concat(&buf, &.{ f.ee, f.ee });
+    try std.testing.expectError(error.UnexpectedMessage, f.client.processHandshakeMessages(flight));
+}
+
+test "tls_client #84: a leaf certificate too large to hold fails instead of being skipped" {
+    var f: TestFlight = undefined;
+    try f.init(std.testing.io, true);
+    // Certificate: context(0) + list_len(3) + [cert_len(3) + cert + ext_len(2)]
+    const cert_len: usize = f.client.server_leaf_der.len + 1;
+    const body_len: usize = 1 + 3 + 3 + cert_len + 2;
+    var msg: [4 + 1 + 3 + 3 + 4097 + 2]u8 = @splat(0);
+    msg[0] = HS_CERTIFICATE;
+    msg[1] = @intCast(body_len >> 16);
+    msg[2] = @intCast((body_len >> 8) & 0xff);
+    msg[3] = @intCast(body_len & 0xff);
+    const list_len = 3 + cert_len + 2;
+    msg[5] = @intCast(list_len >> 16);
+    msg[6] = @intCast((list_len >> 8) & 0xff);
+    msg[7] = @intCast(list_len & 0xff);
+    msg[8] = @intCast(cert_len >> 16);
+    msg[9] = @intCast((cert_len >> 8) & 0xff);
+    msg[10] = @intCast(cert_len & 0xff);
+    var buf: [8192]u8 = undefined;
+    const flight = concat(&buf, &.{ f.ee, &msg });
+    try std.testing.expectError(error.BadCertificate, f.client.processHandshakeMessages(flight));
+}
+
+test "tls_client #84: EncryptedExtensions without transport parameters is missing_extension" {
+    var f: TestFlight = undefined;
+    try f.init(std.testing.io, true);
+    const ee_empty = [_]u8{ HS_ENCRYPTED_EXTENSIONS, 0, 0, 2, 0, 0 };
+    try std.testing.expectError(error.MissingExtension, f.client.processHandshakeMessages(&ee_empty));
+}
+
+test "tls_client #85: undecodable transport parameters abort instead of defaulting" {
+    var f: TestFlight = undefined;
+    try f.init(std.testing.io, true);
+    // quic_transport_parameters with a truncated parameter (id=0x01, len=8, 1 byte).
+    const ee_bad = [_]u8{ HS_ENCRYPTED_EXTENSIONS, 0, 0, 9, 0, 7, 0x00, 0x39, 0, 3, 0x01, 0x08, 0x00 };
+    try std.testing.expectError(error.TransportParameterError, f.client.processHandshakeMessages(&ee_bad));
+}
+
+test "tls_client #84: PSK resumption EE→Finished still succeeds; a certificate there is rejected" {
+    const io = std.testing.io;
+    const ticket_key = @as([32]u8, @splat(0x42));
+
+    // First connection: full handshake, then receive a NewSessionTicket.
+    var f: TestFlight = undefined;
+    f.client = TlsClient.init(io);
+    var ch_buf: [1024]u8 = undefined;
+    var ch_len = f.client.buildClientHello(&ch_buf);
+    f.server = try tls.TlsServer.init(io);
+    f.server.ticket_key = &ticket_key;
+    f.server.current_time_ns = 1_000_000_000;
+    var n = try f.server.processCrypto(ch_buf[0..ch_len], &f.buf, io);
+    var sh_len = 4 + readU24(f.buf[1..4]);
+    try f.client.processServerHello(f.buf[0..sh_len]);
+    _ = try f.client.processHandshakeMessages(f.buf[sh_len..n]);
+    var fin_buf: [36]u8 = undefined;
+    _ = f.client.buildClientFinished(&fin_buf);
+    var scratch: [8192]u8 = undefined;
+    _ = try f.server.processCrypto(&fin_buf, &scratch, io);
+    var nst: [512]u8 = undefined;
+    const nst_len = f.server.buildNewSessionTicket(&nst);
+    f.client.processPostHandshake(nst[0..nst_len]);
+    const ticket = f.client.getTicket() orelse return error.NoTicket;
+
+    // Grab a real Certificate message to inject later.
+    var full: TestFlight = undefined;
+    try full.init(io, false);
+
+    for ([_]bool{ false, true }) |inject_cert| {
+        var c2 = TlsClient.init(io);
+        c2.verify_peer = true;
+        c2.setTicket(ticket);
+        ch_len = c2.buildClientHello(&ch_buf);
+        var s2 = try tls.TlsServer.init(io);
+        s2.ticket_key = &ticket_key;
+        s2.current_time_ns = 1_000_000_000;
+        var out: [8192]u8 = undefined;
+        n = try s2.processCrypto(ch_buf[0..ch_len], &out, io);
+        sh_len = 4 + readU24(out[1..4]);
+        try c2.processServerHello(out[0..sh_len]);
+        try std.testing.expect(c2.psk_accepted);
+        const rest = out[sh_len..n];
+        try std.testing.expectEqual(@as(u8, HS_ENCRYPTED_EXTENSIONS), rest[0]);
+        const ee = rest[0 .. 4 + readU24(rest[1..4])];
+        if (!inject_cert) {
+            // Honest resumed flight is exactly EE + Finished.
+            try std.testing.expectEqual(@as(u8, HS_FINISHED), rest[ee.len]);
+            _ = try c2.processHandshakeMessages(rest);
+            try std.testing.expect(c2.state == .established);
+        } else {
+            var buf: [8192]u8 = undefined;
+            const flight = concat(&buf, &.{ ee, full.cert });
+            try std.testing.expectError(error.UnexpectedMessage, c2.processHandshakeMessages(flight));
+        }
+    }
 }

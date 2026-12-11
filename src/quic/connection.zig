@@ -509,6 +509,26 @@ pub fn Connection(comptime max_streams: usize) type {
         first_initial_dcid: [20]u8 = @as([20]u8, @splat(0)),
         first_initial_dcid_len: u8 = 0,
 
+        // Handshake CID authentication (RFC 9000 §7.3) ------------------------------
+
+        /// Client-mode: DCID of the client's first Initial. Unlike first_initial_dcid
+        /// it is NOT replaced by a Retry, so it is what the server's
+        /// original_destination_connection_id must equal.
+        client_odcid: [20]u8 = @as([20]u8, @splat(0)),
+        client_odcid_len: u8 = 0,
+        /// Client-mode: SCID of the Retry packet accepted (if any). The server's
+        /// retry_source_connection_id must equal it, and must be absent without one.
+        client_retry_scid: [20]u8 = @as([20]u8, @splat(0)),
+        client_retry_scid_len: u8 = 0,
+        client_got_retry: bool = false,
+        /// SCID of the first Initial received from the peer. The peer's
+        /// initial_source_connection_id must equal it.
+        peer_initial_scid: [20]u8 = @as([20]u8, @splat(0)),
+        peer_initial_scid_len: u8 = 0,
+        peer_initial_scid_set: bool = false,
+        /// Set once the peer's transport parameters passed validation.
+        peer_tp_validated: bool = false,
+
         /// Retry token received from server (client-mode only, RFC 9000 §17.2.5).
         /// Included in subsequent Initial packets after receiving a Retry.
         retry_token: [128]u8 = @as([128]u8, @splat(0)),
@@ -979,6 +999,9 @@ pub fn Connection(comptime max_streams: usize) type {
             // Also store in first_initial_dcid for key derivation in retransmits
             @memcpy(self.first_initial_dcid[0..cid_mod.len], &initial_dcid);
             self.first_initial_dcid_len = cid_mod.len;
+            // RFC 9000 §7.3: the server must echo this as original_destination_connection_id.
+            @memcpy(self.client_odcid[0..cid_mod.len], &initial_dcid);
+            self.client_odcid_len = cid_mod.len;
 
             // Queue the ClientHello as an Initial CRYPTO frame.
             try self.queueTlsOutput(ch_buf[0..ch_len]);
@@ -1996,6 +2019,7 @@ pub fn Connection(comptime max_streams: usize) type {
                                 var pc: ConnectionId = .{};
                                 if (copy_len > 0) @memcpy(pc.bytes[0..copy_len], data[6 + raw_dcid_len + 1 ..][0..copy_len]);
                                 self.peer_cid = pc;
+                                self.notePeerInitialScid(data[6 + raw_dcid_len + 1 ..][0..raw_scid_len]);
                             }
                         }
                     }
@@ -2012,6 +2036,7 @@ pub fn Connection(comptime max_streams: usize) type {
                                 var pc: ConnectionId = .{};
                                 if (copy_len > 0) @memcpy(pc.bytes[0..copy_len], data[6 + raw_dcid_len + 1 ..][0..copy_len]);
                                 self.peer_cid = pc;
+                                self.notePeerInitialScid(data[6 + raw_dcid_len + 1 ..][0..raw_scid_len]);
                             }
                         }
                         self.peer_addr = src;
@@ -2671,7 +2696,10 @@ pub fn Connection(comptime max_streams: usize) type {
                             our_params.original_destination_connection_id = dcid;
                             our_params.original_destination_connection_id_len = self.original_dcid_len;
                             if (self.retry_scid) |scid| {
-                                our_params.retry_source_connection_id = scid;
+                                var rs: [20]u8 = @as([20]u8, @splat(0));
+                                @memcpy(rs[0..scid.bytes.len], &scid.bytes);
+                                our_params.retry_source_connection_id = rs;
+                                our_params.retry_source_connection_id_len = scid.bytes.len;
                             }
                         } else if (self.first_initial_dcid_len > 0) {
                             our_params.original_destination_connection_id = self.first_initial_dcid;
@@ -2732,7 +2760,22 @@ pub fn Connection(comptime max_streams: usize) type {
             }
 
             var out_buf: [32768]u8 = undefined;
-            const out_len = try self.tls_state.processCrypto(data, &out_buf, io);
+            const out_len = self.tls_state.processCrypto(data, &out_buf, io) catch |err| {
+                self.abortHandshake(err);
+                return err;
+            };
+
+            // RFC 9000 §7.3 / §18.2: authenticate the handshake connection IDs carried
+            // in the peer's transport parameters before acting on its flight —
+            // the server before sending ServerHello, the client before sending its
+            // Finished and entering 1-RTT.
+            if (!self.peer_tp_validated and self.peerTransportParamsReady()) {
+                self.validatePeerTransportParams() catch |err| {
+                    self.abortHandshake(err);
+                    return err;
+                };
+                self.peer_tp_validated = true;
+            }
 
             if (self.hs_keys == null and !self.tls_state.isInitial()) {
                 // Adopt whatever version TLS negotiated (V1 unchanged, or V2 if version_info matched).
@@ -2762,6 +2805,84 @@ pub fn Connection(comptime max_streams: usize) type {
             if (self.tls_state.isComplete()) {
                 try self.completeHandshake();
             }
+        }
+
+        /// Record the SCID of the first Initial received from the peer; the peer's
+        /// initial_source_connection_id must equal it (RFC 9000 §7.3).
+        fn notePeerInitialScid(self: *Self, scid: []const u8) void {
+            if (self.peer_initial_scid_set) return;
+            @memcpy(self.peer_initial_scid[0..scid.len], scid);
+            self.peer_initial_scid_len = @intCast(scid.len);
+            self.peer_initial_scid_set = true;
+        }
+
+        /// True once the TLS state machine has decoded the peer's transport
+        /// parameters (server: ClientHello processed; client: handshake complete,
+        /// i.e. EncryptedExtensions through Finished have been processed).
+        fn peerTransportParamsReady(self: *const Self) bool {
+            return switch (self.tls_state) {
+                .server => |*s| s.state != .wait_client_hello,
+                .client => |*c| c.state == .established,
+            };
+        }
+
+        /// RFC 9000 §7.3: check the connection IDs the peer put in its transport
+        /// parameters against the ones actually seen on the wire. Any mismatch or
+        /// absence is TRANSPORT_PARAMETER_ERROR. (Server-only parameters sent by a
+        /// client are rejected in TlsServer, §18.2.)
+        pub fn validatePeerTransportParams(self: *const Self) error{TransportParameterError}!void {
+            const p = self.tls_state.peerTransportParams();
+            // Both endpoints: initial_source_connection_id must be present and equal
+            // the SCID of the peer's first Initial packet.
+            if (!self.peer_initial_scid_set or
+                !transport_params.cidEquals(p.initial_source_connection_id, p.initial_source_connection_id_len, self.peer_initial_scid[0..self.peer_initial_scid_len]))
+            {
+                return error.TransportParameterError;
+            }
+            if (self.config.is_server) return;
+
+            // Client: original_destination_connection_id must equal the DCID of our
+            // first Initial (even after a Retry).
+            if (!transport_params.cidEquals(p.original_destination_connection_id, p.original_destination_connection_id_len, self.client_odcid[0..self.client_odcid_len])) {
+                return error.TransportParameterError;
+            }
+            // Client: retry_source_connection_id must equal the Retry's SCID, and must
+            // be absent when no Retry was received.
+            if (self.client_got_retry) {
+                if (!transport_params.cidEquals(p.retry_source_connection_id, p.retry_source_connection_id_len, self.client_retry_scid[0..self.client_retry_scid_len])) {
+                    return error.TransportParameterError;
+                }
+            } else if (p.retry_source_connection_id != null) {
+                return error.TransportParameterError;
+            }
+        }
+
+        /// Map a fatal handshake error to its QUIC error code: TRANSPORT_PARAMETER_ERROR
+        /// (0x08) for transport-parameter problems, otherwise CRYPTO_ERROR
+        /// 0x0100 + TLS alert (RFC 9001 §4.8).
+        pub fn handshakeErrorCode(err: anyerror) u62 {
+            const alert: u8 = switch (err) {
+                error.TransportParameterError, error.InvalidParams, error.DuplicateParam => return 0x08,
+                error.CryptoDataTooLarge, error.BufferOverflow => return 0x0d, // CRYPTO_BUFFER_EXCEEDED
+                error.UnexpectedMessage, error.UnexpectedState => 10, // unexpected_message
+                error.BadCertificate => 42, // bad_certificate
+                error.CertificateExpired => 45, // certificate_expired
+                error.CertificateUnknown => 46, // certificate_unknown
+                error.IllegalParameter => 47, // illegal_parameter
+                error.UnknownCa => 48, // unknown_ca
+                error.DecodeError, error.TooShort => 50, // decode_error
+                error.CertVerifyFailed, error.BadFinished => 51, // decrypt_error
+                error.MissingExtension => 109, // missing_extension
+                error.AlpnMismatch => 120, // no_application_protocol
+                else => 40, // handshake_failure
+            };
+            return 0x100 + @as(u62, alert);
+        }
+
+        /// A fatal TLS / transport-parameter error during the handshake: close the
+        /// connection with the matching error code instead of leaving it half-open.
+        fn abortHandshake(self: *Self, err: anyerror) void {
+            self.close(handshakeErrorCode(err), false, "") catch {};
         }
 
         /// Finalize the handshake: set app_keys, transition to established, derive
@@ -4248,6 +4369,10 @@ pub fn Connection(comptime max_streams: usize) type {
             self.peer_scid_len = new_len;
             @memcpy(self.first_initial_dcid[0..new_len], scid[0..new_len]);
             self.first_initial_dcid_len = new_len;
+            // RFC 9000 §7.3: the server must echo this as retry_source_connection_id.
+            @memcpy(self.client_retry_scid[0..new_len], scid[0..new_len]);
+            self.client_retry_scid_len = new_len;
+            self.client_got_retry = true;
 
             // Re-derive initial keys from the new DCID.
             self.initial_keys = crypto.deriveInitialKeys(scid[0..new_len], ver);
@@ -4335,6 +4460,9 @@ pub fn Connection(comptime max_streams: usize) type {
             self.peer_scid_len = cid_mod.len;
             @memcpy(self.first_initial_dcid[0..cid_mod.len], &new_dcid);
             self.first_initial_dcid_len = cid_mod.len;
+            // The connection attempt restarts with a new DCID (RFC 9000 §6.2).
+            @memcpy(self.client_odcid[0..cid_mod.len], &new_dcid);
+            self.client_odcid_len = cid_mod.len;
 
             // Reset packet number and send queue.
             self.hot.tx_pn[0] = 0;
@@ -4475,9 +4603,68 @@ pub fn Connection(comptime max_streams: usize) type {
         /// Encrypt and enqueue the pre-serialized CONNECTION_CLOSE frame.
         fn queueConnectionClose(self: *Self) !void {
             if (self.closing_frame_len == 0) return;
+            if (self.app_keys == null) return self.queueHandshakeConnectionClose();
             @memcpy(self.pkt_scratch[0..self.closing_frame_len], self.closing_frame_buf[0..self.closing_frame_len]);
             // Not tracked for retransmission — closing state re-sends on every receive().
             _ = self.sendShortHeaderPacket(self.closing_frame_len, null, false) catch return;
+        }
+
+        /// RFC 9000 §10.2.3: before 1-RTT keys exist, CONNECTION_CLOSE goes in a
+        /// Handshake packet if we have Handshake keys, otherwise in an Initial packet,
+        /// so the peer learns why the handshake was aborted (e.g. 0x08 for a
+        /// transport-parameter failure). An application close (0x1d) must not be
+        /// sent in these packets; it is converted to APPLICATION_ERROR (0x0c).
+        fn queueHandshakeConnectionClose(self: *Self) !void {
+            var fpos: usize = 0;
+            if (self.closing_frame_buf[0] == 0x1d) {
+                fpos = frame.encodeFrame(&self.pkt_scratch, .{ .connection_close = .{
+                    .error_code = 0x0c,
+                    .frame_type = 0,
+                    .reason = "",
+                    .is_app = false,
+                } });
+            } else {
+                @memcpy(self.pkt_scratch[0..self.closing_frame_len], self.closing_frame_buf[0..self.closing_frame_len]);
+                fpos = self.closing_frame_len;
+            }
+
+            const use_hs = self.txHsKeys() != null;
+            const keys = if (self.txHsKeys()) |hk| hk else blk: {
+                if (self.quic_version == packet.QUIC_VERSION_2) {
+                    const derived = crypto.deriveInitialKeys(self.first_initial_dcid[0..self.first_initial_dcid_len], packet.QUIC_VERSION_2);
+                    break :blk if (self.config.is_server) derived.server else derived.client;
+                }
+                break :blk self.txInitialKeys();
+            };
+            // RFC 9000 §14.1: a client's Initial-carrying datagram is padded to 1200.
+            if (!use_hs and !self.config.is_server) {
+                const target: usize = 1200 - 100;
+                if (fpos < target) {
+                    @memset(self.pkt_scratch[fpos..target], 0); // PADDING frames
+                    fpos = target;
+                }
+            }
+            const epoch: u8 = if (use_hs) 1 else 0;
+            const pn = self.hot.tx_pn[epoch];
+            self.hot.tx_pn[epoch] += 1;
+            const ct_len = fpos + 16;
+            const slot_buf = self.reserveSendSlot(ct_len + 100) catch return;
+            const hdr_len = packet.encodeLongHeader(
+                slot_buf,
+                if (use_hs) .handshake else .initial,
+                self.quic_version,
+                self.peer_scid[0..self.peer_scid_len],
+                self.ourScidBytes(),
+                if (use_hs) &.{} else self.retry_token[0..self.retry_token_len],
+                @intCast(pn),
+                ct_len,
+            );
+            if (hdr_len + ct_len > MAX_SEND_PACKET_SIZE) return;
+            crypto.encryptPayload(keys, pn, slot_buf[0..hdr_len], self.pkt_scratch[0..fpos], slot_buf[hdr_len..][0..ct_len]);
+            crypto.applyHeaderProtection(keys, &slot_buf[0], slot_buf[hdr_len - 4 ..][0..4], slot_buf[hdr_len..][0..16]);
+            self.commitSendSlot(hdr_len + ct_len);
+            // Not tracked for retransmission — closing state re-sends on every receive().
+            self.storeSendMeta(pn, epoch, hdr_len + ct_len, false, .{});
         }
 
         /// Queue a RESET_STREAM frame for `stream_id`.
