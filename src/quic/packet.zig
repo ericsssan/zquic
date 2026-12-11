@@ -182,6 +182,13 @@ pub fn parseLongHeader(buf: []const u8) !struct { header: LongHeader, consumed: 
     };
 }
 
+/// Bytes `encodeLongHeader` writes for these lengths (4-byte packet number).
+pub fn longHeaderLen(pkt_type: PacketType, dest_len: usize, src_len: usize, token_len: usize, payload_len: usize) usize {
+    var n: usize = 1 + 4 + 1 + dest_len + 1 + src_len;
+    if (pkt_type == .initial) n += varint.encodedLen(@intCast(token_len)) + token_len;
+    return n + varint.encodedLen(@intCast(4 + payload_len)) + 4;
+}
+
 /// Encode a Long Header into `buf`, without payload.
 /// Returns the number of bytes written (header only, up to and including the PN).
 /// `dest_bytes` is the wire-format Destination Connection ID (0–20 bytes).
@@ -245,6 +252,7 @@ pub fn encodeLongHeader(
     std.mem.writeInt(u32, buf[pos..][0..4], pn, .big);
     pos += 4;
 
+    std.debug.assert(pos == longHeaderLen(pkt_type, dest_bytes.len, src_bytes.len, token.len, payload_len));
     return pos;
 }
 

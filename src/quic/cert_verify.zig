@@ -150,12 +150,58 @@ pub fn addDerToBundle(bundle: *Bundle, gpa: std.mem.Allocator, der: []const u8, 
 }
 
 /// Load a PEM CA bundle file into a new Bundle owned by the caller.
+/// Certificates that fail the structural check are skipped (see `addAnchor`).
 pub fn loadPemFile(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Bundle {
+    const pem = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20));
+    defer gpa.free(pem);
     var bundle: Bundle = .empty;
     errdefer bundle.deinit(gpa);
-    try bundle.addCertsFromFilePath(gpa, io, std.Io.Clock.real.now(io), std.Io.Dir.cwd(), path);
+    try addPemToBundle(&bundle, gpa, pem, std.Io.Clock.real.now(io).toSeconds());
     if (bundle.map.count() == 0) return error.NoCertificatesInBundle;
     return bundle;
+}
+
+/// Add every CERTIFICATE block of `pem` through `addAnchor`.
+fn addPemToBundle(bundle: *Bundle, gpa: std.mem.Allocator, pem: []const u8, now_sec: i64) !void {
+    const begin_marker = "-----BEGIN CERTIFICATE-----";
+    const end_marker = "-----END CERTIFICATE-----";
+    const decoder = std.base64.standard.decoderWithIgnore(" \t\r\n");
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, pem, pos, begin_marker)) |begin| {
+        const body_start = begin + begin_marker.len;
+        const body_end = std.mem.indexOfPos(u8, pem, body_start, end_marker) orelse return error.MissingEndCertificateMarker;
+        pos = body_end + end_marker.len;
+        const encoded = pem[body_start..body_end];
+        const der = try gpa.alloc(u8, encoded.len);
+        defer gpa.free(der);
+        const n = try decoder.decode(der, encoded);
+        try addAnchor(bundle, gpa, der[0..n], now_sec);
+    }
+}
+
+/// Add `der` as a trust anchor unless it fails `certShapeOk`. std's Bundle
+/// keeps one certificate per subject (the first loaded), so a malformed root
+/// allowed in would hide a well-formed root with the same subject; skipping it
+/// here leaves the slot to the good one.
+fn addAnchor(bundle: *Bundle, gpa: std.mem.Allocator, der: []const u8, now_sec: i64) !void {
+    if (!certShapeOk(der)) return;
+    const start: u32 = @intCast(bundle.bytes.items.len);
+    try bundle.bytes.appendSlice(gpa, der);
+    try bundle.parseCert(gpa, start, now_sec);
+}
+
+/// A copy of `src` without the certificates that fail `certShapeOk`.
+fn withoutMalformed(gpa: std.mem.Allocator, src: *const Bundle, now_sec: i64) !Bundle {
+    var out: Bundle = .empty;
+    errdefer out.deinit(gpa);
+    const bytes = src.bytes.items;
+    var pos: usize = 0;
+    while (pos < bytes.len) {
+        const t = readTlv(bytes, pos, bytes.len) orelse break;
+        try addAnchor(&out, gpa, bytes[pos..t.end], now_sec);
+        pos = t.end;
+    }
+    return out;
 }
 
 /// A digest of a trust store's anchors (all-zero for none), so session tickets
@@ -189,7 +235,14 @@ pub fn systemTrustStore(io: std.Io) !*const Bundle {
     try system_mutex.lock(io);
     defer system_mutex.unlock(io);
     if (!system_loaded) {
-        try system_bundle.rescan(std.heap.page_allocator, io, std.Io.Clock.real.now(io));
+        const now = std.Io.Clock.real.now(io);
+        var raw: Bundle = .empty;
+        defer raw.deinit(std.heap.page_allocator);
+        try raw.rescan(std.heap.page_allocator, io, now);
+        // std's loader keeps the first root per subject, malformed or not, so
+        // a well-formed duplicate loaded after a malformed one is already
+        // gone; dropping the malformed ones here at least keeps them out.
+        system_bundle = try withoutMalformed(std.heap.page_allocator, &raw, now.toSeconds());
         system_id = hashStore(&system_bundle);
         system_id_ready.store(true, .release);
         system_loaded = true;
@@ -1279,4 +1332,47 @@ test "cert_verify #118: an anchor with explicit cA FALSE keeps its pathLenConstr
     try rsa_pki.verify(&trust, "localhost", &.{d("leaf_r0")});
     // But a sub-CA below it exceeds pathlen 0.
     try std.testing.expectError(error.BadCertificate, rsa_pki.verify(&trust, "localhost", &.{ d("leaf_r0_inter"), d("r0_inter") }));
+}
+
+/// `der` as a PEM CERTIFICATE block, owned by the caller.
+fn pemBlock(gpa: std.mem.Allocator, der: []const u8) ![]u8 {
+    const enc = std.base64.standard.Encoder;
+    const b64 = try gpa.alloc(u8, enc.calcSize(der.len));
+    defer gpa.free(b64);
+    _ = enc.encode(b64, der);
+    return std.fmt.allocPrint(gpa, "-----BEGIN CERTIFICATE-----\n{s}\n-----END CERTIFICATE-----\n", .{b64});
+}
+
+test "cert_verify #120: a malformed root does not hide a good root with the same subject" {
+    const gpa = std.testing.allocator;
+    const d = rsa_pki.der;
+    const bad = retagCritical(d("root_pl0"));
+    const pem_bad = try pemBlock(gpa, &bad);
+    defer gpa.free(pem_bad);
+    const pem_good = try pemBlock(gpa, d("root_pl0"));
+    defer gpa.free(pem_good);
+    const pem = try std.mem.concat(gpa, u8, &.{ pem_bad, pem_good });
+    defer gpa.free(pem);
+    var trust: Bundle = .empty;
+    defer trust.deinit(gpa);
+    try addPemToBundle(&trust, gpa, pem, 0);
+    try std.testing.expectEqual(@as(u32, 1), trust.map.count());
+    try rsa_pki.verify(&trust, "localhost", &.{d("leaf_r0")});
+    // The pathLen 0 of the good root still applies.
+    try std.testing.expectError(error.BadCertificate, rsa_pki.verify(&trust, "localhost", &.{ d("leaf_r0_inter"), d("r0_inter") }));
+}
+
+test "cert_verify #120: malformed roots loaded by std are dropped from the system store copy" {
+    const gpa = std.testing.allocator;
+    const d = rsa_pki.der;
+    const bad = retagCritical(d("root_nc"));
+    var raw: Bundle = .empty;
+    defer raw.deinit(gpa);
+    try addViaStdParseCert(&raw, gpa, &bad);
+    try addViaStdParseCert(&raw, gpa, d("root_pl0"));
+    var clean = try withoutMalformed(gpa, &raw, 0);
+    defer clean.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 1), clean.map.count());
+    try std.testing.expectError(error.UnknownCa, rsa_pki.verify(&clean, "localhost", &.{d("leaf_root_nc")}));
+    try rsa_pki.verify(&clean, "localhost", &.{d("leaf_r0")});
 }
