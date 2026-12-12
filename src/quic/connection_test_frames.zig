@@ -1232,6 +1232,50 @@ test "connection: stateless reset closes connection when token matches" {
     try testing.expect(conn.checkStatelessReset(&fake_pkt));
 }
 
+test "connection: stateless reset detected when its packet number decodes as a duplicate (#131)" {
+    // A stateless reset is random bytes, so after header-protection removal its
+    // packet number is arbitrary and often one already received. The duplicate
+    // check ran before the reset-token check, so ~half of all resets were dropped
+    // silently (oracle statelessreset-client flake). RFC 9000 §10.3.1.
+    const testing = std.testing;
+    const io = std.testing.io;
+    var conn = try Connection(16).accept(.{}, io);
+    conn.hot.state = .established;
+    const k = crypto.PacketKeys{ .key = @as([32]u8, @splat(0)), .iv = @as([12]u8, @splat(0)), .hp = @as([32]u8, @splat(0)), .suite = .aes_128_gcm };
+    conn.app_keys = tls.AppKeys{ .client = k, .server = k };
+    // A long transfer: every packet number near the largest has been received.
+    conn.hot.rx_pn[2] = 1_000_000;
+    conn.hot.rx_pn_valid[2] = true;
+    conn.rx_pn_bitmap[2] = std.math.maxInt(u64);
+    const token = @as([16]u8, @splat(0x5e));
+    conn.peer_cid_table[0] = .{ .cid = .{}, .seq = 0, .reset_token = token, .valid = true };
+
+    // Find random-looking reset bytes whose decoded packet number is a duplicate.
+    const cid_len = @import("connection_id.zig").len;
+    const pn_off = packet.shortHeaderPnOffset(cid_len);
+    var pkt: [48]u8 = undefined;
+    var found = false;
+    var seed: u8 = 0;
+    while (!found) : (seed += 1) {
+        for (&pkt, 0..) |*b, i| b.* = @truncate(i *% 37 +% seed *% 101);
+        pkt[0] = 0x40 | (pkt[0] & 0x3f); // short header, fixed bit set
+        @memcpy(pkt[pkt.len - 16 ..], &token);
+        var probe = pkt;
+        _ = crypto.removeHeaderProtection(k, &probe[0], probe[pn_off..][0..4], probe[pn_off + 4 ..][0..16]);
+        const parsed = packet.parseShortHeader(&probe, cid_len) catch continue;
+        const pn = packet.decodePacketNumber(conn.hot.rx_pn[2], parsed.header.packet_number, @as(u8, parsed.header.pn_len) * 8);
+        found = conn.isPnDuplicate(2, pn);
+    }
+
+    _ = try conn.processShortHeaderPacket(&pkt, null);
+    try testing.expectEqual(ConnState.closed, conn.hot.state);
+    var closed = false;
+    while (conn.pollEvent()) |ev| {
+        if (ev == .connection_closed) closed = true;
+    }
+    try testing.expect(closed);
+}
+
 test "connection: stateless reset ignores short packet" {
     // Packets shorter than 21 bytes cannot be stateless resets (RFC 9000 §10.3).
     const testing = std.testing;

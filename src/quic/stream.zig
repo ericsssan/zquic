@@ -340,8 +340,11 @@ pub const GapList = struct {
                     self.count += 1;
                     i += 2;
                 } else {
-                    // Can't split: drop the trailing fragment (peer retransmits).
-                    g.end = fstart;
+                    // Can't split: keep the whole gap, so none of this fill counts
+                    // as received (the peer retransmits it). Trimming the gap to
+                    // [g.start, fstart) instead would mark [fend, g.end) received
+                    // although those bytes never arrived, and the reader would be
+                    // handed stale ring-buffer bytes as stream data (#131).
                     i += 1;
                 }
             }
@@ -1661,7 +1664,7 @@ test "gap_list: contiguousFrom advances past filled gaps" {
     try testing.expectEqual(@as(u64, 100), gl.contiguousFrom(0));
 }
 
-test "gap_list: MAX_GAPS overflow drops tail fragment" {
+test "gap_list: MAX_GAPS overflow keeps the whole gap instead of splitting" {
     const testing = std.testing;
     var gl = GapList.init(0, 1000);
     gl.fill(0, 50);
@@ -1673,10 +1676,63 @@ test "gap_list: MAX_GAPS overflow drops tail fragment" {
     gl.fill(600, 50);
     gl.fill(700, 50);
     try testing.expectEqual(MAX_GAPS, gl.count);
-    // Gap end is trimmed to fstart=800 instead of splitting.
+    // A fill inside the last gap [750, 1000) would split it into nine gaps. It
+    // cannot, so the gap stays whole: [850, 1000) was never received (#131).
     gl.fill(800, 50);
-    try testing.expectEqual(MAX_GAPS, gl.count); // still 8, no overflow
-    try testing.expectEqual(@as(u64, 800), gl.gaps[MAX_GAPS - 1].end);
+    try testing.expectEqual(MAX_GAPS, gl.count);
+    try testing.expectEqual(@as(u64, 750), gl.gaps[MAX_GAPS - 1].start);
+    try testing.expectEqual(@as(u64, 1000), gl.gaps[MAX_GAPS - 1].end);
+    // Everything before 850 arrives: the frontier must stop at the missing bytes.
+    gl.fill(50, 50);
+    gl.fill(150, 50);
+    gl.fill(250, 50);
+    gl.fill(350, 50);
+    gl.fill(450, 50);
+    gl.fill(550, 50);
+    gl.fill(650, 50);
+    gl.fill(750, 100);
+    try testing.expectEqual(@as(u64, 850), gl.contiguousFrom(0));
+}
+
+test "stream: reassembly past MAX_GAPS never delivers bytes that did not arrive (#131)" {
+    // Regression for the oracle multiplexing hash mismatch: with MAX_GAPS holes
+    // open, a segment landing inside a hole used to mark the rest of that hole
+    // as received, and read() returned stale ring-buffer bytes as stream data.
+    const testing = std.testing;
+    var s = try Stream.init(0, SEND_BUF_SIZE);
+    var src: [2000]u8 = undefined;
+    for (&src, 0..) |*b, i| b.* = @truncate(i *% 31 +% 7);
+
+    // Odd 100-byte segments arrive first: holes at 0, 200, ..., 1400 (8 gaps).
+    var off: usize = 100;
+    while (off < 1600) : (off += 200) try s.receiveData(off, src[off..][0..100], false);
+    // A segment inside the last hole [1500, 2000) beyond the 8 tracked gaps.
+    try s.receiveData(1700, src[1700..1800], false);
+    // Every even hole is filled, plus [1500, 1700): [1800, 2000) is still missing.
+    off = 0;
+    while (off < 1600) : (off += 200) try s.receiveData(off, src[off..][0..100], false);
+    try s.receiveData(1500, src[1500..1700], false);
+
+    var out: [2000]u8 = undefined;
+    var n: usize = 0;
+    while (true) {
+        const r = s.read(out[n..]);
+        if (r == 0) break;
+        n += r;
+    }
+    // Only bytes that arrived, in order: never past the missing [1800, 2000).
+    try testing.expect(n <= 1800);
+    try testing.expectEqualSlices(u8, src[0..n], out[0..n]);
+
+    // The peer retransmits the rest; the full stream then reads back intact.
+    try s.receiveData(1700, src[1700..2000], true);
+    while (true) {
+        const r = s.read(out[n..]);
+        if (r == 0) break;
+        n += r;
+    }
+    try testing.expectEqual(@as(usize, 2000), n);
+    try testing.expectEqualSlices(u8, &src, &out);
 }
 
 test "stream: overlapping segments are harmless" {

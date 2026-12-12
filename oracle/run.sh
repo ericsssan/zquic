@@ -303,6 +303,14 @@ dp_zquic_client() { # ref server <-> zquic client (cert-verified against the tes
     if [ "$kphs_chk" -eq 0 ]; then bad "$case [$impl-server <-> zquic-client] (no key phase rotation in client log)"; else ok "$case [$impl-server <-> zquic-client | cert-verified]"; fi
   else
     bad "$case [$impl-server <-> zquic-client] ($m)"
+    # Diagnostics only (#131): a truncated file and a corrupt one need different
+    # fixes, so report the size and first differing offset of each file.
+    local bp bb; for bp in $paths; do bb="$(basename "$bp")"
+      if [ -f "$out/$bb" ]; then
+        echo "  [diag] $bb expected=$(wc -c <"$WWW/$bb") got=$(wc -c <"$out/$bb") first-diff-offset=$(cmp "$WWW/$bb" "$out/$bb" 2>&1 | sed 's/.*char //;s/,.*//' | head -1)"
+      else echo "  [diag] $bb MISSING in $out"; fi
+    done
+    echo "  [zcli tail]"; tail -3 "$d/zcli.log" 2>/dev/null
     if [ "$case" = keyupdate ]; then
       echo "=== keyupdate debug ===" ; echo "--- zcli.log ---"; cat "$d/zcli.log" 2>/dev/null; echo "--- rsrv.log (last 10) ---"; tail -10 "$d/rsrv.log" 2>/dev/null
     fi

@@ -2286,8 +2286,20 @@ pub fn Connection(comptime max_streams: usize) type {
                 hdr.packet_number,
                 @as(u8, hdr.pn_len) * 8,
             );
-            // Replay / duplicate protection (RFC 9000 §13.2).
-            if (self.isPnDuplicate(2, pn)) return result.consumed;
+            // Replay / duplicate protection (RFC 9000 §13.2). A stateless reset is
+            // random bytes, so its "packet number" decodes to an arbitrary value that
+            // is often one we already received. RFC 9000 §10.3.1 requires checking
+            // the reset token for a packet marked as a duplicate too, or about half
+            // of all resets are silently dropped (#131).
+            if (self.isPnDuplicate(2, pn)) {
+                if (data.len >= 21 and self.checkStatelessResetToken(data[data.len - 16 ..][0..16])) {
+                    self.hot.state = .closed;
+                    self.events.push(.{ .connection_closed = .{ .error_code = 0, .is_app = false } });
+                    std.log.scoped(.quic).info("[SRST] stateless reset received", .{});
+                    return data.len;
+                }
+                return result.consumed;
+            }
             const payload_start = result.consumed - hdr.payload.len;
             const payload_len = hdr.payload.len;
             // AAD = HP-removed header bytes (per RFC 9001 §5.3).
