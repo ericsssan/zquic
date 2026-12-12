@@ -246,7 +246,7 @@ fn runConnection(
     var idle_timed_out = false;
 
     const timeout_5s: std.Io.Timeout = .{ .duration = .{ .raw = .{ .nanoseconds = 5_000_000_000 }, .clock = .awake } };
-    var idle_ticks: usize = 0;
+    var idle: IdleTracker = .{};
     var zero_waits: usize = 0; // receives whose computed timeout was already <= 0
     const loop_start_ns: i64 = @truncate(std.Io.Clock.awake.now(io).nanoseconds);
     // Tracks when downloads first completed so we can cap the NST wait.
@@ -254,7 +254,7 @@ fn runConnection(
     // without this, the resumption loop spins forever waiting for one.
     var downloads_done_ns: ?i64 = null;
 
-    while (!all_done and idle_ticks < 100) {
+    while (!all_done and !idle.exhausted()) {
         const conn_timeout = conn.nextTimeout();
         const now_pre: i64 = @truncate(std.Io.Clock.awake.now(io).nanoseconds);
         const timeout = if (conn_timeout) |ct| blk: {
@@ -263,6 +263,8 @@ fn runConnection(
             if (delta <= 0) break :blk std.Io.Timeout{ .duration = .{ .raw = .{ .nanoseconds = 0 }, .clock = .awake } };
             break :blk std.Io.Timeout{ .duration = .{ .raw = .{ .nanoseconds = delta }, .clock = .awake } };
         } else timeout_5s;
+        const wait_ns: i64 = @intCast(@min(timeout.duration.raw.nanoseconds, std.math.maxInt(i64)));
+        const wait_deadline: i64 = now_pre +| wait_ns;
 
         var recv_buf: [MAX_DATAGRAM]u8 = undefined;
         if (sock.receiveTimeout(io, &recv_buf, timeout)) |msg| {
@@ -272,11 +274,11 @@ fn runConnection(
                 std.debug.print("recv error: {}\n", .{err});
             };
             drainSend(conn, sock, io, dest, &send_buf);
-            idle_ticks = 0;
+            idle.onPacket();
         } else |_| {
             // RFC 9000 §21.2.1: ICMP errors and other transient socket errors MUST be
             // ignored — the QUIC PTO / loss-recovery mechanism handles retransmission.
-            idle_ticks += 1;
+            idle.onWaitEnded(@truncate(std.Io.Clock.awake.now(io).nanoseconds), wait_deadline);
         }
 
         if (conn_timeout) |ct| {
@@ -412,9 +414,9 @@ fn runConnection(
             d.stream_id, d.path[0..d.path_len], why, d.received, d.content_length, d.status, d.reset_code, d.fin,
         });
     }
-    if (incomplete > 0 or close_info != null or idle_timed_out or idle_ticks >= 100) {
-        std.debug.print("connection end: state={s} close={?} idle_timeout={} idle_ticks={d} pkts_recv={d} bytes_recv={d}\n", .{
-            @tagName(conn.hot.state), close_info, idle_timed_out, idle_ticks, conn.pkts_recv, conn.bytes_recv,
+    if (incomplete > 0 or close_info != null or idle_timed_out or idle.exhausted()) {
+        std.debug.print("connection end: state={s} close={?} idle_timeout={} idle_ticks={d} early_wakeups={d} pkts_recv={d} bytes_recv={d}\n", .{
+            @tagName(conn.hot.state), close_info, idle_timed_out, idle.ticks, idle.early_wakeups, conn.pkts_recv, conn.bytes_recv,
         });
         // Send side: whether probes were queued but not sent (#133).
         std.debug.print("send state: pkts_sent={d} sq={d} bif={d} queued={d} cwnd={d} pace_rate={d} pace_tokens={d} pto_count={d} pto_in_ms={?d} retx_pending={d} idle_pings={d} app_keys={}\n", .{
@@ -872,4 +874,56 @@ fn incompleteReason(d: *const Download, is_h3: bool) ?[]const u8 {
         if (cl != d.received) return "body length != content-length";
     }
     return null;
+}
+
+/// Decides when the receive loop gives up on a silent peer (#133).
+///
+/// std.Io allows spurious timeouts: receiveTimeout can return error.Timeout
+/// before the deadline it was given ("spurious timeouts are OK" in
+/// Io.Threaded). The loop used to count every such return as a full idle
+/// tick, so a run of early wakeups spent all 100 ticks in ~30 ms and the
+/// client quit before its first PTO could resend anything, then reported the
+/// cut-short transfer as done. Only a wait that actually reached its deadline
+/// now counts; a receive error before the deadline (an early wakeup or an
+/// ICMP-driven error, both ignorable per RFC 9000 §21.2.1) does not.
+const IdleTracker = struct {
+    const MAX_IDLE_TICKS = 100;
+
+    ticks: usize = 0,
+    early_wakeups: usize = 0,
+
+    fn onPacket(self: *IdleTracker) void {
+        self.ticks = 0;
+    }
+
+    fn onWaitEnded(self: *IdleTracker, now_ns: i64, wait_deadline_ns: i64) void {
+        if (now_ns >= wait_deadline_ns) {
+            self.ticks += 1;
+        } else {
+            self.early_wakeups += 1;
+        }
+    }
+
+    fn exhausted(self: *const IdleTracker) bool {
+        return self.ticks >= MAX_IDLE_TICKS;
+    }
+};
+
+test "IdleTracker: early timeouts do not end the connection (#133)" {
+    var idle: IdleTracker = .{};
+    // CI: 100 timeouts returned within 32 ms while the PTO was 29 ms away.
+    // Each returned before its deadline, so none is an idle tick.
+    const deadline: i64 = 1_029_000_000;
+    var now: i64 = 1_000_000_000;
+    for (0..1000) |_| {
+        idle.onWaitEnded(now, deadline);
+        now += 20_000; // 20 us per early wakeup
+    }
+    try std.testing.expect(!idle.exhausted());
+    try std.testing.expectEqual(@as(usize, 1000), idle.early_wakeups);
+    // Waits that reach their deadline still end it.
+    for (0..IdleTracker.MAX_IDLE_TICKS) |i| idle.onWaitEnded(deadline + @as(i64, @intCast(i)), deadline);
+    try std.testing.expect(idle.exhausted());
+    idle.onPacket();
+    try std.testing.expect(!idle.exhausted());
 }
