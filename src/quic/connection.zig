@@ -2258,23 +2258,13 @@ pub fn Connection(comptime max_streams: usize) type {
         }
 
         pub fn processShortHeaderPacket(self: *Self, data: []u8, io: ?std.Io) !usize {
-            if (self.app_keys == null) {
-                // RFC 9001 §4.1.2: Server MAY consider handshake confirmed when it
-                // receives a valid 1-RTT packet. If TLS has derived app_keys but is
-                // still waiting for client Finished (wait_client_finished state), we
-                // can confirm early. completeHandshake() is idempotent — the normal
-                // Finished path is harmless if it fires afterwards.
-                if (self.config.is_server and self.hot.state == .handshake) {
-                    const can_early_confirm = switch (self.tls_state) {
-                        .server => |*s| s.state == .wait_client_finished,
-                        else => false,
-                    };
-                    if (can_early_confirm) {
-                        self.completeHandshake() catch {};
-                    }
-                }
-                if (self.app_keys == null) return 0;
-            }
+            // RFC 9001 §4.1.2: the server's handshake is confirmed only once it has
+            // received and verified the client Finished. A 1-RTT packet arriving
+            // first does not confirm it (and is not even authenticated at this
+            // point), so it must not complete the handshake: doing so queued
+            // HANDSHAKE_DONE before the client Finished (#127). Such packets are
+            // dropped; the client retransmits them.
+            if (self.app_keys == null) return 0;
 
             // Reject packets larger than MAX_PACKET_SIZE (RFC 9000 compliance).
             if (data.len > MAX_PACKET_SIZE) return 0;
