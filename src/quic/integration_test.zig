@@ -1594,3 +1594,43 @@ test "PTO stalled-tail probe with >1440 unacked bytes does not overrun pkt_scrat
         try testing.expect(n <= MAX_SEND_PACKET_SIZE);
     }
 }
+
+// RFC 9001 §4.1.2 (#127): the server must not send HANDSHAKE_DONE (or complete
+// the handshake) before it has received and verified the client Finished, even
+// when a short-header packet reaches it first.
+test "handshake: server sends no HANDSHAKE_DONE before client Finished" {
+    const testing = std.testing;
+    const io = std.testing.io;
+
+    var server = try Connection(16).accept(.{}, io);
+    server.current_time_ns = NOW;
+    var client = TestClient.init(server.local_cid.bytes, io);
+
+    var client_buf: [1500]u8 = undefined;
+    const initial_len = client.buildInitialWithClientHello(&client_buf);
+    try server.receive(client_buf[0..initial_len], CLIENT_ADDR, NOW, 0, io);
+
+    var server_buf: [1500]u8 = undefined;
+    const resp_len = server.send(&server_buf, NOW);
+    try testing.expect(resp_len > 0);
+    try testing.expect(server.handshake_done_pn == null);
+
+    // A short-header packet (unauthenticated garbage, or 1-RTT that overtook
+    // the Finished) addressed to the server before the client Finished.
+    var short: [64]u8 = undefined;
+    @memset(&short, 0xAA);
+    short[0] = 0x40;
+    @memcpy(short[1..][0..server.local_cid.bytes.len], &server.local_cid.bytes);
+    server.receive(&short, CLIENT_ADDR, NOW + 1_000_000, 0, io) catch {};
+    try testing.expect(server.hot.state == .handshake);
+    try testing.expect(server.handshake_done_pn == null);
+    var i: usize = 0;
+    while (i < 4) : (i += 1) _ = server.send(&server_buf, NOW + 2_000_000);
+    try testing.expect(server.handshake_done_pn == null);
+
+    try client.processServerDatagram(server_buf[0..resp_len]);
+    const fin_len = client.buildHandshakeWithFinished(&client_buf);
+    try server.receive(client_buf[0..fin_len], CLIENT_ADDR, NOW + 100_000_000, 0, io);
+    try testing.expect(server.hot.state == .established);
+    try testing.expect(server.handshake_done_pn != null);
+}
