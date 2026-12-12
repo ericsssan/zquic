@@ -568,7 +568,7 @@ zerortt_case() { # <impl> <sport> <pport>
     DOWNLOADS="$d/out" "$ZQUIC_CLIENT" >"$d/zcli.log" 2>&1; local rc=$?
   stop "$sp" "$px"
   [ $rc -eq 124 ] && { bad "zerortt [zquic-client <-> $impl-server] (TIMEOUT)"; zlog "$d/zcli.log"; return; }
-  [ $rc -eq 0 ] || { bad "zerortt [zquic-client <-> $impl-server] (client rc=$rc)"; zlog "$d/zcli.log"; return; }
+  [ $rc -eq 0 ] || { bad "zerortt [zquic-client <-> $impl-server] (client rc=$rc)"; zlog "$d/zcli.log"; echo "  [capture: class counts, then tail]"; awk '{print $1, $2}' "$capf" 2>/dev/null | sort | uniq -c; tail -40 "$capf" 2>/dev/null; return; }
   local m; if ! m="$(assert_match "$d/out" "/1.bin")"; then bad "zerortt [zquic-client <-> $impl-server] (data: $m)"; return; fi
   if wire_has "c2s 0RTT" "$capf"; then
     ok "zerortt [zquic-client <-> $impl-server | wire: c2s 0RTT ✓]"
