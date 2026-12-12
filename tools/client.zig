@@ -51,6 +51,18 @@ const Download = struct {
     h3_hdr_len: usize = 0, // bytes accumulated so far (0 = waiting for next frame)
     h3_in_data: bool = false, // true when consuming a DATA frame body
     h3_remaining: usize = 0, // bytes left in current frame body (0 = reading header)
+    h3_in_headers: bool = false, // true when consuming a HEADERS frame body
+    h3_hdr_block: [1024]u8 = undefined, // first HEADERS frame field section
+    h3_hdr_block_len: usize = 0,
+    h3_hdr_block_overflow: bool = false,
+    h3_headers_seen: bool = false,
+    // Completion evidence (#133): a download only counts as complete when the
+    // peer's FIN arrived, the stream was not reset, the H3 framing ended on a
+    // frame boundary, and the body length matches content-length (if sent).
+    fin: bool = false,
+    reset_code: ?u62 = null,
+    status: ?u16 = null,
+    content_length: ?u64 = null,
 };
 
 const MAX_DOWNLOADS = 2048;
@@ -230,22 +242,28 @@ fn runConnection(
 
     var all_done = false;
     var key_update_done = false;
+    var close_info: ?struct { error_code: u62, is_app: bool } = null;
+    var idle_timed_out = false;
 
     const timeout_5s: std.Io.Timeout = .{ .duration = .{ .raw = .{ .nanoseconds = 5_000_000_000 }, .clock = .awake } };
-    var idle_ticks: usize = 0;
+    var idle: IdleTracker = .{};
+    var zero_waits: usize = 0; // receives whose computed timeout was already <= 0
+    const loop_start_ns: i64 = @truncate(std.Io.Clock.awake.now(io).nanoseconds);
     // Tracks when downloads first completed so we can cap the NST wait.
     // Some servers (e.g. quiche in HTTP/0.9 mode) never send a NewSessionTicket;
     // without this, the resumption loop spins forever waiting for one.
     var downloads_done_ns: ?i64 = null;
 
-    while (!all_done and idle_ticks < 100) {
+    while (!all_done and !idle.exhausted()) {
         const conn_timeout = conn.nextTimeout();
         const now_pre: i64 = @truncate(std.Io.Clock.awake.now(io).nanoseconds);
         const timeout = if (conn_timeout) |ct| blk: {
             const delta = ct - now_pre;
-            if (delta <= 0) break :blk std.Io.Timeout{ .duration = .{ .raw = .{ .nanoseconds = 0 }, .clock = .awake } };
-            break :blk std.Io.Timeout{ .duration = .{ .raw = .{ .nanoseconds = delta }, .clock = .awake } };
+            if (delta <= 0) zero_waits += 1;
+            break :blk std.Io.Timeout{ .duration = .{ .raw = .{ .nanoseconds = waitNs(delta) }, .clock = .awake } };
         } else timeout_5s;
+        const wait_ns: i64 = @intCast(@min(timeout.duration.raw.nanoseconds, std.math.maxInt(i64)));
+        const wait_deadline: i64 = now_pre +| wait_ns;
 
         var recv_buf: [MAX_DATAGRAM]u8 = undefined;
         if (sock.receiveTimeout(io, &recv_buf, timeout)) |msg| {
@@ -255,11 +273,16 @@ fn runConnection(
                 std.debug.print("recv error: {}\n", .{err});
             };
             drainSend(conn, sock, io, dest, &send_buf);
-            idle_ticks = 0;
-        } else |_| {
+            idle.onPacket();
+        } else |err| {
             // RFC 9000 §21.2.1: ICMP errors and other transient socket errors MUST be
             // ignored — the QUIC PTO / loss-recovery mechanism handles retransmission.
-            idle_ticks += 1;
+            // Such an error returns at once; back off briefly so a repeating one
+            // (e.g. ECONNREFUSED from a dead peer port) cannot spin the loop.
+            if (err != error.Timeout) {
+                std.Io.sleep(io, .{ .nanoseconds = MIN_WAIT_NS }, .awake) catch {};
+            }
+            idle.onWaitEnded(@truncate(std.Io.Clock.awake.now(io).nanoseconds), wait_deadline);
         }
 
         if (conn_timeout) |ct| {
@@ -308,12 +331,27 @@ fn runConnection(
                     }
                     drainSend(conn, sock, io, dest, &send_buf);
                 },
-                .connection_closed => {
+                .connection_closed => |cc| {
+                    // Drain anything delivered before the close, through the
+                    // same parser as normal data (raw H3 frames must not be
+                    // written into the file).
+                    const use_h3_cc = std.mem.eql(u8, testcase, "http3");
                     for (downloads) |*d| {
-                        if (d.active) receiveStreamData(conn, downloads, d.stream_id, io);
+                        if (!d.active) continue;
+                        if (use_h3_cc)
+                            receiveH3StreamData(conn, downloads, d.stream_id, io)
+                        else
+                            receiveStreamData(conn, downloads, d.stream_id, io);
                     }
+                    close_info = .{ .error_code = cc.error_code, .is_app = cc.is_app };
                     all_done = true;
                 },
+                .stream_reset => |rs| {
+                    for (downloads) |*d| {
+                        if (d.active and d.stream_id == rs.stream_id) d.reset_code = rs.error_code;
+                    }
+                },
+                .idle_timed_out => idle_timed_out = true,
                 else => {},
             }
         }
@@ -335,7 +373,8 @@ fn runConnection(
             var completed: usize = 0;
             for (downloads) |*d| {
                 if (!d.active) continue;
-                if (conn.streamFinished(d.stream_id)) {
+                if (d.fin or conn.streamFinished(d.stream_id)) {
+                    d.fin = true;
                     completed += 1;
                 }
             }
@@ -368,10 +407,51 @@ fn runConnection(
         if (d.file) |f| f.close(io);
     }
 
+    // Never report success on an incomplete transfer (#133): check every
+    // request this connection was asked to make, and say why it failed.
+    const is_h3 = std.mem.eql(u8, testcase, "http3");
+    var incomplete: usize = 0;
+    for (downloads[0..req_count]) |*d| {
+        const why = incompleteReason(d, is_h3) orelse continue;
+        incomplete += 1;
+        std.debug.print("INCOMPLETE stream={d} {s}: {s} (body={d} content-length={?d} status={?d} reset={?d} fin={})\n", .{
+            d.stream_id, d.path[0..d.path_len], why, d.received, d.content_length, d.status, d.reset_code, d.fin,
+        });
+    }
+    if (incomplete > 0 or close_info != null or idle_timed_out or idle.exhausted()) {
+        std.debug.print("connection end: state={s} close={?} idle_timeout={} idle_ticks={d} early_wakeups={d} pkts_recv={d} bytes_recv={d}\n", .{
+            @tagName(conn.hot.state), close_info, idle_timed_out, idle.ticks, idle.early_wakeups, conn.pkts_recv, conn.bytes_recv,
+        });
+        // Send side: whether probes were queued but not sent (#133).
+        std.debug.print("send state: pkts_sent={d} sq={d} bif={d} queued={d} cwnd={d} pace_rate={d} pace_tokens={d} pto_count={d} pto_in_ms={?d} retx_pending={d} idle_pings={d} app_keys={}\n", .{
+            conn.pkts_sent,                                                                         conn.sq_tail - conn.sq_head,    conn.loss.bytes_in_flight,     conn.bytes_queued,
+            conn.congestion.cwnd,                                                                   conn.congestion.pacing.rate,    conn.congestion.pacing.tokens, conn.loss.pto_count,
+            if (conn.pto_deadline_ns) |d| @divTrunc(d - conn.current_time_ns, 1_000_000) else null, conn.stream_pending_retx_count, conn.idle_ping_count,          conn.app_keys != null,
+        });
+        for (downloads[0..req_count]) |*d| {
+            if (d.active) conn.debugSendState(d.stream_id, conn.current_time_ns, "stream");
+        }
+        // Timers relative to wall-clock now: a deadline that stays <= 0 makes
+        // the loop spin on zero-length receives (#133).
+        const wall: i64 = @truncate(std.Io.Clock.awake.now(io).nanoseconds);
+        const rel = struct {
+            fn ms(d: ?i64, w: i64) ?i64 {
+                return if (d) |v| @divTrunc(v - w, 1_000_000) else null;
+            }
+        };
+        std.debug.print("timers (ms from now): next={?d} idle={?d} pto={?d} drain={?d} loss_alarm={?d} hsdone={?d} conn_clock_lag={d} loop_ms={d} zero_waits={d} largest_acked={any}\n", .{
+            rel.ms(conn.nextTimeout(), wall),                  rel.ms(conn.idle_deadline_ns, wall),        rel.ms(conn.pto_deadline_ns, wall),
+            rel.ms(conn.drain_deadline_ns, wall),              rel.ms(conn.time_loss_alarm_ns, wall),      rel.ms(conn.hsdone_retransmit_deadline_ns, wall),
+            @divTrunc(wall - conn.current_time_ns, 1_000_000), @divTrunc(wall - loop_start_ns, 1_000_000), zero_waits,
+            conn.loss.largest_acked,
+        });
+    }
+
     conn.close(0, true, "") catch {};
     drainSend(conn, sock, io, dest, &send_buf);
     conn.deinit();
 
+    if (incomplete > 0) return error.IncompleteDownload;
     return ticket;
 }
 
@@ -438,6 +518,9 @@ fn receiveStreamData(conn: *Conn, downloads: *[MAX_DOWNLOADS]Download, stream_id
         }
 
         // Read all available data from stream and write to file
+        defer if (conn.streamFinished(stream_id)) {
+            d.fin = true;
+        };
         var buf: [4096]u8 = undefined;
         while (true) {
             const n = conn.streamRecv(stream_id, &buf);
@@ -708,6 +791,9 @@ fn receiveH3StreamData(conn: *Conn, downloads: *[MAX_DOWNLOADS]Download, stream_
         }
 
         var chunk: [4096]u8 = undefined;
+        defer if (conn.streamFinished(stream_id)) {
+            d.fin = true;
+        };
         while (true) {
             const n = conn.streamRecv(stream_id, &chunk);
             if (n == 0) break;
@@ -721,9 +807,16 @@ fn receiveH3StreamData(conn: *Conn, downloads: *[MAX_DOWNLOADS]Download, stream_
                             file.writePositionalAll(io, chunk[off..][0..take], d.received) catch {};
                         }
                         d.received += take;
+                    } else if (d.h3_in_headers) {
+                        const room = d.h3_hdr_block.len - d.h3_hdr_block_len;
+                        if (take > room) d.h3_hdr_block_overflow = true;
+                        const keep = @min(take, room);
+                        @memcpy(d.h3_hdr_block[d.h3_hdr_block_len..][0..keep], chunk[off..][0..keep]);
+                        d.h3_hdr_block_len += keep;
                     }
                     d.h3_remaining -= take;
                     off += take;
+                    if (d.h3_remaining == 0 and d.h3_in_headers) finishH3Headers(d);
                 } else {
                     // Accumulate frame header bytes one at a time until we can
                     // decode both the type varint and length varint.
@@ -737,11 +830,124 @@ fn receiveH3StreamData(conn: *Conn, downloads: *[MAX_DOWNLOADS]Download, stream_
 
                     // Full frame header decoded — transition to body state.
                     d.h3_in_data = (t.value == http3.FrameType.data);
+                    // Only the first HEADERS frame is the response header
+                    // section; a later one carries trailers (RFC 9114 §4.1).
+                    d.h3_in_headers = (t.value == http3.FrameType.headers and !d.h3_headers_seen);
                     d.h3_remaining = @intCast(l.value);
                     d.h3_hdr_len = 0; // reset for next frame header
+                    if (d.h3_remaining == 0 and d.h3_in_headers) finishH3Headers(d);
                 }
             }
         }
         return;
     }
+}
+
+/// Decode the response HEADERS field section collected by receiveH3StreamData
+/// and record :status and content-length. The client advertises no QPACK
+/// dynamic table, so a static-only decode is complete.
+fn finishH3Headers(d: *Download) void {
+    d.h3_in_headers = false;
+    d.h3_headers_seen = true;
+    if (d.h3_hdr_block_overflow) return;
+    var fields: [64]qpack.Field = undefined;
+    var strings: [2048]u8 = undefined;
+    const fc = qpack.decoder.decode(d.h3_hdr_block[0..d.h3_hdr_block_len], &fields, &strings, null, 0) catch return;
+    for (fields[0..fc]) |f| {
+        if (std.mem.eql(u8, f.name, ":status")) {
+            d.status = std.fmt.parseInt(u16, f.value, 10) catch null;
+        } else if (std.ascii.eqlIgnoreCase(f.name, "content-length")) {
+            d.content_length = std.fmt.parseInt(u64, f.value, 10) catch null;
+        }
+    }
+}
+
+/// Why a download is incomplete, or null if it is complete (#133). A truncated
+/// body must never be reported as success.
+fn incompleteReason(d: *const Download, is_h3: bool) ?[]const u8 {
+    if (!d.active) return "request never sent";
+    if (d.reset_code != null) return "stream reset by peer";
+    if (!d.fin) return "no FIN: response body ended early";
+    if (!is_h3) return null;
+    if (d.h3_remaining != 0 or d.h3_hdr_len != 0) return "FIN inside an H3 frame";
+    if (!d.h3_headers_seen) return "no HEADERS frame";
+    if (d.status) |st| {
+        if (st != 200) return "non-200 status";
+    } else return "no :status";
+    if (d.content_length) |cl| {
+        if (cl != d.received) return "body length != content-length";
+    }
+    return null;
+}
+
+/// Shortest receive wait. A timer deadline already in the past would otherwise
+/// give a zero-length wait that returns at once and, reaching its (past)
+/// deadline, counts as a whole idle tick: 100 of them pass in well under a
+/// millisecond. With the floor, 100 idle ticks take at least 100 ms.
+const MIN_WAIT_NS: i64 = 1_000_000;
+
+fn waitNs(delta_ns: i64) i64 {
+    return @max(delta_ns, MIN_WAIT_NS);
+}
+
+test "waitNs: a past or zero deadline still waits 1 ms (#133)" {
+    try std.testing.expectEqual(MIN_WAIT_NS, waitNs(0));
+    try std.testing.expectEqual(MIN_WAIT_NS, waitNs(-5_000_000));
+    try std.testing.expectEqual(@as(i64, 30_000_000), waitNs(30_000_000));
+    // 100 zero-length waits now span >= 100 ms instead of ~0.
+    var total: i64 = 0;
+    for (0..IdleTracker.MAX_IDLE_TICKS) |_| total += waitNs(0);
+    try std.testing.expect(total >= 100_000_000);
+}
+
+/// Decides when the receive loop gives up on a silent peer (#133).
+///
+/// std.Io allows spurious timeouts: receiveTimeout can return error.Timeout
+/// before the deadline it was given ("spurious timeouts are OK" in
+/// Io.Threaded). The loop used to count every such return as a full idle
+/// tick, so a run of early wakeups spent all 100 ticks in ~30 ms and the
+/// client quit before its first PTO could resend anything, then reported the
+/// cut-short transfer as done. Only a wait that actually reached its deadline
+/// now counts; a receive error before the deadline (an early wakeup or an
+/// ICMP-driven error, both ignorable per RFC 9000 §21.2.1) does not.
+const IdleTracker = struct {
+    const MAX_IDLE_TICKS = 100;
+
+    ticks: usize = 0,
+    early_wakeups: usize = 0,
+
+    fn onPacket(self: *IdleTracker) void {
+        self.ticks = 0;
+    }
+
+    fn onWaitEnded(self: *IdleTracker, now_ns: i64, wait_deadline_ns: i64) void {
+        if (now_ns >= wait_deadline_ns) {
+            self.ticks += 1;
+        } else {
+            self.early_wakeups += 1;
+        }
+    }
+
+    fn exhausted(self: *const IdleTracker) bool {
+        return self.ticks >= MAX_IDLE_TICKS;
+    }
+};
+
+test "IdleTracker: early timeouts do not end the connection (#133)" {
+    var idle: IdleTracker = .{};
+    // CI: 100 timeouts returned within 32 ms while the PTO was 29 ms away.
+    // Each returned before its deadline, so none is an idle tick.
+    const deadline: i64 = 1_029_000_000;
+    var now: i64 = 1_000_000_000;
+    for (0..1000) |_| {
+        idle.onWaitEnded(now, deadline);
+        now += 20_000; // 20 us per early wakeup
+    }
+    try std.testing.expect(!idle.exhausted());
+    try std.testing.expectEqual(@as(usize, 1000), idle.early_wakeups);
+    // Waits that reach their deadline still end it.
+    for (0..IdleTracker.MAX_IDLE_TICKS) |i| idle.onWaitEnded(deadline + @as(i64, @intCast(i)), deadline);
+    try std.testing.expect(idle.exhausted());
+    idle.onPacket();
+    try std.testing.expect(!idle.exhausted());
 }

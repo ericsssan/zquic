@@ -600,6 +600,18 @@ pub const NetSim = struct {
         server: *Connection(16),
         io: std.Io,
     ) !void {
+        return self.runPairFor(client, server, io, 5_000_000_000);
+    }
+
+    /// Like runPairIdle, but stops once the next event is more than
+    /// `duration_ns` of sim time from now.
+    pub fn runPairFor(
+        self: *NetSim,
+        client: *Connection(16),
+        server: *Connection(16),
+        io: std.Io,
+        duration_ns: i64,
+    ) !void {
         const start_ns = self.now_ns;
         var ticks: usize = 0;
         while (ticks < 1000) : (ticks += 1) {
@@ -615,7 +627,7 @@ pub const NetSim = struct {
             // Break if the next event is more than 5s of sim time from when we started.
             // This prevents idle-timeout cascades from PTO probe cycles that keep resetting
             // the peer's idle timer — connections remain established for the caller.
-            if (next_time > start_ns + 5_000_000_000) break;
+            if (next_time > start_ns + duration_ns) break;
             self.advanceTo(next_time);
 
             if (ct) |t| {

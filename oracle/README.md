@@ -47,6 +47,12 @@ assert that `assert_match` rejects a corrupted/missing file and that the wire-ch
 finds no Retry/VN in a normal transfer, so the suite can't degrade into a
 confidently-green no-op (#9).
 
+When a case with the zquic client fails, `run.sh` prints the tail of the client log
+(including any `INCOMPLETE` lines naming the stream and reason), the expected and
+received size and first differing offset of each file, and, for an ngtcp2 server,
+the close/reset/flow-control lines from a filtered rerun with a verbose ngtcp2
+server (#133).
+
 ## Adding a test case
 
 In `oracle/run.sh`, add to the relevant maps:
