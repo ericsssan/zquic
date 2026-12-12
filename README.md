@@ -49,23 +49,30 @@ Requires Zig 0.17.0 or later (CI pins 0.17.1).
 ## Interop Results
 
 <!-- INTEROP_START -->
-Tested against 11 QUIC clients via [quic-interop-runner](https://github.com/quic-interop/quic-interop-runner) on a 10 Mbps / 30 ms RTT link:
-
-| Client | Tests | Goodput |
-| --- | --- | --- |
-| ngtcp2 | 22/22 | 9432 kbps |
-| quic-go | 20/20 | 9507 kbps |
-| quiche | 18/18 | — |
-| neqo | 19/22 | — |
-| kwik | 19/21 | 7849 kbps |
-| picoquic | 16/22 | — |
-| mvfst | 12/16 | 9496 kbps |
-| aioquic | 13/21 | 9190 kbps |
-| lsquic | — | 9454 kbps |
-| msquic | — | 7937 kbps |
-| quinn | — | 9462 kbps |
-
-Test cases: handshake, transfer, longrtt, chacha20, multiplexing, retry, resumption, zerortt, http3, blackhole, keyupdate, ecn, amplificationlimit, handshakeloss, transferloss, handshakecorruption, transfercorruption, v2, ipv6, rebind-port, rebind-addr, connectionmigration
+| Test | quic-go | ngtcp2 | mvfst | quiche | kwik | picoquic | aioquic | neqo | msquic | chrome | xquic | lsquic | quinn | s2n-quic | go-x-net | rama |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| amplificationlimit | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ | ✅ | ❌ | — | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ |
+| blackhole | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| chacha20 | ✅ | ✅ | — | — | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | — | — | ✅ |
+| connectionmigration | ❌ | ✅ | ❌ | ❌ | ❌ | ✅ | ✅ | ❌ | ❌ | — | ❌ | ✅ | ❌ | ❌ | ❌ | ✅ |
+| ecn | — | ✅ | — | — | — | ✅ | — | ✅ | — | — | — | ❌ | ✅ | ✅ | — | ✅ |
+| handshake | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| handshakecorruption | ❌ | ✅ | ❌ | ❌ | ✅ | ✅ | ✅ | ❌ | ✅ | — | ✅ | ❌ | ✅ | ❌ | — | ❌ |
+| handshakeloss | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ✅ | ❌ | ✅ | — | ✅ | ❌ | ✅ | ❌ | — | ❌ |
+| http3 | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ |
+| ipv6 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| keyupdate | ✅ | ✅ | — | — | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | — | ✅ | — | ✅ | ✅ |
+| longrtt | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| multiplexing | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ | — | ❌ | ❌ | ✅ | ❌ | ✅ | ✅ |
+| rebind-addr | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ❌ | ✅ | ✅ | ✅ | ❌ | ✅ |
+| rebind-port | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ❌ | ✅ | ✅ | ✅ | ❌ | ✅ |
+| resumption | ✅ | ✅ | — | ❌ | ✅ | ❌ | ❌ | ❌ | ✅ | — | ✅ | ❌ | ✅ | ❌ | — | ✅ |
+| retry | ✅ | ✅ | — | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | — | ❌ | ❌ | ❌ | ❌ | — | ❌ |
+| transfer | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| transfercorruption | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| transferloss | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| v2 | — | ✅ | — | — | ✅ | ✅ | ✅ | ✅ | ✅ | — | — | ✅ | ❌ | — | — | ✅ |
+| zerortt | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | — | ✅ | ❌ | ❌ | — | — | ❌ |
 <!-- INTEROP_END -->
 
 ## Testing
