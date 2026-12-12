@@ -247,6 +247,8 @@ fn runConnection(
 
     const timeout_5s: std.Io.Timeout = .{ .duration = .{ .raw = .{ .nanoseconds = 5_000_000_000 }, .clock = .awake } };
     var idle_ticks: usize = 0;
+    var zero_waits: usize = 0; // receives whose computed timeout was already <= 0
+    const loop_start_ns: i64 = @truncate(std.Io.Clock.awake.now(io).nanoseconds);
     // Tracks when downloads first completed so we can cap the NST wait.
     // Some servers (e.g. quiche in HTTP/0.9 mode) never send a NewSessionTicket;
     // without this, the resumption loop spins forever waiting for one.
@@ -257,6 +259,7 @@ fn runConnection(
         const now_pre: i64 = @truncate(std.Io.Clock.awake.now(io).nanoseconds);
         const timeout = if (conn_timeout) |ct| blk: {
             const delta = ct - now_pre;
+            if (delta <= 0) zero_waits += 1;
             if (delta <= 0) break :blk std.Io.Timeout{ .duration = .{ .raw = .{ .nanoseconds = 0 }, .clock = .awake } };
             break :blk std.Io.Timeout{ .duration = .{ .raw = .{ .nanoseconds = delta }, .clock = .awake } };
         } else timeout_5s;
@@ -422,6 +425,20 @@ fn runConnection(
         for (downloads[0..req_count]) |*d| {
             if (d.active) conn.debugSendState(d.stream_id, conn.current_time_ns, "stream");
         }
+        // Timers relative to wall-clock now: a deadline that stays <= 0 makes
+        // the loop spin on zero-length receives (#133).
+        const wall: i64 = @truncate(std.Io.Clock.awake.now(io).nanoseconds);
+        const rel = struct {
+            fn ms(d: ?i64, w: i64) ?i64 {
+                return if (d) |v| @divTrunc(v - w, 1_000_000) else null;
+            }
+        };
+        std.debug.print("timers (ms from now): next={?d} idle={?d} pto={?d} drain={?d} loss_alarm={?d} hsdone={?d} conn_clock_lag={d} loop_ms={d} zero_waits={d} largest_acked={any}\n", .{
+            rel.ms(conn.nextTimeout(), wall),                  rel.ms(conn.idle_deadline_ns, wall),        rel.ms(conn.pto_deadline_ns, wall),
+            rel.ms(conn.drain_deadline_ns, wall),              rel.ms(conn.time_loss_alarm_ns, wall),      rel.ms(conn.hsdone_retransmit_deadline_ns, wall),
+            @divTrunc(wall - conn.current_time_ns, 1_000_000), @divTrunc(wall - loop_start_ns, 1_000_000), zero_waits,
+            conn.loss.largest_acked,
+        });
     }
 
     conn.close(0, true, "") catch {};
