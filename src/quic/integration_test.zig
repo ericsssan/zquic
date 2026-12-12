@@ -775,6 +775,53 @@ test "pair: 0-RTT early data survives 15% packet loss" {
     try testing.expectEqual(@as(u8, 0xAA), recv_buf2[0]);
 }
 
+test "pair: 0-RTT data rejected by the server is resent in 1-RTT (RFC 9001 4.6.2)" {
+    // The server cannot open the ticket, so it falls back to a full handshake
+    // and drops the 0-RTT packets; the client must resend that stream data in
+    // 1-RTT. (Coverage for the oracle zerortt case, where quic-go rejects
+    // early data on every connection.)
+    const io = std.testing.io;
+    const testing = std.testing;
+    const tls_mod = @import("tls.zig");
+
+    const key_a: [32]u8 = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 } ++ .{ 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32 };
+    var key_b = key_a;
+    key_b[0] ^= 0xff; // second server cannot open the ticket
+
+    var sim1 = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9200 });
+    var server1 = try Connection(16).accept(.{ .ticket_key = &key_a }, io);
+    server1.current_time_ns = sim1.now_ns;
+    var client1 = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
+    client1.current_time_ns = sim1.now_ns;
+    try testing.expect(try sim1.runPairHandshake(&client1, &server1, io));
+    // The server sends its NewSessionTicket from tick(); the sim only ticks on
+    // a timer, so drive one tick before idling to deliver it.
+    server1.tick(sim1.now_ns);
+    try sim1.runPairIdle(&client1, &server1, io);
+    const ticket: tls_mod.SessionTicket = client1.getSessionTicket() orelse return error.NoTicket;
+
+    var sim2 = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9205 });
+    var server2 = try Connection(16).accept(.{ .ticket_key = &key_b }, io);
+    server2.current_time_ns = sim2.now_ns;
+    var client2 = try Connection(16).connect(.{ .insecure_skip_server_verification = true, .session_ticket = ticket }, io);
+    client2.current_time_ns = sim2.now_ns;
+    try testing.expect(client2.zero_rtt_keys != null);
+
+    var payload: [512]u8 = undefined;
+    @memset(&payload, 0xEE);
+    try client2.streamSend(0, &payload, true);
+
+    try testing.expect(try sim2.runPairHandshake(&client2, &server2, io));
+    // One RTT is 50 ms. Resent at handshake completion, the data arrives
+    // within it; waiting for a PTO (well over 100 ms here) does not.
+    try sim2.runPairFor(&client2, &server2, io, 60_000_000);
+
+    var recv_buf: [1024]u8 = undefined;
+    const received = server2.streamRecv(0, &recv_buf);
+    try testing.expectEqual(@as(usize, 512), received);
+    try testing.expectEqual(@as(u8, 0xEE), recv_buf[0]);
+}
+
 test "pair: PSK resumption handshake survives 20% reordering" {
     const io = std.testing.io;
     const testing = std.testing;
@@ -782,7 +829,7 @@ test "pair: PSK resumption handshake survives 20% reordering" {
 
     const ticket_key: [32]u8 = .{ 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18 } ++ .{ 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34 };
 
-    var sim1 = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9204 });
+    var sim1 = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9200 });
     var server1 = try Connection(16).accept(.{ .ticket_key = &ticket_key }, io);
     server1.current_time_ns = sim1.now_ns;
     var client1 = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);

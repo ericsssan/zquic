@@ -217,6 +217,19 @@ pub fn build(b: *std.Build) void {
     server_test.stack_size = 64 * 1024 * 1024;
     test_step.dependOn(&b.addRunArtifact(server_test).step);
 
+    // tools/client.zig: receive-loop idle accounting (#133)
+    const client_test_mod = b.createModule(.{
+        .root_source_file = b.path("tools/client.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    client_test_mod.addImport("zquic", zquic_mod);
+    client_test_mod.addImport("http3", http3_mod);
+    client_test_mod.addImport("qpack", qpack_mod);
+    const client_test = b.addTest(.{ .root_module = client_test_mod });
+    client_test.stack_size = 64 * 1024 * 1024;
+    test_step.dependOn(&b.addRunArtifact(client_test).step);
+
     // `zig build fuzz` — smoke-run fuzz targets (one shot per target, same as
     // the copy already inside `test`).  Add `--fuzz` to engage coverage-guided
     // continuous fuzzing: `zig build fuzz --fuzz`.  Building only fuzz.zig

@@ -284,6 +284,40 @@ dp_zquic_server() { # zquic server <-> ref client
     if [ "$kphs_chk" -eq 0 ]; then bad "$case [zquic-server <-> $impl-client] (no key phase rotation in server log)"; else ok "$case [zquic-server <-> $impl-client$cv]"; fi
   else bad "$case [zquic-server <-> $impl-client] ($m)"; fi
 }
+# zlog <zcli.log> — print a failed zquic client's log tail: the reason lines
+# (INCOMPLETE / connection end / errors, #133) and the last lines.
+zlog() {
+  echo "  [zcli log: $1]"
+  grep -a -E "INCOMPLETE|connection end|send state|^\[stream\]|recv error|^error" "$1" 2>/dev/null | head -20 | sed 's/^/    /'
+  tail -15 "$1" 2>/dev/null | sed 's/^/    | /'
+}
+# Diagnostics only, for a failed ref-server -> zquic-client case.
+zcli_diag() { # <impl> <case> <port> <dir> <outdir> <paths> <reqs>
+  local impl=$1 case=$2 port=$3 d=$4 out=$5 paths=$6 reqs=$7
+  # #131: a truncated file and a corrupt one need different fixes, so report
+  # the size and first differing offset of each file.
+  local bp bb; for bp in $paths; do bb="$(basename "$bp")"
+    if [ -f "$out/$bb" ]; then
+      echo "  [diag] $bb expected=$(wc -c <"$WWW/$bb") got=$(wc -c <"$out/$bb") first-diff-offset=$(cmp "$WWW/$bb" "$out/$bb" 2>&1 | sed 's/.*char //;s/,.*//' | head -1)"
+    else echo "  [diag] $bb MISSING in $out"; fi
+  done
+  zlog "$d/zcli.log"
+  # #133: rerun once with a verbose ngtcp2 server and keep only the lines that
+  # explain why the connection or stream ended (filtered, never the full log).
+  if [ "$impl" = ngtcp2 ]; then
+    local vd="$d/verbose"; rm -rf "$vd"; mkdir -p "$vd"
+    "$BIN/ngtcp2-server" --htdocs="$WWW" '*' "$port" "$CERTS/priv.key" "$CERTS/cert.pem" \
+      > >(grep -a -E "CONNECTION_CLOSE|RESET_STREAM|STOP_SENDING|closed with|error|drop|BLOCKED|MAX_DATA|MAX_STREAM_DATA" \
+          | head -80 >"$vd/rsrv.txt") 2>&1 &
+    local vp=$!; _HARNESS_PIDS+=("$vp")
+    wait_listen "$vp" "$port" || sleep 0.3
+    to "$CLIENT_TIMEOUT" env TESTCASE="$(ztc "$impl" "$case")" REQUESTS="${reqs# }" DOWNLOADS="$vd" "$ZQUIC_CLIENT" >"$vd/zcli.log" 2>&1
+    echo "  [verbose rerun rc=$? sizes: $(cd "$vd" && wc -c -- *.bin 2>/dev/null | tr '\n' ' ')]"
+    grep -a -E "INCOMPLETE|connection end" "$vd/zcli.log" | head -10
+    stop "$vp"; sleep 0.2
+    echo "  [ngtcp2-server verbose, filtered]"; head -60 "$vd/rsrv.txt"
+  fi
+}
 dp_zquic_client() { # ref server <-> zquic client (cert-verified against the test CA)
   local impl=$1 case=$2 port=$3 paths="${CASE_PATHS[$2]}" d="$TMP/$impl/$case"
   local out="$d/zcli"; rm -rf "$out"; mkdir -p "$out"
@@ -295,22 +329,21 @@ dp_zquic_client() { # ref server <-> zquic client (cert-verified against the tes
   # to the test CA, the name 127.0.0.1 and CertificateVerify (#86).
   to "$CLIENT_TIMEOUT" env TESTCASE="$(ztc "$impl" "$case")" REQUESTS="${reqs# }" DOWNLOADS="$out" "$ZQUIC_CLIENT" >"$d/zcli.log" 2>&1; local rc=$?
   stop "$sp"
-  [ $rc -eq 124 ] && { bad "$case [$impl-server <-> zquic-client] (TIMEOUT)"; return; }
-  [ $rc -eq 0 ] || { bad "$case [$impl-server <-> zquic-client] (client rc=$rc)"; return; }
+  [ $rc -eq 124 ] && { bad "$case [$impl-server <-> zquic-client] (TIMEOUT)"; zlog "$d/zcli.log"; return; }
+  if [ $rc -ne 0 ]; then
+    # The client exits non-zero when any response is incomplete (#133); its log
+    # says which stream and why (no FIN, reset, length != content-length).
+    bad "$case [$impl-server <-> zquic-client] (client rc=$rc)"
+    zcli_diag "$impl" "$case" "$port" "$d" "$out" "$paths" "$reqs"
+    return
+  fi
   local m kphs_chk=1
   [ "$case" = keyupdate ] && ! grep -q "\[KPHS\]" "$d/zcli.log" && kphs_chk=0
   if m="$(assert_match "$out" $paths)"; then
     if [ "$kphs_chk" -eq 0 ]; then bad "$case [$impl-server <-> zquic-client] (no key phase rotation in client log)"; else ok "$case [$impl-server <-> zquic-client | cert-verified]"; fi
   else
     bad "$case [$impl-server <-> zquic-client] ($m)"
-    # Diagnostics only (#131): a truncated file and a corrupt one need different
-    # fixes, so report the size and first differing offset of each file.
-    local bp bb; for bp in $paths; do bb="$(basename "$bp")"
-      if [ -f "$out/$bb" ]; then
-        echo "  [diag] $bb expected=$(wc -c <"$WWW/$bb") got=$(wc -c <"$out/$bb") first-diff-offset=$(cmp "$WWW/$bb" "$out/$bb" 2>&1 | sed 's/.*char //;s/,.*//' | head -1)"
-      else echo "  [diag] $bb MISSING in $out"; fi
-    done
-    echo "  [zcli tail]"; tail -3 "$d/zcli.log" 2>/dev/null
+    zcli_diag "$impl" "$case" "$port" "$d" "$out" "$paths" "$reqs"
     if [ "$case" = keyupdate ]; then
       echo "=== keyupdate debug ===" ; echo "--- zcli.log ---"; cat "$d/zcli.log" 2>/dev/null; echo "--- rsrv.log (last 10) ---"; tail -10 "$d/rsrv.log" 2>/dev/null
     fi
@@ -534,8 +567,8 @@ zerortt_case() { # <impl> <sport> <pport>
   to "$CLIENT_TIMEOUT" env TESTCASE=zerortt REQUESTS="https://127.0.0.1:$pport/1.bin" \
     DOWNLOADS="$d/out" "$ZQUIC_CLIENT" >"$d/zcli.log" 2>&1; local rc=$?
   stop "$sp" "$px"
-  [ $rc -eq 124 ] && { bad "zerortt [zquic-client <-> $impl-server] (TIMEOUT)"; return; }
-  [ $rc -eq 0 ] || { bad "zerortt [zquic-client <-> $impl-server] (client rc=$rc)"; return; }
+  [ $rc -eq 124 ] && { bad "zerortt [zquic-client <-> $impl-server] (TIMEOUT)"; zlog "$d/zcli.log"; return; }
+  [ $rc -eq 0 ] || { bad "zerortt [zquic-client <-> $impl-server] (client rc=$rc)"; zlog "$d/zcli.log"; echo "  [capture: class counts, then tail]"; awk '{print $1, $2}' "$capf" 2>/dev/null | sort | uniq -c; tail -40 "$capf" 2>/dev/null; return; }
   local m; if ! m="$(assert_match "$d/out" "/1.bin")"; then bad "zerortt [zquic-client <-> $impl-server] (data: $m)"; return; fi
   if wire_has "c2s 0RTT" "$capf"; then
     ok "zerortt [zquic-client <-> $impl-server | wire: c2s 0RTT ✓]"
@@ -582,8 +615,8 @@ resumption_case() { # <impl> <srv_port> <cli_port>
   to "$CLIENT_TIMEOUT" env TESTCASE=resumption REQUESTS="$reqs" DOWNLOADS="$d2/out" \
     "$ZQUIC_CLIENT" >"$d2/zcli.log" 2>&1; local rc=$?
   stop "$sp2"
-  [ $rc -eq 124 ] && { bad "resumption [$impl-server <-> zquic-client] (TIMEOUT)"; return; }
-  [ $rc -eq 0 ] || { bad "resumption [$impl-server <-> zquic-client] (client rc=$rc)"; return; }
+  [ $rc -eq 124 ] && { bad "resumption [$impl-server <-> zquic-client] (TIMEOUT)"; zlog "$d2/zcli.log"; return; }
+  [ $rc -eq 0 ] || { bad "resumption [$impl-server <-> zquic-client] (client rc=$rc)"; zlog "$d2/zcli.log"; return; }
   local m; if m="$(assert_match "$d2/out" $paths)"; then
     ok "resumption [$impl-server <-> zquic-client | cert-verified]"
   else
@@ -914,8 +947,8 @@ multiconnect_case() { # <impl> <srv_port> <cli_port>
   to "$CLIENT_TIMEOUT" env TESTCASE=multiconnect REQUESTS="${reqs# }" DOWNLOADS="$d2/out" \
     "$ZQUIC_CLIENT" >"$d2/zcli.log" 2>&1; local rc=$?
   stop "$sp2"
-  [ $rc -eq 124 ] && { bad "multiconnect [$impl-server <-> zquic-client×2] (TIMEOUT)"; return; }
-  [ $rc -eq 0 ] || { bad "multiconnect [$impl-server <-> zquic-client×2] (client rc=$rc)"; return; }
+  [ $rc -eq 124 ] && { bad "multiconnect [$impl-server <-> zquic-client×2] (TIMEOUT)"; zlog "$d2/zcli.log"; return; }
+  [ $rc -eq 0 ] || { bad "multiconnect [$impl-server <-> zquic-client×2] (client rc=$rc)"; zlog "$d2/zcli.log"; return; }
   local m; if m="$(assert_match "$d2/out" $paths)"; then
     ok "multiconnect [$impl-server <-> zquic-client×2 | cert-verified]"
   else
