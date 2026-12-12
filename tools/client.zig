@@ -51,6 +51,18 @@ const Download = struct {
     h3_hdr_len: usize = 0, // bytes accumulated so far (0 = waiting for next frame)
     h3_in_data: bool = false, // true when consuming a DATA frame body
     h3_remaining: usize = 0, // bytes left in current frame body (0 = reading header)
+    h3_in_headers: bool = false, // true when consuming a HEADERS frame body
+    h3_hdr_block: [1024]u8 = undefined, // first HEADERS frame field section
+    h3_hdr_block_len: usize = 0,
+    h3_hdr_block_overflow: bool = false,
+    h3_headers_seen: bool = false,
+    // Completion evidence (#133): a download only counts as complete when the
+    // peer's FIN arrived, the stream was not reset, the H3 framing ended on a
+    // frame boundary, and the body length matches content-length (if sent).
+    fin: bool = false,
+    reset_code: ?u62 = null,
+    status: ?u16 = null,
+    content_length: ?u64 = null,
 };
 
 const MAX_DOWNLOADS = 2048;
@@ -230,6 +242,8 @@ fn runConnection(
 
     var all_done = false;
     var key_update_done = false;
+    var close_info: ?struct { error_code: u62, is_app: bool } = null;
+    var idle_timed_out = false;
 
     const timeout_5s: std.Io.Timeout = .{ .duration = .{ .raw = .{ .nanoseconds = 5_000_000_000 }, .clock = .awake } };
     var idle_ticks: usize = 0;
@@ -308,12 +322,27 @@ fn runConnection(
                     }
                     drainSend(conn, sock, io, dest, &send_buf);
                 },
-                .connection_closed => {
+                .connection_closed => |cc| {
+                    // Drain anything delivered before the close, through the
+                    // same parser as normal data (raw H3 frames must not be
+                    // written into the file).
+                    const use_h3_cc = std.mem.eql(u8, testcase, "http3");
                     for (downloads) |*d| {
-                        if (d.active) receiveStreamData(conn, downloads, d.stream_id, io);
+                        if (!d.active) continue;
+                        if (use_h3_cc)
+                            receiveH3StreamData(conn, downloads, d.stream_id, io)
+                        else
+                            receiveStreamData(conn, downloads, d.stream_id, io);
                     }
+                    close_info = .{ .error_code = cc.error_code, .is_app = cc.is_app };
                     all_done = true;
                 },
+                .stream_reset => |rs| {
+                    for (downloads) |*d| {
+                        if (d.active and d.stream_id == rs.stream_id) d.reset_code = rs.error_code;
+                    }
+                },
+                .idle_timed_out => idle_timed_out = true,
                 else => {},
             }
         }
@@ -335,7 +364,8 @@ fn runConnection(
             var completed: usize = 0;
             for (downloads) |*d| {
                 if (!d.active) continue;
-                if (conn.streamFinished(d.stream_id)) {
+                if (d.fin or conn.streamFinished(d.stream_id)) {
+                    d.fin = true;
                     completed += 1;
                 }
             }
@@ -368,10 +398,28 @@ fn runConnection(
         if (d.file) |f| f.close(io);
     }
 
+    // Never report success on an incomplete transfer (#133): check every
+    // request this connection was asked to make, and say why it failed.
+    const is_h3 = std.mem.eql(u8, testcase, "http3");
+    var incomplete: usize = 0;
+    for (downloads[0..req_count]) |*d| {
+        const why = incompleteReason(d, is_h3) orelse continue;
+        incomplete += 1;
+        std.debug.print("INCOMPLETE stream={d} {s}: {s} (body={d} content-length={?d} status={?d} reset={?d} fin={})\n", .{
+            d.stream_id, d.path[0..d.path_len], why, d.received, d.content_length, d.status, d.reset_code, d.fin,
+        });
+    }
+    if (incomplete > 0 or close_info != null or idle_timed_out or idle_ticks >= 100) {
+        std.debug.print("connection end: state={s} close={?} idle_timeout={} idle_ticks={d} pkts_recv={d} bytes_recv={d}\n", .{
+            @tagName(conn.hot.state), close_info, idle_timed_out, idle_ticks, conn.pkts_recv, conn.bytes_recv,
+        });
+    }
+
     conn.close(0, true, "") catch {};
     drainSend(conn, sock, io, dest, &send_buf);
     conn.deinit();
 
+    if (incomplete > 0) return error.IncompleteDownload;
     return ticket;
 }
 
@@ -438,6 +486,9 @@ fn receiveStreamData(conn: *Conn, downloads: *[MAX_DOWNLOADS]Download, stream_id
         }
 
         // Read all available data from stream and write to file
+        defer if (conn.streamFinished(stream_id)) {
+            d.fin = true;
+        };
         var buf: [4096]u8 = undefined;
         while (true) {
             const n = conn.streamRecv(stream_id, &buf);
@@ -708,6 +759,9 @@ fn receiveH3StreamData(conn: *Conn, downloads: *[MAX_DOWNLOADS]Download, stream_
         }
 
         var chunk: [4096]u8 = undefined;
+        defer if (conn.streamFinished(stream_id)) {
+            d.fin = true;
+        };
         while (true) {
             const n = conn.streamRecv(stream_id, &chunk);
             if (n == 0) break;
@@ -721,9 +775,16 @@ fn receiveH3StreamData(conn: *Conn, downloads: *[MAX_DOWNLOADS]Download, stream_
                             file.writePositionalAll(io, chunk[off..][0..take], d.received) catch {};
                         }
                         d.received += take;
+                    } else if (d.h3_in_headers) {
+                        const room = d.h3_hdr_block.len - d.h3_hdr_block_len;
+                        if (take > room) d.h3_hdr_block_overflow = true;
+                        const keep = @min(take, room);
+                        @memcpy(d.h3_hdr_block[d.h3_hdr_block_len..][0..keep], chunk[off..][0..keep]);
+                        d.h3_hdr_block_len += keep;
                     }
                     d.h3_remaining -= take;
                     off += take;
+                    if (d.h3_remaining == 0 and d.h3_in_headers) finishH3Headers(d);
                 } else {
                     // Accumulate frame header bytes one at a time until we can
                     // decode both the type varint and length varint.
@@ -737,11 +798,52 @@ fn receiveH3StreamData(conn: *Conn, downloads: *[MAX_DOWNLOADS]Download, stream_
 
                     // Full frame header decoded — transition to body state.
                     d.h3_in_data = (t.value == http3.FrameType.data);
+                    // Only the first HEADERS frame is the response header
+                    // section; a later one carries trailers (RFC 9114 §4.1).
+                    d.h3_in_headers = (t.value == http3.FrameType.headers and !d.h3_headers_seen);
                     d.h3_remaining = @intCast(l.value);
                     d.h3_hdr_len = 0; // reset for next frame header
+                    if (d.h3_remaining == 0 and d.h3_in_headers) finishH3Headers(d);
                 }
             }
         }
         return;
     }
+}
+
+/// Decode the response HEADERS field section collected by receiveH3StreamData
+/// and record :status and content-length. The client advertises no QPACK
+/// dynamic table, so a static-only decode is complete.
+fn finishH3Headers(d: *Download) void {
+    d.h3_in_headers = false;
+    d.h3_headers_seen = true;
+    if (d.h3_hdr_block_overflow) return;
+    var fields: [64]qpack.Field = undefined;
+    var strings: [2048]u8 = undefined;
+    const fc = qpack.decoder.decode(d.h3_hdr_block[0..d.h3_hdr_block_len], &fields, &strings, null, 0) catch return;
+    for (fields[0..fc]) |f| {
+        if (std.mem.eql(u8, f.name, ":status")) {
+            d.status = std.fmt.parseInt(u16, f.value, 10) catch null;
+        } else if (std.ascii.eqlIgnoreCase(f.name, "content-length")) {
+            d.content_length = std.fmt.parseInt(u64, f.value, 10) catch null;
+        }
+    }
+}
+
+/// Why a download is incomplete, or null if it is complete (#133). A truncated
+/// body must never be reported as success.
+fn incompleteReason(d: *const Download, is_h3: bool) ?[]const u8 {
+    if (!d.active) return "request never sent";
+    if (d.reset_code != null) return "stream reset by peer";
+    if (!d.fin) return "no FIN: response body ended early";
+    if (!is_h3) return null;
+    if (d.h3_remaining != 0 or d.h3_hdr_len != 0) return "FIN inside an H3 frame";
+    if (!d.h3_headers_seen) return "no HEADERS frame";
+    if (d.status) |st| {
+        if (st != 200) return "non-200 status";
+    } else return "no :status";
+    if (d.content_length) |cl| {
+        if (cl != d.received) return "body length != content-length";
+    }
+    return null;
 }
