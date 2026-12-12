@@ -246,13 +246,13 @@ fn runConnection(
     var idle_timed_out = false;
 
     const timeout_5s: std.Io.Timeout = .{ .duration = .{ .raw = .{ .nanoseconds = 5_000_000_000 }, .clock = .awake } };
-    var idle_ticks: usize = 0;
+    var idle: IdleTracker = .{};
     // Tracks when downloads first completed so we can cap the NST wait.
     // Some servers (e.g. quiche in HTTP/0.9 mode) never send a NewSessionTicket;
     // without this, the resumption loop spins forever waiting for one.
     var downloads_done_ns: ?i64 = null;
 
-    while (!all_done and idle_ticks < 100) {
+    while (!all_done and !idle.exhausted()) {
         const conn_timeout = conn.nextTimeout();
         const now_pre: i64 = @truncate(std.Io.Clock.awake.now(io).nanoseconds);
         const timeout = if (conn_timeout) |ct| blk: {
@@ -269,11 +269,11 @@ fn runConnection(
                 std.debug.print("recv error: {}\n", .{err});
             };
             drainSend(conn, sock, io, dest, &send_buf);
-            idle_ticks = 0;
-        } else |_| {
+            idle.onPacket();
+        } else |err| {
             // RFC 9000 §21.2.1: ICMP errors and other transient socket errors MUST be
             // ignored — the QUIC PTO / loss-recovery mechanism handles retransmission.
-            idle_ticks += 1;
+            idle.onRecvError(err);
         }
 
         if (conn_timeout) |ct| {
@@ -409,9 +409,9 @@ fn runConnection(
             d.stream_id, d.path[0..d.path_len], why, d.received, d.content_length, d.status, d.reset_code, d.fin,
         });
     }
-    if (incomplete > 0 or close_info != null or idle_timed_out or idle_ticks >= 100) {
-        std.debug.print("connection end: state={s} close={?} idle_timeout={} idle_ticks={d} pkts_recv={d} bytes_recv={d}\n", .{
-            @tagName(conn.hot.state), close_info, idle_timed_out, idle_ticks, conn.pkts_recv, conn.bytes_recv,
+    if (incomplete > 0 or close_info != null or idle_timed_out or idle.exhausted()) {
+        std.debug.print("connection end: state={s} close={?} idle_timeout={} idle_ticks={d} socket_errors={d} last_socket_error={s} pkts_recv={d} bytes_recv={d}\n", .{
+            @tagName(conn.hot.state), close_info, idle_timed_out, idle.timeouts, idle.socket_errors, idle.last_error, conn.pkts_recv, conn.bytes_recv,
         });
         // Send side: whether probes were queued but not sent (#133).
         std.debug.print("send state: pkts_sent={d} sq={d} bif={d} queued={d} cwnd={d} pace_rate={d} pace_tokens={d} pto_count={d} pto_in_ms={?d} retx_pending={d} idle_pings={d} app_keys={}\n", .{
@@ -856,4 +856,53 @@ fn incompleteReason(d: *const Download, is_h3: bool) ?[]const u8 {
         if (cl != d.received) return "body length != content-length";
     }
     return null;
+}
+
+/// Decides when the receive loop gives up on a silent peer (#133).
+///
+/// Only a receive that actually waited out its timeout counts as an idle tick.
+/// Socket errors such as ConnectionRefused (an ICMP port-unreachable for an
+/// earlier datagram) return at once; counting them let 100 "ticks" pass in a
+/// few milliseconds, so the client quit before its first PTO probe and
+/// reported a stalled transfer as finished. They are ignored as RFC 9000
+/// §21.2.1 requires; loss recovery and the connection's idle timeout bound
+/// how long a silent peer is tolerated.
+const IdleTracker = struct {
+    const MAX_IDLE_TICKS = 100;
+
+    timeouts: usize = 0,
+    socket_errors: usize = 0,
+    last_error: []const u8 = "none",
+
+    fn onPacket(self: *IdleTracker) void {
+        self.timeouts = 0;
+    }
+
+    fn onRecvError(self: *IdleTracker, err: anyerror) void {
+        if (err == error.Timeout) {
+            self.timeouts += 1;
+        } else {
+            self.socket_errors += 1;
+            self.last_error = @errorName(err);
+        }
+    }
+
+    fn exhausted(self: *const IdleTracker) bool {
+        return self.timeouts >= MAX_IDLE_TICKS;
+    }
+};
+
+test "IdleTracker: immediate socket errors do not end the connection (#133)" {
+    var idle: IdleTracker = .{};
+    // A burst of ICMP-driven errors, each returning at once, must not count as
+    // the peer being idle: before the fix 100 of these ended the receive loop
+    // ~30 ms after the handshake, before the first PTO could resend anything.
+    for (0..1000) |_| idle.onRecvError(error.ConnectionRefused);
+    try std.testing.expect(!idle.exhausted());
+    try std.testing.expectEqualStrings("ConnectionRefused", idle.last_error);
+    // Real timeouts still end it.
+    for (0..IdleTracker.MAX_IDLE_TICKS) |_| idle.onRecvError(error.Timeout);
+    try std.testing.expect(idle.exhausted());
+    idle.onPacket();
+    try std.testing.expect(!idle.exhausted());
 }
