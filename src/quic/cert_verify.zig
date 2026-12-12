@@ -454,6 +454,10 @@ fn extensions(der: []const u8, outer: Tlv) bool {
             val = readTlv(der, val.end, ext.end) orelse return false;
         }
         if (val.id != 0x04 or val.end != ext.end) return false;
+        // std maps the obsolete subjectAltName OID (2.5.29.7, RFC 3280 §4.2.1.7
+        // replaced it) to subject_alt_name too and keeps whichever comes last,
+        // so it would bypass the GeneralNames and repeat checks. No CA issues it.
+        if (std.mem.eql(u8, der[oid.start..oid.end], &oid_obsolete_subject_alt_name)) return false;
         if (std.mem.eql(u8, der[oid.start..oid.end], &oid_subject_alt_name) and
             !generalNames(der[val.start..val.end])) return false;
         // RFC 5280 §4.2: at most one instance of each extension. std keeps the
@@ -466,6 +470,7 @@ fn extensions(der: []const u8, outer: Tlv) bool {
 }
 
 const oid_subject_alt_name = [_]u8{ 0x55, 0x1d, 0x11 };
+const oid_obsolete_subject_alt_name = [_]u8{ 0x55, 0x1d, 0x07 };
 
 /// True when an Extension in der[start..end] (already shape-checked) has `oid`.
 fn oidSeenBefore(der: []const u8, start: usize, end: usize, oid: []const u8) bool {
@@ -1115,6 +1120,96 @@ test "cert_verify: a repeated extension is rejected" {
     try std.testing.expect(!certShapeOk(mutated));
     // The same reconstruction without the repeat is accepted.
     try std.testing.expect(certShapeOk(leaf));
+}
+
+/// The leaf with its extension list replaced by `parts` concatenated.
+fn leafWithExtensions(out: *[max_cert_len]u8, parts: []const []const u8) []const u8 {
+    const leaf = test_pki.leaf;
+    const cert = readTlv(leaf, 0, leaf.len).?;
+    const tbs = readTlv(leaf, cert.start, cert.end).?;
+    var pos = tbs.start;
+    const ext_field_start = while (pos < tbs.end) {
+        const f = readTlv(leaf, pos, tbs.end).?;
+        if (f.id == 0xa3) break pos;
+        pos = f.end;
+    } else unreachable;
+    var a: [max_cert_len]u8 = undefined;
+    var b: [max_cert_len]u8 = undefined;
+    var c: [max_cert_len]u8 = undefined;
+    var n: usize = 0;
+    for (parts) |part| {
+        @memcpy(a[n..][0..part.len], part);
+        n += part.len;
+    }
+    const new_exts = encodeTlv(&b, 0x30, a[0..n]);
+    const new_field = encodeTlv(&c, 0xa3, new_exts);
+    n = 0;
+    for ([_][]const u8{ leaf[tbs.start..ext_field_start], new_field }) |part| {
+        @memcpy(a[n..][0..part.len], part);
+        n += part.len;
+    }
+    const new_tbs = encodeTlv(&b, 0x30, a[0..n]);
+    n = 0;
+    for ([_][]const u8{ new_tbs, leaf[tbs.end..cert.end] }) |part| {
+        @memcpy(a[n..][0..part.len], part);
+        n += part.len;
+    }
+    return encodeTlv(out, 0x30, a[0..n]);
+}
+
+test "cert_verify: the obsolete subjectAltName OID 2.5.29.7 is rejected (#117)" {
+    const leaf = test_pki.leaf;
+    const cert = readTlv(leaf, 0, leaf.len).?;
+    const tbs = readTlv(leaf, cert.start, cert.end).?;
+    var pos = tbs.start;
+    const ext_field = while (pos < tbs.end) {
+        const f = readTlv(leaf, pos, tbs.end).?;
+        if (f.id == 0xa3) break f;
+        pos = f.end;
+    } else return error.TestUnexpectedResult;
+    const exts = readTlv(leaf, ext_field.start, ext_field.end).?;
+    // Split the leaf's extensions into those before the SAN, the SAN, and after.
+    const san_oid = [_]u8{ 0x06, 0x03 } ++ oid_subject_alt_name;
+    var san_start: usize = 0;
+    var san_end: usize = 0;
+    pos = exts.start;
+    while (pos < exts.end) {
+        const e = readTlv(leaf, pos, exts.end).?;
+        if (std.mem.startsWith(u8, leaf[e.start..e.end], &san_oid)) {
+            san_start = pos;
+            san_end = e.end;
+        }
+        pos = e.end;
+    }
+    try std.testing.expect(san_end != 0);
+    const before = leaf[exts.start..san_start];
+    const san = leaf[san_start..san_end];
+    const after = leaf[san_end..exts.end];
+    var old_buf: [max_cert_len]u8 = undefined;
+    @memcpy(old_buf[0..san.len], san);
+    const old = old_buf[0..san.len];
+    const at = std.mem.indexOf(u8, old, &san_oid).?;
+    old[at + san_oid.len - 1] = 0x07;
+    // The same value marked critical: 06 03 55 1d 07 01 01 ff 04 ...
+    var crit_buf: [max_cert_len]u8 = undefined;
+    const old_body = readTlv(old, 0, old.len).?;
+    var crit_body: [max_cert_len]u8 = undefined;
+    const oid_len = san_oid.len;
+    @memcpy(crit_body[0..oid_len], old[old_body.start..][0..oid_len]);
+    @memcpy(crit_body[oid_len..][0..3], &[_]u8{ 0x01, 0x01, 0xff });
+    const rest = old[old_body.start + oid_len .. old_body.end];
+    @memcpy(crit_body[oid_len + 3 ..][0..rest.len], rest);
+    const crit = encodeTlv(&crit_buf, 0x30, crit_body[0 .. oid_len + 3 + rest.len]);
+
+    var out: [max_cert_len]u8 = undefined;
+    // Rebuilding with the original extensions is accepted.
+    try std.testing.expect(certShapeOk(leafWithExtensions(&out, &.{ before, san, after })));
+    // Only 2.5.29.7, non-critical or critical.
+    try std.testing.expect(!certShapeOk(leafWithExtensions(&out, &.{ before, old, after })));
+    try std.testing.expect(!certShapeOk(leafWithExtensions(&out, &.{ before, crit, after })));
+    // Both OIDs, in either order.
+    try std.testing.expect(!certShapeOk(leafWithExtensions(&out, &.{ before, san, old, after })));
+    try std.testing.expect(!certShapeOk(leafWithExtensions(&out, &.{ before, old, san, after })));
 }
 
 test "cert_verify: an issuer with nameConstraints is rejected (not processed yet)" {
