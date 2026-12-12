@@ -260,8 +260,7 @@ fn runConnection(
         const timeout = if (conn_timeout) |ct| blk: {
             const delta = ct - now_pre;
             if (delta <= 0) zero_waits += 1;
-            if (delta <= 0) break :blk std.Io.Timeout{ .duration = .{ .raw = .{ .nanoseconds = 0 }, .clock = .awake } };
-            break :blk std.Io.Timeout{ .duration = .{ .raw = .{ .nanoseconds = delta }, .clock = .awake } };
+            break :blk std.Io.Timeout{ .duration = .{ .raw = .{ .nanoseconds = waitNs(delta) }, .clock = .awake } };
         } else timeout_5s;
         const wait_ns: i64 = @intCast(@min(timeout.duration.raw.nanoseconds, std.math.maxInt(i64)));
         const wait_deadline: i64 = now_pre +| wait_ns;
@@ -275,9 +274,14 @@ fn runConnection(
             };
             drainSend(conn, sock, io, dest, &send_buf);
             idle.onPacket();
-        } else |_| {
+        } else |err| {
             // RFC 9000 §21.2.1: ICMP errors and other transient socket errors MUST be
             // ignored — the QUIC PTO / loss-recovery mechanism handles retransmission.
+            // Such an error returns at once; back off briefly so a repeating one
+            // (e.g. ECONNREFUSED from a dead peer port) cannot spin the loop.
+            if (err != error.Timeout) {
+                std.Io.sleep(io, .{ .nanoseconds = MIN_WAIT_NS }, .awake) catch {};
+            }
             idle.onWaitEnded(@truncate(std.Io.Clock.awake.now(io).nanoseconds), wait_deadline);
         }
 
@@ -874,6 +878,26 @@ fn incompleteReason(d: *const Download, is_h3: bool) ?[]const u8 {
         if (cl != d.received) return "body length != content-length";
     }
     return null;
+}
+
+/// Shortest receive wait. A timer deadline already in the past would otherwise
+/// give a zero-length wait that returns at once and, reaching its (past)
+/// deadline, counts as a whole idle tick: 100 of them pass in well under a
+/// millisecond. With the floor, 100 idle ticks take at least 100 ms.
+const MIN_WAIT_NS: i64 = 1_000_000;
+
+fn waitNs(delta_ns: i64) i64 {
+    return @max(delta_ns, MIN_WAIT_NS);
+}
+
+test "waitNs: a past or zero deadline still waits 1 ms (#133)" {
+    try std.testing.expectEqual(MIN_WAIT_NS, waitNs(0));
+    try std.testing.expectEqual(MIN_WAIT_NS, waitNs(-5_000_000));
+    try std.testing.expectEqual(@as(i64, 30_000_000), waitNs(30_000_000));
+    // 100 zero-length waits now span >= 100 ms instead of ~0.
+    var total: i64 = 0;
+    for (0..IdleTracker.MAX_IDLE_TICKS) |_| total += waitNs(0);
+    try std.testing.expect(total >= 100_000_000);
 }
 
 /// Decides when the receive loop gives up on a silent peer (#133).

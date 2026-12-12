@@ -1283,7 +1283,19 @@ pub fn Connection(comptime max_streams: usize) type {
         /// established, Initial/Handshake keys are gone and tick() skips them,
         /// so the alarm must not be armed from them either (#133).
         fn firstLossEpoch(self: *const Self) usize {
-            return if (self.hot.state == .established) 2 else 0;
+            return switch (self.hot.state) {
+                .idle, .handshake => 0,
+                .established, .closing, .draining, .closed => 2,
+            };
+        }
+
+        /// tick() runs neither PTO nor time-threshold loss detection while
+        /// closing/draining, so a deadline left armed from before would stay in
+        /// the past and make nextTimeout() ask for zero-length waits until the
+        /// drain timer fires. Disarm both on entering those states.
+        fn disarmLossTimers(self: *Self) void {
+            self.time_loss_alarm_ns = null;
+            self.pto_deadline_ns = null;
         }
 
         /// Drive timer events. Call when `nextTimeout()` deadline has passed.
@@ -1342,7 +1354,11 @@ pub fn Connection(comptime max_streams: usize) type {
             // Re-arm PTO if drain sent packets but PTO was null (e.g., processAck set
             // pto_deadline_ns to null when bytes_in_flight dropped to 0, then loss
             // detection queued CRYPTO retransmits that drainPendingCryptoRetx just sent).
-            if (self.pto_deadline_ns == null and self.loss.bytes_in_flight > 0) {
+            // Not while closing/draining: PTO is suppressed there (see below and
+            // disarmLossTimers), so a re-armed deadline would only go stale.
+            if (self.pto_deadline_ns == null and self.loss.bytes_in_flight > 0 and
+                self.hot.state != .closing and self.hot.state != .draining and self.hot.state != .closed)
+            {
                 self.pto_deadline_ns = self.loss.ptoDeadline(self.cached_max_ack_delay_ns);
             }
 
@@ -1656,6 +1672,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 self.hot.state == .draining or
                 self.hot.state == .closed) return;
             self.hot.state = .closing;
+            self.disarmLossTimers();
 
             // Serialize CONNECTION_CLOSE into the persistent frame buffer.
             const cc_frame: frame.Frame = .{ .connection_close = .{
@@ -2561,6 +2578,7 @@ pub fn Connection(comptime max_streams: usize) type {
                             self.hot.state != .closed)
                         {
                             self.hot.state = .draining;
+                            self.disarmLossTimers();
                             const pto = self.loss.rtt.ptoBase(self.cached_max_ack_delay_ns);
                             const pto3 = @min(pto *| 3, @as(u64, std.math.maxInt(i64)));
                             self.drain_deadline_ns = self.current_time_ns +| @as(i64, @intCast(pto3));

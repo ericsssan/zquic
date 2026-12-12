@@ -858,6 +858,31 @@ test "pair: stale Handshake-epoch packet does not pin the loss timer in the past
     }
 }
 
+test "pair: closing disarms the PTO and loss alarm so nextTimeout does not stay in the past (#133)" {
+    // tick() runs neither PTO nor loss detection while closing, so a deadline
+    // armed before close() would stay in the past until the drain timer fires.
+    const io = std.testing.io;
+    const testing = std.testing;
+    var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9207 });
+    var server = try Connection(16).accept(.{}, io);
+    server.current_time_ns = sim.now_ns;
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
+    client.current_time_ns = sim.now_ns;
+    try testing.expect(try sim.runPairHandshake(&client, &server, io));
+
+    const t0 = sim.now_ns;
+    client.time_loss_alarm_ns = t0 - 1;
+    client.pto_deadline_ns = t0 - 1;
+    client.current_time_ns = t0;
+    try client.close(0, true, "");
+    var out: [1500]u8 = undefined;
+    while (client.send(&out, t0) > 0) {}
+    client.tick(t0);
+    while (client.send(&out, t0) > 0) {}
+    const next = client.nextTimeout() orelse return;
+    try testing.expect(next > t0);
+}
+
 test "pair: PSK resumption handshake survives 20% reordering" {
     const io = std.testing.io;
     const testing = std.testing;
@@ -865,7 +890,7 @@ test "pair: PSK resumption handshake survives 20% reordering" {
 
     const ticket_key: [32]u8 = .{ 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18 } ++ .{ 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34 };
 
-    var sim1 = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9200 });
+    var sim1 = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9204 });
     var server1 = try Connection(16).accept(.{ .ticket_key = &ticket_key }, io);
     server1.current_time_ns = sim1.now_ns;
     var client1 = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
