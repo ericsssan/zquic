@@ -5,42 +5,63 @@ on:
   workflow_run:
     workflows: [Docker]
     types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: interop-readme
+  cancel-in-progress: false
+
+env:
+  # Every upstream client implementation (role "client" or "both").
+  INTEROP_CLIENTS: >-
+    quic-go ngtcp2 mvfst quiche kwik picoquic aioquic neqo msquic chrome
+    xquic lsquic quinn s2n-quic go-x-net rama
 
 jobs:
-  interop:
-    name: quic-interop-runner
+  # Single source of truth for the client list: the matrix is derived from
+  # INTEROP_CLIENTS, which the report job also reads.
+  clients:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
-    permissions:
-      contents: write
-    # Only run if Docker workflow succeeded (or triggered manually).
+    timeout-minutes: 5
     if: >
       github.event_name != 'workflow_run' ||
       github.event.workflow_run.conclusion == 'success'
-
+    outputs:
+      list: ${{ steps.list.outputs.list }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: main
+      - id: list
+        run: echo "list=$(jq -cn --arg c "$INTEROP_CLIENTS" '$c | split(" ") | map(select(. != ""))')" >> "$GITHUB_OUTPUT"
 
-      - name: Install Docker Engine 28.1+
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ca-certificates curl
-          sudo install -m 0755 -d /etc/apt/keyrings
-          sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
-          sudo chmod a+r /etc/apt/keyrings/docker.asc
-          echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" | sudo tee /etc/apt/sources.list.d/docker.list
-          sudo apt-get update
-          sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
-          docker --version
-
+  # One job per client. The old single job ran zquic against all clients
+  # serially (tests + goodput/crosstraffic measurements) and outgrew the
+  # 120-minute limit; it was cancelled before writing any results.
+  interop:
+    name: interop (${{ matrix.client }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    needs: clients
+    strategy:
+      fail-fast: false
+      matrix:
+        client: ${{ fromJSON(needs.clients.outputs.list) }}
+    steps:
       - name: Install system dependencies
         run: |
-          sudo apt-get install -y tshark jq python3-pip
+          sudo apt-get update
+          sudo apt-get install -y tshark jq
 
       - name: Clone quic-interop-runner
-        run: git clone --depth 1 https://github.com/quic-interop/quic-interop-runner runner
+        # Pinned so upstream runner changes can't silently change results.
+        run: |
+          git init -q runner
+          git -C runner fetch -q --depth 1 https://github.com/quic-interop/quic-interop-runner "$RUNNER_SHA"
+          git -C runner checkout -q FETCH_HEAD
+        env:
+          RUNNER_SHA: 75fb917a53bb0fd99b5989ac8b2971cad7c164f9
 
       - name: Install Python dependencies
         run: pip3 install -r runner/requirements.txt
@@ -54,169 +75,89 @@ jobs:
       - name: Pull zquic image
         run: docker pull ghcr.io/${{ github.repository_owner }}/zquic-interop:latest
 
-      - name: Run interop tests (zquic server × all clients)
-        id: interop
+      - name: Run interop tests (zquic server × ${{ matrix.client }})
+        # Below the job limit so results/logs are still uploaded on a stall.
+        timeout-minutes: 35
         continue-on-error: true
         run: |
           cd runner
           python3 run.py \
             --server zquic \
+            --client ${{ matrix.client }} \
+            --test onlyTests \
             --log-dir logs \
-            --json results.json \
+            --json ../results-${{ matrix.client }}.json \
             -r zquic=ghcr.io/${{ github.repository_owner }}/zquic-interop:latest \
             || true
 
-      - name: Check results
+      - name: Keep logs of failed tests only
         if: always()
         run: |
-          cd runner
-          [ -f results.json ] || { echo "No results file found"; exit 0; }
+          f=results-${{ matrix.client }}.json
+          [ -f "$f" ] || exit 0
+          d=runner/logs/zquic_${{ matrix.client }}
+          jq -r '.results[0][] | select(.result != "failed") | .name' "$f" |
+            while read -r t; do
+              case "$t" in ''|*/*|*..*) echo "skipping suspicious test name: $t"; continue ;; esac
+              rm -rf "${d:?}/$t"
+            done
 
-          # Print to log
-          jq -r '.results | flatten | .[] | "\(.name): \(.result)"' results.json 2>/dev/null || true
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: interop-result-${{ matrix.client }}
+          path: results-${{ matrix.client }}.json
+          if-no-files-found: ignore
+          retention-days: 30
 
-          # Build summary table
-          python3 - results.json >> "$GITHUB_STEP_SUMMARY" << 'PYEOF'
-          import json, sys
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: interop-logs-${{ matrix.client }}
+          path: runner/logs/
+          if-no-files-found: ignore
+          retention-days: 7
 
-          with open(sys.argv[1]) as f:
-              data = json.load(f)
+  report:
+    name: quic-interop-runner
+    needs: [clients, interop]
+    if: >
+      always() && (github.event_name != 'workflow_run' ||
+      github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # README results are committed to main only from the automatic
+          # run; a manual dispatch on a branch just reports.
+          ref: ${{ github.event_name == 'workflow_run' && 'main' || github.ref }}
 
-          servers = data.get("servers", [])
-          clients = data.get("clients", [])
-          results = data.get("results", [])
-          if not servers or not clients or not results:
-              sys.exit(0)
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: interop-result-*
+          path: interop-results
+          merge-multiple: true
 
-          zquic_idx = servers.index("zquic") if "zquic" in servers else None
-          if zquic_idx is None:
-              sys.exit(0)
-
-          # Collect tests
-          tests = set()
-          for s in results:
-              if isinstance(s, list):
-                  for c in s:
-                      if isinstance(c, list):
-                          for r in c:
-                              if isinstance(r, dict) and "name" in r:
-                                  tests.add(r["name"])
-          tests = sorted(tests)
-          if not tests:
-              sys.exit(0)
-
-          symbols = {"succeeded": "pass", "failed": "FAIL", "unsupported": "n/a"}
-
-          print("## Interop Results")
-          print()
-          print(f"| Test | {' | '.join(clients)} |")
-          print(f"| --- |{' :---: |' * len(clients)}")
-          for test in tests:
-              row = f"| {test} |"
-              for c_idx in range(len(clients)):
-                  sym = "—"
-                  try:
-                      for tr in results[zquic_idx][c_idx]:
-                          if isinstance(tr, dict) and tr.get("name") == test:
-                              sym = symbols.get(tr["result"], tr["result"])
-                              break
-                  except (IndexError, KeyError, TypeError):
-                      pass
-                  row += f" {sym} |"
-              print(row)
-          PYEOF
-
-      - name: Update README with results table
-        if: always() && hashFiles('runner/results.json') != ''
+      # The script emits ::error per client with no result and exits 1 in
+      # that case; plain test failures only get a ::warning and stay
+      # non-fatal (zquic has known failing tests). The exit code is held
+      # until the end so the README is still updated with what we have.
+      - name: Summarize results
+        id: summary
         run: |
-          python3 << 'PYEOF'
-          import json, re
-
-          try:
-              with open('runner/results.json') as f:
-                  data = json.load(f)
-
-              # Handle both flat and nested results formats
-              if isinstance(data, dict):
-                  servers = data.get('servers', [])
-                  clients = data.get('clients', [])
-                  results_data = data.get('results', [])
-              else:
-                  print("Warning: results.json has unexpected format, skipping README update")
-                  exit(0)
-
-              if not servers or not clients or not results_data:
-                  print("Warning: incomplete results data, skipping README update")
-                  exit(0)
-
-              # Collect all test names - handle various result structures
-              tests_set = set()
-              try:
-                  for s_results in results_data:
-                      if isinstance(s_results, list):
-                          for c_results in s_results:
-                              if isinstance(c_results, list):
-                                  for r in c_results:
-                                      if isinstance(r, dict) and 'name' in r:
-                                          tests_set.add(r['name'])
-              except (TypeError, KeyError) as e:
-                  print(f"Warning: could not parse results structure: {e}, skipping table generation")
-                  exit(0)
-
-              if not tests_set:
-                  print("No test results found, skipping README update")
-                  exit(0)
-
-              tests = sorted(tests_set)
-              zquic_idx = servers.index('zquic') if 'zquic' in servers else None
-
-              if zquic_idx is None:
-                  print("Warning: zquic not found in servers, skipping README update")
-                  exit(0)
-
-              # Build markdown table
-              header = '| Test | ' + ' | '.join(clients) + ' |'
-              divider = '| --- |' + ' :---: |' * len(clients)
-              rows = []
-              for test in tests:
-                  row = f'| {test} |'
-                  for c_idx in range(len(clients)):
-                      symbol = '—'
-                      try:
-                          if zquic_idx < len(results_data) and c_idx < len(results_data[zquic_idx]):
-                              for tr in results_data[zquic_idx][c_idx]:
-                                  if isinstance(tr, dict) and tr.get('name') == test:
-                                      symbol = '✅' if tr.get('result') == 'succeeded' else '❌'
-                                      break
-                      except (IndexError, KeyError, TypeError):
-                          pass
-                      row += f' {symbol} |'
-                  rows.append(row)
-
-              table = '\n'.join([header, divider] + rows)
-
-              with open('README.md') as f:
-                  readme = f.read()
-
-              new_section = f'<!-- INTEROP_START -->\n{table}\n<!-- INTEROP_END -->'
-              updated = re.sub(
-                  r'<!-- INTEROP_START -->.*?<!-- INTEROP_END -->',
-                  new_section,
-                  readme,
-                  flags=re.DOTALL,
-              )
-
-              with open('README.md', 'w') as f:
-                  f.write(updated)
-
-              print(f"Updated README: {len(tests)} tests × {len(clients)} clients")
-          except Exception as e:
-              print(f"Error updating README: {e}")
-              exit(0)
-          PYEOF
+          mkdir -p interop-results
+          rc=0
+          python3 .github/scripts/interop_report.py interop-results summary.md README.md || rc=$?
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
 
       - name: Commit results
-        if: always()
+        if: github.event_name == 'workflow_run' && steps.summary.outcome == 'success'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
@@ -243,18 +184,8 @@ jobs:
           echo "::error::failed to push interop results after 3 attempts"
           exit 1
 
-      - name: Upload logs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: interop-logs
-          path: runner/logs/
-          retention-days: 7
-
-      - name: Upload results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: interop-results
-          path: runner/results.json
-          retention-days: 30
+      - name: Fail if any client has no result
+        if: steps.summary.outputs.rc != '0'
+        run: |
+          echo "::error::one or more clients produced no result (see annotations above)"
+          exit 1
