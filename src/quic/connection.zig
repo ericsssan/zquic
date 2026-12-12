@@ -1279,6 +1279,13 @@ pub fn Connection(comptime max_streams: usize) type {
             return if (m == std.math.maxInt(i64)) null else m;
         }
 
+        /// First epoch that time-threshold loss detection still runs for: once
+        /// established, Initial/Handshake keys are gone and tick() skips them,
+        /// so the alarm must not be armed from them either (#133).
+        fn firstLossEpoch(self: *const Self) usize {
+            return if (self.hot.state == .established) 2 else 0;
+        }
+
         /// Drive timer events. Call when `nextTimeout()` deadline has passed.
         pub fn tick(self: *Self, now_ns: i64) void {
             self.current_time_ns = now_ns;
@@ -1488,7 +1495,7 @@ pub fn Connection(comptime max_streams: usize) type {
                             self.processLostFrames(tl_result);
                         }
                         // Reschedule if there are still candidates.
-                        self.time_loss_alarm_ns = self.loss.timeLossAlarmNs(self.cached_max_ack_delay_ns);
+                        self.time_loss_alarm_ns = self.loss.timeLossAlarmFromEpoch(self.cached_max_ack_delay_ns, self.firstLossEpoch());
                     }
                 }
             }
@@ -3235,7 +3242,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 const max_i64: u64 = @as(u64, std.math.maxInt(i64));
                 self.pto_deadline_ns = self.current_time_ns +| @as(i64, @intCast(@min(backoff, max_i64)));
             }
-            self.time_loss_alarm_ns = self.loss.timeLossAlarmNs(max_ack_delay_ns);
+            self.time_loss_alarm_ns = self.loss.timeLossAlarmFromEpoch(max_ack_delay_ns, self.firstLossEpoch());
         }
 
         // -----------------------------------------------------------------------

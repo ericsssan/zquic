@@ -822,6 +822,42 @@ test "pair: 0-RTT data rejected by the server is resent in 1-RTT (RFC 9001 4.6.2
     try testing.expectEqual(@as(u8, 0xEE), recv_buf[0]);
 }
 
+test "pair: stale Handshake-epoch packet does not pin the loss timer in the past (#133)" {
+    // Once established, tick() skips time-threshold loss detection for the
+    // Initial/Handshake epochs (their keys are gone), but the alarm used to be
+    // scheduled from all three epochs. An unacked Handshake packet behind
+    // largest_acked kept the alarm in the past forever: nextTimeout() stayed
+    // <= now, the interop client spun on zero-length receives and quit within
+    // milliseconds, before its PTO could resend anything (zerortt; the
+    // ngtcp2 H3 truncation in #133 has the same signature).
+    const io = std.testing.io;
+    const testing = std.testing;
+    var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9206 });
+    var server = try Connection(16).accept(.{}, io);
+    server.current_time_ns = sim.now_ns;
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
+    client.current_time_ns = sim.now_ns;
+    try testing.expect(try sim.runPairHandshake(&client, &server, io));
+    try testing.expectEqual(ConnState.established, client.hot.state);
+
+    // A Handshake-epoch packet that was never acked, behind largest_acked.
+    const t0 = sim.now_ns;
+    client.loss.onPacketSent(1, 1, 100, true, t0, t0, .{});
+    if (client.loss.largest_acked[1] < 2) client.loss.largest_acked[1] = 2;
+    client.time_loss_alarm_ns = t0; // as processAck would have armed it
+
+    var now = t0 + 1_000_000_000;
+    var out: [1500]u8 = undefined;
+    var i: usize = 0;
+    while (i < 5) : (i += 1) {
+        client.tick(now);
+        while (client.send(&out, now) > 0) {} // as the client loop does after tick
+        const next = client.nextTimeout() orelse break;
+        try testing.expect(next > now); // a past deadline here is a busy loop
+        now = next;
+    }
+}
+
 test "pair: PSK resumption handshake survives 20% reordering" {
     const io = std.testing.io;
     const testing = std.testing;

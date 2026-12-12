@@ -706,9 +706,17 @@ pub const LossRecovery = struct {
     /// ACKs can arrive.  The peer may delay ACKs by up to max_ack_delay; firing before
     /// that window closes causes spurious retransmissions that waste NS-3 queue budget.
     pub fn timeLossAlarmNs(self: *const LossRecovery, max_ack_delay_ns: u64) ?i64 {
+        return self.timeLossAlarmFromEpoch(max_ack_delay_ns, 0);
+    }
+
+    /// Earliest time-threshold alarm over epochs >= `first_epoch`. Once the
+    /// Initial/Handshake keys are discarded the connection no longer runs loss
+    /// detection for those epochs, so they must not set the alarm either: a
+    /// stale packet there would pin it in the past and busy-loop the caller.
+    pub fn timeLossAlarmFromEpoch(self: *const LossRecovery, max_ack_delay_ns: u64, first_epoch: usize) ?i64 {
         const tns = self.timeThresholdNs() + max_ack_delay_ns;
         var earliest: ?i64 = null;
-        for (0..3) |epoch_idx| {
+        for (first_epoch..3) |epoch_idx| {
             const la = self.largest_acked[epoch_idx];
             if (la == 0) continue;
             const alarm = self.sent.earliestTimeLossNs(la, tns, @intCast(epoch_idx)) orelse continue;
