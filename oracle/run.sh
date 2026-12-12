@@ -288,7 +288,7 @@ dp_zquic_server() { # zquic server <-> ref client
 # (INCOMPLETE / connection end / errors, #133) and the last lines.
 zlog() {
   echo "  [zcli log: $1]"
-  grep -a -E "INCOMPLETE|connection end|recv error|^error" "$1" 2>/dev/null | head -20 | sed 's/^/    /'
+  grep -a -E "INCOMPLETE|connection end|send state|^\[stream\]|recv error|^error" "$1" 2>/dev/null | head -20 | sed 's/^/    /'
   tail -15 "$1" 2>/dev/null | sed 's/^/    | /'
 }
 # Diagnostics only, for a failed ref-server -> zquic-client case.

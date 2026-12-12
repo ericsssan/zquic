@@ -413,6 +413,16 @@ fn runConnection(
         std.debug.print("connection end: state={s} close={?} idle_timeout={} idle_ticks={d} pkts_recv={d} bytes_recv={d}\n", .{
             @tagName(conn.hot.state), close_info, idle_timed_out, idle_ticks, conn.pkts_recv, conn.bytes_recv,
         });
+        // Send side: whether probes were queued but not sent (#133).
+        std.debug.print("send state: pkts_sent={d} sq={d} bif={d} queued={d} cwnd={d} pace_rate={d} pace_tokens={d} pto_count={d} pto_in_ms={?d} retx_pending={d} idle_pings={d} app_keys={}\n", .{
+            conn.pkts_sent,                      conn.sq_tail - conn.sq_head,  conn.loss.bytes_in_flight, conn.bytes_queued,
+            conn.congestion.cwnd,                conn.congestion.pacing.rate,  conn.congestion.pacing.tokens,
+            conn.loss.pto_count,                 if (conn.pto_deadline_ns) |d| @divTrunc(d - conn.current_time_ns, 1_000_000) else null,
+            conn.stream_pending_retx_count,      conn.idle_ping_count,         conn.app_keys != null,
+        });
+        for (downloads[0..req_count]) |*d| {
+            if (d.active) conn.debugSendState(d.stream_id, conn.current_time_ns, "stream");
+        }
     }
 
     conn.close(0, true, "") catch {};
