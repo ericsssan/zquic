@@ -1925,18 +1925,44 @@ test "pair: client resends Finished when its last Handshake flight is lost" {
     d.server.receive(d.dropped[0..d.dropped_len], CLIENT_ADDR, d.sim.now_ns, 0, io) catch {};
     try std.testing.expectEqual(rx_before, d.server.hot.rx_pn[1]);
     try std.testing.expect(!d.server.pending_ack[1]);
+}
 
-    // Post-handshake CRYPTO (the NewSessionTicket) does not re-derive them.
-    d.server.tick(d.sim.now_ns);
-    const got_ticket = struct {
-        fn f(x: *ConfirmDriver) bool {
-            return x.client.getSessionTicket() != null;
-        }
-    }.f;
-    d.runUntil(io, got_ticket);
-    try std.testing.expect(got_ticket(d));
+// After confirmation, epoch-2 CRYPTO data must not re-derive the Handshake keys
+// or, on a server that accepted early data, turn 0-RTT acceptance back on.
+// Calls the CRYPTO path directly: receive() would wipe re-derived keys again
+// at its end and hide the bug.
+test "post-confirmation CRYPTO does not re-derive Handshake keys" {
+    const io = std.testing.io;
+    const d = try std.testing.allocator.create(ConfirmDriver);
+    defer std.testing.allocator.destroy(d);
+    d.* = .{ .sim = undefined, .server = undefined, .client = undefined };
+    try d.init(io);
+    d.runUntil(io, bothConfirmed);
+    try std.testing.expect(bothConfirmed(d));
     try std.testing.expect(d.client.hs_keys == null);
     try std.testing.expect(d.server.hs_keys == null);
+
+    // Client: a well-formed NewSessionTicket in 1-RTT CRYPTO.
+    const nst = [_]u8{
+        0x04, 0x00, 0x00, 0x11, // NewSessionTicket, length 17
+        0x00, 0x00, 0x0e, 0x10, // lifetime
+        0x01, 0x02, 0x03, 0x04, // age_add
+        0x01, 0xaa, // nonce
+        0x00, 0x04, 0xde, 0xad, 0xbe, 0xef, // ticket
+        0x00, 0x00, // extensions
+    };
+    try d.client.processCryptoFrame(.{ .offset = @intCast(d.client.crypto_recv_offset[2]), .data = &nst }, 2, io);
+    try std.testing.expect(d.client.hs_keys == null);
+
+    // Server that accepted early data: any 1-RTT CRYPTO from the client.
+    d.server.tls_state.server.accept_early_data = true;
+    d.server.accepting_early_data = false;
+    d.server.zero_rtt_keys = null;
+    const junk = [_]u8{ 0x04, 0x00, 0x00, 0x00 };
+    try d.server.processCryptoFrame(.{ .offset = @intCast(d.server.crypto_recv_offset[2]), .data = &junk }, 2, io);
+    try std.testing.expect(d.server.hs_keys == null);
+    try std.testing.expect(!d.server.accepting_early_data);
+    try std.testing.expect(d.server.zero_rtt_keys == null);
 }
 
 // RFC 9001 §4.1.2: with HANDSHAKE_DONE lost, an ACK of one of the client's
