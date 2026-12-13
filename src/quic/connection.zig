@@ -2991,6 +2991,9 @@ pub fn Connection(comptime max_streams: usize) type {
             self.handshake_confirmed = true;
             self.loss.sent.discardEpochInflight(1, &self.loss.bytes_in_flight);
             self.dropCryptoRetxBelow(2);
+            // Re-arm from what is still in flight: a PTO left armed for the
+            // discarded Handshake packets would fire a spurious probe.
+            self.pto_deadline_ns = self.loss.ptoDeadline(self.cached_max_ack_delay_ns);
         }
 
         /// Finalize the handshake: set app_keys, transition to established, derive
