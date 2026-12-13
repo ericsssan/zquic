@@ -566,6 +566,14 @@ pub fn Connection(comptime max_streams: usize) type {
         /// on largest_acked[2], which quiche updates via 1-RTT ACKs even before
         /// confirming the handshake (RFC 9001 §4.1.2 deadlock workaround).
         handshake_done_pn: ?u64,
+        /// RFC 9001 §4.1.2: handshake confirmed. The server confirms when the
+        /// handshake completes; the client when it receives HANDSHAKE_DONE.
+        /// Handshake keys and epoch-1 recovery state are kept until then
+        /// (RFC 9001 §4.9.2) so a lost client Finished can be resent.
+        handshake_confirmed: bool,
+        /// First epoch-2 packet number sent with 1-RTT keys (lower ones are
+        /// 0-RTT). An ACK at or above it confirms the client's handshake.
+        first_1rtt_pn: ?u64,
         /// Deadline to retransmit HANDSHAKE_DONE if not yet ACKed (server only).
         /// Set when HSDONE is queued; fires at 2× PTO so that even if bytes_in_flight
         /// stays 0 (FIN ACKed before the first PTO fired), HSDONE is retransmitted.
@@ -774,6 +782,8 @@ pub fn Connection(comptime max_streams: usize) type {
                 .peer_disable_migration = false,
                 .pending_handshake_done = false,
                 .handshake_done_pn = null,
+                .handshake_confirmed = false,
+                .first_1rtt_pn = null,
                 .hsdone_retransmit_deadline_ns = null,
                 .pending_max_data = false,
                 .pending_reset_count = 0,
@@ -988,6 +998,8 @@ pub fn Connection(comptime max_streams: usize) type {
                 .peer_disable_migration = false,
                 .pending_handshake_done = false,
                 .handshake_done_pn = null,
+                .handshake_confirmed = false,
+                .first_1rtt_pn = null,
                 .hsdone_retransmit_deadline_ns = null,
                 .pending_max_data = false,
                 .pending_reset_count = 0,
@@ -1147,10 +1159,7 @@ pub fn Connection(comptime max_streams: usize) type {
                     self.pending_ack[0] = false;
                 }
             }
-            if (self.pending_ack[1]) {
-                self.pending_ack[1] = false;
-                self.sendEncryptedAck(1) catch {};
-            }
+            self.flushHandshakeAck();
             if (self.pending_ack[2]) {
                 self.pending_ack[2] = false;
                 self.sendEncryptedAck(2) catch {};
@@ -1285,18 +1294,17 @@ pub fn Connection(comptime max_streams: usize) type {
         fn firstLossEpoch(self: *const Self) usize {
             return switch (self.hot.state) {
                 .idle, .handshake => 0,
-                .established, .closing, .draining, .closed => 2,
+                .established, .closing, .draining, .closed => if (self.handshake_confirmed) 2 else 1,
             };
         }
 
-        /// Record a packet leaving the wire in the sent table. Initial/Handshake
-        /// packets still queued when the handshake completed (e.g. the client
-        /// Finished) go out, but their keys are already gone: they can never be
-        /// retransmitted or loss-detected, and completeHandshake already
-        /// discarded the rest of epochs 0/1. Recording them would leave stale
-        /// slots in the table, so skip them once established (#136).
+        /// Record a packet leaving the wire in the sent table. This is the only
+        /// caller of loss.onPacketSent. Packets of an epoch whose keys were
+        /// already discarded (Initial once established, Handshake once
+        /// confirmed) can still be queued; they can never be retransmitted or
+        /// loss-detected, so recording them would leave stale slots (#136).
         fn recordSent(self: *Self, meta: anytype, now_ns: i64) void {
-            if (meta.epoch < 2 and self.firstLossEpoch() >= 2) return;
+            if (meta.epoch < self.firstLossEpoch()) return;
             self.loss.onPacketSent(meta.pn, meta.epoch, meta.size, meta.ack_eliciting, now_ns, meta.queued_ns, meta.frame_info);
         }
 
@@ -1406,8 +1414,10 @@ pub fn Connection(comptime max_streams: usize) type {
                             // Post-handshake PTO: retransmit PATH_CHALLENGE if pending (RFC 9000 §9.2),
                             // drain pending stream retransmits, probe with unacked stream data,
                             // or send a 1-RTT PING probe (RFC 9002 §6.2).
-                            // Note: crypto_pending_retx is cleared on handshake completion, so
-                            // no CRYPTO drain is needed here.
+                            // RFC 9001 §4.9.2 / RFC 9002 §6.2.4: until the handshake is
+                            // confirmed the client keeps Handshake keys, so a PTO probes
+                            // in the Handshake space with the saved CRYPTO (Finished).
+                            if (!self.handshake_confirmed) self.retransmitCryptoSaved(1);
                             if (self.pending_path_challenge) |challenge| {
                                 self.sendPathChallenge(challenge) catch {};
                             } else {
@@ -1503,9 +1513,9 @@ pub fn Connection(comptime max_streams: usize) type {
                         const tns = self.loss.timeThresholdNs();
                         var tl_result = loss_recovery_mod.AckResult{};
                         for (0..3) |epoch_idx| {
-                            // Skip Initial/Handshake epochs once established — keys
-                            // are zeroed, so any retransmit would panic on invalid suite.
-                            if (self.hot.state == .established and epoch_idx < 2) continue;
+                            // Skip epochs whose keys are discarded: any retransmit
+                            // would panic on an invalid suite.
+                            if (epoch_idx < self.firstLossEpoch()) continue;
                             const la = self.loss.largest_acked[epoch_idx];
                             if (la == 0) continue;
                             self.loss.sent.detectLoss(
@@ -2582,6 +2592,7 @@ pub fn Connection(comptime max_streams: usize) type {
                             self.hot.state = .established;
                             self.events.push(.connected);
                         }
+                        self.confirmHandshake();
                     },
                     .connection_close => |cc| {
                         if (self.hot.state != .closing and
@@ -2854,7 +2865,10 @@ pub fn Connection(comptime max_streams: usize) type {
                 self.peer_tp_validated = true;
             }
 
-            if (self.hs_keys == null and !self.tls_state.isInitial()) {
+            // Derive Handshake keys once. After confirmation they were discarded
+            // on purpose; post-handshake CRYPTO (e.g. a NewSessionTicket) must not
+            // bring them (or 0-RTT acceptance) back.
+            if (self.hs_keys == null and !self.handshake_confirmed and !self.tls_state.isInitial()) {
                 // Adopt whatever version TLS negotiated (V1 unchanged, or V2 if version_info matched).
                 self.quic_version = self.tls_state.getQuicVersion();
                 self.hs_keys = self.tls_state.handshakeKeys();
@@ -2962,6 +2976,52 @@ pub fn Connection(comptime max_streams: usize) type {
             self.close(handshakeErrorCode(err), false, "") catch {};
         }
 
+        /// Drop queued CRYPTO retransmits for epochs below `min_epoch`.
+        fn dropCryptoRetxBelow(self: *Self, min_epoch: u8) void {
+            var kept: u8 = 0;
+            for (self.crypto_pending_retx[0..self.crypto_pending_retx_count]) |p| {
+                if (p.epoch < min_epoch) continue;
+                self.crypto_pending_retx[kept] = p;
+                kept += 1;
+            }
+            self.crypto_pending_retx_count = kept;
+        }
+
+        fn discardHandshakeKeys(self: *Self) void {
+            if (self.hs_keys) |*ks| {
+                std.crypto.secureZero(u8, @as(*volatile [@sizeOf(tls.HandshakeKeys)]u8, @ptrCast(ks)));
+                self.hs_keys = null;
+            }
+        }
+
+        /// Send a pending Handshake ACK; once the handshake is confirmed, the
+        /// Handshake keys are discarded right after it (RFC 9001 §4.9.2).
+        pub fn flushHandshakeAck(self: *Self) void {
+            if (self.pending_ack[1]) {
+                self.pending_ack[1] = false;
+                self.sendEncryptedAck(1) catch {};
+            }
+            if (self.handshake_confirmed) self.discardHandshakeKeys();
+        }
+
+        /// RFC 9001 §4.9.2: the handshake is confirmed, so discard Handshake
+        /// keys and their recovery state: in-flight epoch-1 packets and queued
+        /// Handshake CRYPTO retransmits. A pending Handshake ACK is sent first
+        /// so the peer learns its Finished arrived. Handshake packets that
+        /// arrive afterwards are dropped (no keys). Idempotent.
+        pub fn confirmHandshake(self: *Self) void {
+            if (self.handshake_confirmed) return;
+            self.handshake_confirmed = true;
+            // With a Handshake ACK pending, the keys go once it is flushed at
+            // the end of receive() (flushHandshakeAck).
+            if (!self.pending_ack[1]) self.discardHandshakeKeys();
+            self.loss.sent.discardEpochInflight(1, &self.loss.bytes_in_flight);
+            self.dropCryptoRetxBelow(2);
+            // Re-arm from what is still in flight: a PTO left armed for the
+            // discarded Handshake packets would fire a spurious probe.
+            self.pto_deadline_ns = self.loss.ptoDeadline(self.cached_max_ack_delay_ns);
+        }
+
         /// Finalize the handshake: set app_keys, transition to established, derive
         /// key-update material, read peer transport params, and queue HANDSHAKE_DONE.
         /// Idempotent: if already established, returns immediately (prevents double-call
@@ -2976,15 +3036,18 @@ pub fn Connection(comptime max_streams: usize) type {
             self.hot.state = .established;
             // Defense-in-depth: zero initial keys after transition to 1-RTT (no longer needed)
             std.crypto.secureZero(u8, @as(*volatile [@sizeOf(crypto.InitialKeys)]u8, @ptrCast(&self.initial_keys)));
-            // Discard any queued CRYPTO retransmits — they used handshake-epoch keys that
-            // the peer will discard once 1-RTT keys are established (RFC 9001 §4.9).
-            self.crypto_pending_retx_count = 0;
-            // RFC 9002 §A.3: remove epoch-0 and epoch-1 in-flight entries from
-            // bytes_in_flight.  Unacked handshake packets can never be acknowledged
-            // after their keys are discarded, so keeping them in bif would inflate
-            // the cwnd check and block post-handshake stream data from being sent.
+            // RFC 9002 §A.3: remove epoch-0 in-flight entries from bytes_in_flight.
+            // Unacked packets can never be acknowledged after their keys are
+            // discarded, so keeping them in bif would inflate the cwnd check and
+            // block post-handshake stream data from being sent.
             self.loss.sent.discardEpochInflight(0, &self.loss.bytes_in_flight);
-            self.loss.sent.discardEpochInflight(1, &self.loss.bytes_in_flight);
+            self.dropCryptoRetxBelow(1);
+            // Epoch-2 packets numbered from here on are 1-RTT (earlier ones were 0-RTT).
+            self.first_1rtt_pn = self.hot.tx_pn[2];
+            // RFC 9001 §4.9.2: Handshake keys go when the handshake is confirmed.
+            // The server confirms now (it has the client Finished); the client
+            // waits for HANDSHAKE_DONE so it can resend a lost Finished.
+            if (self.config.is_server) self.confirmHandshake();
             self.path_validated = true;
             self.events.push(.connected);
 
@@ -3145,6 +3208,17 @@ pub fn Connection(comptime max_streams: usize) type {
             // RFC 9000 §19.3.1: acknowledging a packet that has not yet been sent is
             // a connection error of type PROTOCOL_VIOLATION.
             if (@as(u64, ack.largest_acked) >= self.hot.tx_pn[epoch]) return error.ProtocolViolation;
+            // Recovery state for epochs whose keys are discarded is gone; an ACK
+            // there must not loss-detect or queue retransmits (RFC 9001 §4.9).
+            if (epoch < self.firstLossEpoch()) return;
+            // RFC 9001 §4.1.2: a client MAY consider the handshake confirmed when
+            // it receives an ACK for one of its own 1-RTT packets, so a lost
+            // HANDSHAKE_DONE does not hold Handshake keys forever.
+            if (epoch == 2 and !self.config.is_server and !self.handshake_confirmed) {
+                if (self.first_1rtt_pn) |first| {
+                    if (@as(u64, ack.largest_acked) >= first) self.confirmHandshake();
+                }
+            }
             const max_ack_delay_ns = self.cached_max_ack_delay_ns; // cached: used twice
             // Convert AckFrame ranges into loss_recovery.AckedRange slices.
             // ranges[0] has gap=0 (first ACK range); subsequent entries carry the gap
@@ -4305,7 +4379,9 @@ pub fn Connection(comptime max_streams: usize) type {
                     fi.count = 1;
                     self.storeSendMeta(pn, 0, hdr_len + ct_len, true, fi);
                 } else {
-                    const hk = self.hs_keys orelse break;
+                    // Our own send keys: the client retransmits its Finished here
+                    // until the handshake is confirmed (RFC 9001 §4.9.2).
+                    const hk = self.txHsKeys() orelse break;
                     const pn = self.hot.tx_pn[1];
                     self.hot.tx_pn[1] += 1;
                     const ct_len = fpos + 16;
@@ -4327,8 +4403,8 @@ pub fn Connection(comptime max_streams: usize) type {
                         self.hot.tx_pn[1] -= 1; // Revert pn if packet too large
                         break;
                     }
-                    crypto.encryptPayload(hk.server, pn, slot_buf[0..hdr_len], self.pkt_scratch[0..fpos], slot_buf[hdr_len..][0..ct_len]);
-                    crypto.applyHeaderProtection(hk.server, &slot_buf[0], slot_buf[hdr_len - 4 ..][0..4], slot_buf[hdr_len..][0..16]);
+                    crypto.encryptPayload(hk, pn, slot_buf[0..hdr_len], self.pkt_scratch[0..fpos], slot_buf[hdr_len..][0..ct_len]);
+                    crypto.applyHeaderProtection(hk, &slot_buf[0], slot_buf[hdr_len - 4 ..][0..4], slot_buf[hdr_len..][0..16]);
                     self.commitSendSlot(hdr_len + ct_len);
                     var fi = loss_recovery_mod.SentFrameInfo{};
                     fi.frames[0] = .{ .crypto_frame = .{ .offset = @intCast(sent), .len = @intCast(chunk.len) } };
