@@ -2983,14 +2983,14 @@ pub fn Connection(comptime max_streams: usize) type {
         }
 
         /// RFC 9001 §4.9.2: the handshake is confirmed, so discard Handshake
-        /// keys' recovery state: in-flight epoch-1 packets, queued Handshake
-        /// CRYPTO retransmits and any pending Handshake ACK. Idempotent.
+        /// keys' recovery state: in-flight epoch-1 packets and queued Handshake
+        /// CRYPTO retransmits. A pending Handshake ACK still goes out so the
+        /// peer learns its Finished arrived. Idempotent.
         fn confirmHandshake(self: *Self) void {
             if (self.handshake_confirmed) return;
             self.handshake_confirmed = true;
             self.loss.sent.discardEpochInflight(1, &self.loss.bytes_in_flight);
             self.dropCryptoRetxBelow(2);
-            self.pending_ack[1] = false;
         }
 
         /// Finalize the handshake: set app_keys, transition to established, derive
