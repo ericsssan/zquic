@@ -1804,59 +1804,193 @@ test "handshake: server sends no HANDSHAKE_DONE before client Finished" {
     try testing.expect(server.handshake_done_pn != null);
 }
 
-// RFC 9001 §4.9.2 (#139): the client keeps Handshake keys until HANDSHAKE_DONE,
-// so a lost Finished flight is resent and the server still completes.
-test "pair: client resends Finished when its last Handshake flight is lost" {
-    const io = std.testing.io;
-    const SERVER_ADDR: SocketAddr = .{ .v4 = .{ .addr = .{ 127, 0, 0, 1 }, .port = 4433 } };
-    var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 7 });
-    var server = try Connection(16).accept(.{}, io);
-    server.current_time_ns = sim.now_ns;
-    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
-    client.current_time_ns = sim.now_ns;
+// ---------------------------------------------------------------------------
+// Handshake confirmation and Handshake key discard (RFC 9001 §4.1.2, §4.9.2; #139)
+// ---------------------------------------------------------------------------
 
-    var dropped: usize = 0;
-    var out: [1500]u8 = undefined;
-    var ticks: usize = 0;
-    while (ticks < 10000) : (ticks += 1) {
-        // Client → wire, dropping its first Handshake flight after it is established.
-        const client_drained_established = client.hot.state == .established;
-        while (true) {
-            const n = client.send(&out, sim.now_ns);
-            if (n == 0) break;
-            // Long header, type Handshake (v1: bits 0x30 == 0x20).
-            const is_hs = (out[0] & 0x80) != 0 and (out[0] & 0x30) == 0x20;
-            if (client_drained_established and is_hs and dropped == 0 and !server.handshake_confirmed) {
-                dropped += 1;
-                continue;
-            }
-            sim.send(out[0..n], .c2s);
-        }
-        sim.drainEndpointSend(&server, .s2c);
-        if (dropped > 0 and server.handshake_confirmed and client.handshake_confirmed) break;
+const PAIR_SERVER_ADDR: SocketAddr = .{ .v4 = .{ .addr = .{ 127, 0, 0, 1 }, .port = 4433 } };
 
-        const nt = sim.nextDeliveryTime();
-        const ct = client.nextTimeout();
-        const st = server.nextTimeout();
-        var next: ?i64 = nt;
-        inline for (.{ ct, st }) |t| {
-            if (t) |v| next = if (next) |cur| @min(cur, v) else v;
-        }
-        const next_time = next orelse break;
-        if (next_time > sim.now_ns + 10_000_000_000) break;
-        sim.advanceTo(next_time);
-        if (ct) |t| if (sim.now_ns >= t) client.tick(sim.now_ns);
-        if (st) |t| if (sim.now_ns >= t) server.tick(sim.now_ns);
-        while (sim.deliver()) |pkt| switch (pkt.dir) {
-            .c2s => server.receive(pkt.data, CLIENT_ADDR, sim.now_ns, 0, io) catch {},
-            .s2c => client.receive(pkt.data, SERVER_ADDR, sim.now_ns, 0, io) catch {},
-        };
+fn isLongHandshake(b: u8) bool {
+    // Long header, type Handshake (v1: bits 0x30 == 0x20).
+    return (b & 0x80) != 0 and (b & 0x30) == 0x20;
+}
+
+/// Drives a client/server pair through NetSim with hooks used by the tests below.
+const ConfirmDriver = struct {
+    sim: NetSim,
+    server: Connection(16),
+    client: Connection(16),
+    /// Drop the client's first Handshake datagram sent after it is established
+    /// (its Finished flight); the bytes are kept for replay.
+    drop_client_finished: bool = false,
+    dropped: [1500]u8 = undefined,
+    dropped_len: usize = 0,
+    /// Never deliver HANDSHAKE_DONE: drop the server's first 1-RTT datagram
+    /// (which carries it) and keep the server from re-queuing it.
+    suppress_handshake_done: bool = false,
+    dropped_server_short: bool = false,
+
+    fn init(self: *ConfirmDriver, io: std.Io) !void {
+        self.sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 7 });
+        self.server = try Connection(16).accept(.{}, io);
+        self.server.current_time_ns = self.sim.now_ns;
+        self.client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
+        self.client.current_time_ns = self.sim.now_ns;
     }
 
-    try std.testing.expectEqual(@as(usize, 1), dropped);
-    try std.testing.expect(server.hot.state == .established);
-    try std.testing.expect(server.handshake_confirmed);
-    try std.testing.expect(client.handshake_confirmed);
-    // Confirmation discarded the client's Handshake recovery state.
-    try std.testing.expectEqual(@as(u8, 0), client.crypto_pending_retx_count);
+    fn pump(self: *ConfirmDriver) void {
+        var out: [1500]u8 = undefined;
+        const client_established = self.client.hot.state == .established;
+        while (true) {
+            const n = self.client.send(&out, self.sim.now_ns);
+            if (n == 0) break;
+            if (self.drop_client_finished and client_established and self.dropped_len == 0 and isLongHandshake(out[0])) {
+                @memcpy(self.dropped[0..n], out[0..n]);
+                self.dropped_len = n;
+                continue;
+            }
+            self.sim.send(out[0..n], .c2s);
+        }
+        if (self.suppress_handshake_done) {
+            self.server.pending_handshake_done = false;
+            self.server.handshake_done_pn = null;
+        }
+        while (true) {
+            const n = self.server.send(&out, self.sim.now_ns);
+            if (n == 0) break;
+            if (self.suppress_handshake_done and !self.dropped_server_short and (out[0] & 0x80) == 0) {
+                self.dropped_server_short = true;
+                continue;
+            }
+            self.sim.send(out[0..n], .s2c);
+        }
+    }
+
+    /// Run until `done` holds or the simulation goes quiet.
+    fn runUntil(self: *ConfirmDriver, io: std.Io, done: *const fn (*ConfirmDriver) bool) void {
+        var ticks: usize = 0;
+        while (ticks < 10000) : (ticks += 1) {
+            self.pump();
+            if (done(self)) return;
+            var next: ?i64 = self.sim.nextDeliveryTime();
+            const ct = self.client.nextTimeout();
+            const st = self.server.nextTimeout();
+            inline for (.{ ct, st }) |t| {
+                if (t) |v| next = if (next) |cur| @min(cur, v) else v;
+            }
+            const next_time = next orelse return;
+            if (next_time > self.sim.now_ns + 10_000_000_000) return;
+            self.sim.advanceTo(next_time);
+            if (ct) |t| if (self.sim.now_ns >= t) self.client.tick(self.sim.now_ns);
+            if (st) |t| if (self.sim.now_ns >= t) self.server.tick(self.sim.now_ns);
+            while (self.sim.deliver()) |pkt| switch (pkt.dir) {
+                .c2s => self.server.receive(pkt.data, CLIENT_ADDR, self.sim.now_ns, 0, io) catch {},
+                .s2c => self.client.receive(pkt.data, PAIR_SERVER_ADDR, self.sim.now_ns, 0, io) catch {},
+            };
+        }
+    }
+};
+
+fn bothConfirmed(d: *ConfirmDriver) bool {
+    return d.server.handshake_confirmed and d.client.handshake_confirmed;
+}
+
+fn clientEstablishedFinishedDropped(d: *ConfirmDriver) bool {
+    return d.client.hot.state == .established and d.dropped_len > 0;
+}
+
+// The client keeps Handshake keys until HANDSHAKE_DONE, so a lost Finished
+// flight is resent; once confirmed, both sides discard the keys and drop
+// Handshake packets that arrive afterwards.
+test "pair: client resends Finished when its last Handshake flight is lost" {
+    const io = std.testing.io;
+    const d = try std.testing.allocator.create(ConfirmDriver);
+    defer std.testing.allocator.destroy(d);
+    d.* = .{ .sim = undefined, .server = undefined, .client = undefined, .drop_client_finished = true };
+    try d.init(io);
+    d.runUntil(io, bothConfirmed);
+
+    try std.testing.expect(d.dropped_len > 0);
+    try std.testing.expect(d.server.hot.state == .established);
+    try std.testing.expect(bothConfirmed(d));
+    // Confirmation discarded the Handshake keys and recovery state.
+    try std.testing.expect(d.client.hs_keys == null);
+    try std.testing.expect(d.server.hs_keys == null);
+    try std.testing.expectEqual(@as(u8, 0), d.client.crypto_pending_retx_count);
+
+    // The dropped Finished datagram arriving now is not processed.
+    const rx_before = d.server.hot.rx_pn[1];
+    d.server.receive(d.dropped[0..d.dropped_len], CLIENT_ADDR, d.sim.now_ns, 0, io) catch {};
+    try std.testing.expectEqual(rx_before, d.server.hot.rx_pn[1]);
+    try std.testing.expect(!d.server.pending_ack[1]);
+}
+
+// RFC 9001 §4.1.2: with HANDSHAKE_DONE lost, an ACK of one of the client's
+// own 1-RTT packets confirms the handshake.
+test "pair: client confirms from a 1-RTT ACK when HANDSHAKE_DONE is lost" {
+    const io = std.testing.io;
+    const d = try std.testing.allocator.create(ConfirmDriver);
+    defer std.testing.allocator.destroy(d);
+    d.* = .{ .sim = undefined, .server = undefined, .client = undefined, .suppress_handshake_done = true };
+    try d.init(io);
+    const established = struct {
+        fn f(x: *ConfirmDriver) bool {
+            return x.client.hot.state == .established and x.server.hot.state == .established;
+        }
+    }.f;
+    d.runUntil(io, established);
+    try std.testing.expect(established(d));
+    try std.testing.expect(d.dropped_server_short);
+    try std.testing.expect(!d.client.handshake_confirmed);
+
+    try d.client.streamSend(0, "ping", true);
+    d.runUntil(io, bothConfirmed);
+    try std.testing.expect(d.client.handshake_confirmed);
+    try std.testing.expect(d.client.hs_keys == null);
+}
+
+// Discarding the Handshake packets must re-arm the PTO from what is still in
+// flight, or the deadline left for them fires a spurious probe.
+test "confirmHandshake re-arms the PTO after discarding Handshake packets" {
+    const io = std.testing.io;
+    const d = try std.testing.allocator.create(ConfirmDriver);
+    defer std.testing.allocator.destroy(d);
+    d.* = .{ .sim = undefined, .server = undefined, .client = undefined, .drop_client_finished = true };
+    try d.init(io);
+    d.runUntil(io, clientEstablishedFinishedDropped);
+    try std.testing.expect(clientEstablishedFinishedDropped(d));
+    try std.testing.expect(!d.client.handshake_confirmed);
+
+    // Only epoch-1 (the Finished) is in flight; drop any 1-RTT entries.
+    d.client.loss.sent.discardEpochInflight(2, &d.client.loss.bytes_in_flight);
+    try std.testing.expect(d.client.loss.bytes_in_flight > 0);
+    d.client.pto_deadline_ns = d.client.loss.ptoDeadline(d.client.cached_max_ack_delay_ns);
+    try std.testing.expect(d.client.pto_deadline_ns != null);
+
+    d.client.confirmHandshake();
+    try std.testing.expectEqual(d.client.loss.ptoDeadline(d.client.cached_max_ack_delay_ns), d.client.pto_deadline_ns);
+    try std.testing.expect(d.client.pto_deadline_ns == null);
+}
+
+// A Handshake packet that arrives just before confirmation (here: the server's
+// late ACK of the Finished) is still acknowledged before the keys go.
+test "confirmHandshake sends the pending Handshake ACK before discarding keys" {
+    const io = std.testing.io;
+    const d = try std.testing.allocator.create(ConfirmDriver);
+    defer std.testing.allocator.destroy(d);
+    d.* = .{ .sim = undefined, .server = undefined, .client = undefined, .drop_client_finished = true };
+    try d.init(io);
+    d.runUntil(io, clientEstablishedFinishedDropped);
+    try std.testing.expect(clientEstablishedFinishedDropped(d));
+    try std.testing.expect(d.client.hot.rx_pn_valid[1]);
+
+    d.client.pending_ack[1] = true;
+    const tx_before = d.client.hot.tx_pn[1];
+    d.client.confirmHandshake();
+    // Keys stay until the pending ACK is flushed at the end of receive().
+    try std.testing.expect(d.client.hs_keys != null);
+    d.client.flushHandshakeAck();
+    try std.testing.expectEqual(tx_before + 1, d.client.hot.tx_pn[1]);
+    try std.testing.expect(!d.client.pending_ack[1]);
+    try std.testing.expect(d.client.hs_keys == null);
 }

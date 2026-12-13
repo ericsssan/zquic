@@ -571,6 +571,9 @@ pub fn Connection(comptime max_streams: usize) type {
         /// Handshake keys and epoch-1 recovery state are kept until then
         /// (RFC 9001 §4.9.2) so a lost client Finished can be resent.
         handshake_confirmed: bool,
+        /// First epoch-2 packet number sent with 1-RTT keys (lower ones are
+        /// 0-RTT). An ACK at or above it confirms the client's handshake.
+        first_1rtt_pn: ?u64,
         /// Deadline to retransmit HANDSHAKE_DONE if not yet ACKed (server only).
         /// Set when HSDONE is queued; fires at 2× PTO so that even if bytes_in_flight
         /// stays 0 (FIN ACKed before the first PTO fired), HSDONE is retransmitted.
@@ -780,6 +783,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 .pending_handshake_done = false,
                 .handshake_done_pn = null,
                 .handshake_confirmed = false,
+                .first_1rtt_pn = null,
                 .hsdone_retransmit_deadline_ns = null,
                 .pending_max_data = false,
                 .pending_reset_count = 0,
@@ -995,6 +999,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 .pending_handshake_done = false,
                 .handshake_done_pn = null,
                 .handshake_confirmed = false,
+                .first_1rtt_pn = null,
                 .hsdone_retransmit_deadline_ns = null,
                 .pending_max_data = false,
                 .pending_reset_count = 0,
@@ -1154,10 +1159,7 @@ pub fn Connection(comptime max_streams: usize) type {
                     self.pending_ack[0] = false;
                 }
             }
-            if (self.pending_ack[1]) {
-                self.pending_ack[1] = false;
-                self.sendEncryptedAck(1) catch {};
-            }
+            self.flushHandshakeAck();
             if (self.pending_ack[2]) {
                 self.pending_ack[2] = false;
                 self.sendEncryptedAck(2) catch {};
@@ -2982,13 +2984,34 @@ pub fn Connection(comptime max_streams: usize) type {
             self.crypto_pending_retx_count = kept;
         }
 
+        fn discardHandshakeKeys(self: *Self) void {
+            if (self.hs_keys) |*ks| {
+                std.crypto.secureZero(u8, @as(*volatile [@sizeOf(tls.HandshakeKeys)]u8, @ptrCast(ks)));
+                self.hs_keys = null;
+            }
+        }
+
+        /// Send a pending Handshake ACK; once the handshake is confirmed, the
+        /// Handshake keys are discarded right after it (RFC 9001 §4.9.2).
+        pub fn flushHandshakeAck(self: *Self) void {
+            if (self.pending_ack[1]) {
+                self.pending_ack[1] = false;
+                self.sendEncryptedAck(1) catch {};
+            }
+            if (self.handshake_confirmed) self.discardHandshakeKeys();
+        }
+
         /// RFC 9001 §4.9.2: the handshake is confirmed, so discard Handshake
-        /// keys' recovery state: in-flight epoch-1 packets and queued Handshake
-        /// CRYPTO retransmits. A pending Handshake ACK still goes out so the
-        /// peer learns its Finished arrived. Idempotent.
-        fn confirmHandshake(self: *Self) void {
+        /// keys and their recovery state: in-flight epoch-1 packets and queued
+        /// Handshake CRYPTO retransmits. A pending Handshake ACK is sent first
+        /// so the peer learns its Finished arrived. Handshake packets that
+        /// arrive afterwards are dropped (no keys). Idempotent.
+        pub fn confirmHandshake(self: *Self) void {
             if (self.handshake_confirmed) return;
             self.handshake_confirmed = true;
+            // With a Handshake ACK pending, the keys go once it is flushed at
+            // the end of receive() (flushHandshakeAck).
+            if (!self.pending_ack[1]) self.discardHandshakeKeys();
             self.loss.sent.discardEpochInflight(1, &self.loss.bytes_in_flight);
             self.dropCryptoRetxBelow(2);
             // Re-arm from what is still in flight: a PTO left armed for the
@@ -3016,6 +3039,8 @@ pub fn Connection(comptime max_streams: usize) type {
             // block post-handshake stream data from being sent.
             self.loss.sent.discardEpochInflight(0, &self.loss.bytes_in_flight);
             self.dropCryptoRetxBelow(1);
+            // Epoch-2 packets numbered from here on are 1-RTT (earlier ones were 0-RTT).
+            self.first_1rtt_pn = self.hot.tx_pn[2];
             // RFC 9001 §4.9.2: Handshake keys go when the handshake is confirmed.
             // The server confirms now (it has the client Finished); the client
             // waits for HANDSHAKE_DONE so it can resend a lost Finished.
@@ -3183,6 +3208,14 @@ pub fn Connection(comptime max_streams: usize) type {
             // Recovery state for epochs whose keys are discarded is gone; an ACK
             // there must not loss-detect or queue retransmits (RFC 9001 §4.9).
             if (epoch < self.firstLossEpoch()) return;
+            // RFC 9001 §4.1.2: a client MAY consider the handshake confirmed when
+            // it receives an ACK for one of its own 1-RTT packets, so a lost
+            // HANDSHAKE_DONE does not hold Handshake keys forever.
+            if (epoch == 2 and !self.config.is_server and !self.handshake_confirmed) {
+                if (self.first_1rtt_pn) |first| {
+                    if (@as(u64, ack.largest_acked) >= first) self.confirmHandshake();
+                }
+            }
             const max_ack_delay_ns = self.cached_max_ack_delay_ns; // cached: used twice
             // Convert AckFrame ranges into loss_recovery.AckedRange slices.
             // ranges[0] has gap=0 (first ACK range); subsequent entries carry the gap

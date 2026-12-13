@@ -529,7 +529,7 @@ zquic/
 - **Preferred address** (RFC 9000 §9.6) — server advertises a preferred address
   in transport parameters; client migrates to it after handshake
 - **HANDSHAKE_DONE frame** (RFC 9000 §19.20) — server signals handshake
-  confirmation to the client, unlocking 1-RTT key discard
+  confirmation to the client, which lets the client discard its Handshake keys
 - **Transport parameters** (RFC 9000 §18) — full encoding/decoding of all
   mandatory and optional transport parameters in TLS extensions
 - **Milestone**: passes quic-interop-runner; connection migration verified
