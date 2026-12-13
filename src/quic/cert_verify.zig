@@ -454,9 +454,11 @@ fn extensions(der: []const u8, outer: Tlv) bool {
             val = readTlv(der, val.end, ext.end) orelse return false;
         }
         if (val.id != 0x04 or val.end != ext.end) return false;
-        // std maps the obsolete subjectAltName OID (2.5.29.7, RFC 3280 §4.2.1.7
-        // replaced it) to subject_alt_name too and keeps whichever comes last,
-        // so it would bypass the GeneralNames and repeat checks. No CA issues it.
+        // std maps the obsolete subjectAltName OID 2.5.29.7 (superseded by
+        // 2.5.29.17 in the X.509 v3 drafts; RFC 2459, 3280 and 5280 never list
+        // it) to subject_alt_name too and keeps whichever comes last, so it
+        // would bypass the GeneralNames and repeat checks. No CA issues it.
+        // Exact match: a longer OID such as 2.5.29.7.1 is a different extension.
         if (std.mem.eql(u8, der[oid.start..oid.end], &oid_obsolete_subject_alt_name)) return false;
         if (std.mem.eql(u8, der[oid.start..oid.end], &oid_subject_alt_name) and
             !generalNames(der[val.start..val.end])) return false;
@@ -666,7 +668,9 @@ fn isSelfIssued(parsed: Certificate.Parsed) bool {
 }
 
 /// RFC 9525 §6: match the reference identity against the leaf's SANs.
-pub fn verifyServerName(leaf: Certificate.Parsed, server_name: []const u8) Error!void {
+/// The leaf must have passed certShapeOk, which checks the SAN's GeneralNames
+/// and rejects the obsolete 2.5.29.7 that std also reads as subjectAltName.
+fn verifyServerName(leaf: Certificate.Parsed, server_name: []const u8) Error!void {
     if (sanMatches(leaf.subjectAltName(), server_name)) return;
     return error.CertificateHostMismatch;
 }
@@ -1210,6 +1214,17 @@ test "cert_verify: the obsolete subjectAltName OID 2.5.29.7 is rejected (#117)" 
     // Both OIDs, in either order.
     try std.testing.expect(!certShapeOk(leafWithExtensions(&out, &.{ before, san, old, after })));
     try std.testing.expect(!certShapeOk(leafWithExtensions(&out, &.{ before, old, san, after })));
+    // OID 2.5.29.7.1 (55 1d 07 01) only shares a prefix: an unknown
+    // non-critical extension, accepted, and not a repeat of the SAN.
+    var ext4_body: [max_cert_len]u8 = undefined;
+    const ext4_oid = [_]u8{ 0x06, 0x04, 0x55, 0x1d, 0x07, 0x01 };
+    @memcpy(ext4_body[0..ext4_oid.len], &ext4_oid);
+    const value = old[old_body.start + oid_len .. old_body.end];
+    @memcpy(ext4_body[ext4_oid.len..][0..value.len], value);
+    var ext4_buf: [max_cert_len]u8 = undefined;
+    const ext4 = encodeTlv(&ext4_buf, 0x30, ext4_body[0 .. ext4_oid.len + value.len]);
+    try std.testing.expect(certShapeOk(leafWithExtensions(&out, &.{ before, ext4, after })));
+    try std.testing.expect(certShapeOk(leafWithExtensions(&out, &.{ before, san, ext4, after })));
 }
 
 test "cert_verify: an issuer with nameConstraints is rejected (not processed yet)" {
