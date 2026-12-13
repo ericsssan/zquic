@@ -2865,7 +2865,10 @@ pub fn Connection(comptime max_streams: usize) type {
                 self.peer_tp_validated = true;
             }
 
-            if (self.hs_keys == null and !self.tls_state.isInitial()) {
+            // Derive Handshake keys once. After confirmation they were discarded
+            // on purpose; post-handshake CRYPTO (e.g. a NewSessionTicket) must not
+            // bring them (or 0-RTT acceptance) back.
+            if (self.hs_keys == null and !self.handshake_confirmed and !self.tls_state.isInitial()) {
                 // Adopt whatever version TLS negotiated (V1 unchanged, or V2 if version_info matched).
                 self.quic_version = self.tls_state.getQuicVersion();
                 self.hs_keys = self.tls_state.handshakeKeys();

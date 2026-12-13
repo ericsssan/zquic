@@ -1810,6 +1810,8 @@ test "handshake: server sends no HANDSHAKE_DONE before client Finished" {
 
 const PAIR_SERVER_ADDR: SocketAddr = .{ .v4 = .{ .addr = .{ 127, 0, 0, 1 }, .port = 4433 } };
 
+const confirm_ticket_key: [32]u8 = @splat(0x5a);
+
 fn isLongHandshake(b: u8) bool {
     // Long header, type Handshake (v1: bits 0x30 == 0x20).
     return (b & 0x80) != 0 and (b & 0x30) == 0x20;
@@ -1832,7 +1834,7 @@ const ConfirmDriver = struct {
 
     fn init(self: *ConfirmDriver, io: std.Io) !void {
         self.sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 7 });
-        self.server = try Connection(16).accept(.{}, io);
+        self.server = try Connection(16).accept(.{ .ticket_key = &confirm_ticket_key }, io);
         self.server.current_time_ns = self.sim.now_ns;
         self.client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
         self.client.current_time_ns = self.sim.now_ns;
@@ -1923,6 +1925,18 @@ test "pair: client resends Finished when its last Handshake flight is lost" {
     d.server.receive(d.dropped[0..d.dropped_len], CLIENT_ADDR, d.sim.now_ns, 0, io) catch {};
     try std.testing.expectEqual(rx_before, d.server.hot.rx_pn[1]);
     try std.testing.expect(!d.server.pending_ack[1]);
+
+    // Post-handshake CRYPTO (the NewSessionTicket) does not re-derive them.
+    d.server.tick(d.sim.now_ns);
+    const got_ticket = struct {
+        fn f(x: *ConfirmDriver) bool {
+            return x.client.getSessionTicket() != null;
+        }
+    }.f;
+    d.runUntil(io, got_ticket);
+    try std.testing.expect(got_ticket(d));
+    try std.testing.expect(d.client.hs_keys == null);
+    try std.testing.expect(d.server.hs_keys == null);
 }
 
 // RFC 9001 §4.1.2: with HANDSHAKE_DONE lost, an ACK of one of the client's
