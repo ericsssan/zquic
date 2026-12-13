@@ -248,6 +248,7 @@ fn runConnection(
     const timeout_5s: std.Io.Timeout = .{ .duration = .{ .raw = .{ .nanoseconds = 5_000_000_000 }, .clock = .awake } };
     var idle: IdleTracker = .{};
     var zero_waits: usize = 0; // receives whose computed timeout was already <= 0
+    var logged_sock_err = false; // first non-Timeout socket error is logged once
     const loop_start_ns: i64 = @truncate(std.Io.Clock.awake.now(io).nanoseconds);
     // Tracks when downloads first completed so we can cap the NST wait.
     // Some servers (e.g. quiche in HTTP/0.9 mode) never send a NewSessionTicket;
@@ -280,6 +281,11 @@ fn runConnection(
             // Such an error returns at once; back off briefly so a repeating one
             // (e.g. ECONNREFUSED from a dead peer port) cannot spin the loop.
             if (err != error.Timeout) {
+                // Log the first one so a fatal error is not retried silently.
+                if (!logged_sock_err) {
+                    logged_sock_err = true;
+                    std.debug.print("socket receive error (ignored, retrying): {}\n", .{err});
+                }
                 std.Io.sleep(io, .{ .nanoseconds = MIN_WAIT_NS }, .awake) catch {};
             }
             idle.onWaitEnded(@truncate(std.Io.Clock.awake.now(io).nanoseconds), wait_deadline);

@@ -1216,7 +1216,7 @@ pub fn Connection(comptime max_streams: usize) type {
             var total = @min(slot.len, out.len);
             @memcpy(out[0..total], slot.buf[0..total]);
             // Wire-time accounting for the first packet.
-            self.loss.onPacketSent(meta.pn, meta.epoch, meta.size, meta.ack_eliciting, now_ns, meta.queued_ns, meta.frame_info);
+            self.recordSent(meta, now_ns);
             if (meta.ack_eliciting) {
                 self.bytes_queued -|= meta.size;
                 self.pto_deadline_ns = self.loss.ptoDeadline(self.cached_max_ack_delay_ns);
@@ -1235,7 +1235,7 @@ pub fn Connection(comptime max_streams: usize) type {
                     const next_slot = &self.sq[self.sq_head & mask];
                     if (total + next_slot.len > out.len) break;
                     @memcpy(out[total..][0..next_slot.len], next_slot.buf[0..next_slot.len]);
-                    self.loss.onPacketSent(next_meta.pn, next_meta.epoch, next_meta.size, next_meta.ack_eliciting, now_ns, next_meta.queued_ns, next_meta.frame_info);
+                    self.recordSent(next_meta, now_ns);
                     if (next_meta.ack_eliciting) {
                         self.bytes_queued -|= next_meta.size;
                         self.pto_deadline_ns = self.loss.ptoDeadline(self.cached_max_ack_delay_ns);
@@ -1287,6 +1287,17 @@ pub fn Connection(comptime max_streams: usize) type {
                 .idle, .handshake => 0,
                 .established, .closing, .draining, .closed => 2,
             };
+        }
+
+        /// Record a packet leaving the wire in the sent table. Initial/Handshake
+        /// packets still queued when the handshake completed (e.g. the client
+        /// Finished) go out, but their keys are already gone: they can never be
+        /// retransmitted or loss-detected, and completeHandshake already
+        /// discarded the rest of epochs 0/1. Recording them would leave stale
+        /// slots in the table, so skip them once established (#136).
+        fn recordSent(self: *Self, meta: anytype, now_ns: i64) void {
+            if (meta.epoch < 2 and self.firstLossEpoch() >= 2) return;
+            self.loss.onPacketSent(meta.pn, meta.epoch, meta.size, meta.ack_eliciting, now_ns, meta.queued_ns, meta.frame_info);
         }
 
         /// tick() runs neither PTO nor time-threshold loss detection while
