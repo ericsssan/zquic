@@ -879,8 +879,69 @@ test "pair: closing disarms the PTO and loss alarm so nextTimeout does not stay 
     while (client.send(&out, t0) > 0) {}
     client.tick(t0);
     while (client.send(&out, t0) > 0) {}
-    const next = client.nextTimeout() orelse return;
-    try testing.expect(next > t0);
+    // The drain timer is armed while closing, so a deadline must exist.
+    const next = client.nextTimeout();
+    try testing.expect(next != null);
+    try testing.expect(next.? > t0);
+}
+
+test "pair: peer CONNECTION_CLOSE disarms the PTO and loss alarm while draining (#137)" {
+    const io = std.testing.io;
+    const testing = std.testing;
+    var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9208 });
+    var server = try Connection(16).accept(.{}, io);
+    server.current_time_ns = sim.now_ns;
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
+    client.current_time_ns = sim.now_ns;
+    try testing.expect(try sim.runPairHandshake(&client, &server, io));
+
+    const t0 = sim.now_ns;
+    server.current_time_ns = t0;
+    try server.close(0, true, "");
+    var out: [1500]u8 = undefined;
+    const n = server.send(&out, t0);
+    try testing.expect(n > 0);
+
+    client.time_loss_alarm_ns = t0 - 1;
+    client.pto_deadline_ns = t0 - 1;
+    try client.receive(out[0..n], client.peer_addr, t0, 0, io);
+    try testing.expect(client.hot.state == .draining);
+    try testing.expect(client.time_loss_alarm_ns == null);
+    try testing.expect(client.pto_deadline_ns == null);
+    const next = client.nextTimeout();
+    try testing.expect(next != null);
+    try testing.expect(next.? > t0);
+}
+
+test "pair: no Initial/Handshake entries remain in the sent table after the handshake (#136)" {
+    const io = std.testing.io;
+    const testing = std.testing;
+    var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9209 });
+    var server = try Connection(16).accept(.{}, io);
+    server.current_time_ns = sim.now_ns;
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
+    client.current_time_ns = sim.now_ns;
+    try testing.expect(try sim.runPairHandshake(&client, &server, io));
+    var out: [1500]u8 = undefined;
+    while (client.send(&out, sim.now_ns) > 0) {}
+    while (server.send(&out, sim.now_ns) > 0) {}
+    // A Handshake-epoch packet still queued when the handshake completed (as
+    // the client Finished can be) leaves the queue only now.
+    const late: [64]u8 = @splat(0);
+    try client.enqueueSend(&late);
+    client.sq_meta[(client.sq_tail - 1) & (client.sq_meta.len - 1)] = .{
+        .pn = 7,
+        .epoch = 1,
+        .size = late.len,
+        .ack_eliciting = true,
+        .queued_ns = sim.now_ns,
+        .frame_info = .{},
+    };
+    while (client.send(&out, sim.now_ns) > 0) {}
+    for ([_]u8{ 0, 1 }) |e| {
+        try testing.expectEqual(@as(u32, 0), @as(u32, client.loss.sent.valid_per_epoch[e]));
+        try testing.expectEqual(@as(u32, 0), @as(u32, server.loss.sent.valid_per_epoch[e]));
+    }
 }
 
 test "pair: PSK resumption handshake survives 20% reordering" {

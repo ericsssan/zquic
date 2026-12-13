@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- The time-threshold loss alarm is no longer armed from the Initial/Handshake epochs once their keys are discarded, and the PTO and loss alarm are disarmed on entering closing/draining. Either could leave a deadline stuck in the past, so `nextTimeout()` asked for zero-length waits and the caller busy-looped (#133).
+- The time-threshold loss alarm is no longer armed from the Initial/Handshake epochs once their keys are discarded, and the PTO and loss alarm are disarmed on entering closing/draining. Either could leave a deadline stuck in the past, so `nextTimeout()` asked for zero-length waits and the caller busy-looped (#133). Initial/Handshake packets that leave the send queue after the handshake completes (such as a late client Finished) are no longer recorded in the sent table, so no stale entries outlive their keys (#136).
+- tools/client: the first non-timeout socket receive error is logged instead of being retried silently (#137).
+- tools/client: the 1 s wait for a NewSessionTicket after downloads finish now wakes the loop by itself; it relied on a PTO left armed by a stale Handshake entry, so without one a resumption client against a server that sends no ticket (quiche) waited out the idle timeout (#136).
 - tools/client: a receive wait counts as an idle tick only once its deadline is reached (std.Io may return `error.Timeout` early), with a 1 ms minimum wait and a short backoff after a socket error. Before this, early wakeups ended the connection within milliseconds, cutting off the PTO that resends rejected 0-RTT data (#133).
 - tools/client: the interop client exits non-zero when a download is incomplete (no FIN, stream reset, non-200 status, or body length different from content-length), naming the stream and reason; it no longer prints `Client done` and exits 0 on a truncated file (#133).
 - Certificate verification is stricter: certificates with unprocessed critical extensions, and issuers and trust anchors with name constraints, are now rejected; malformed or non-CA issuers are rejected; extendedKeyUsage and pathLenConstraint are enforced along the chain.
