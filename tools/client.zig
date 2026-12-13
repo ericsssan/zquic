@@ -256,7 +256,10 @@ fn runConnection(
     var downloads_done_ns: ?i64 = null;
 
     while (!all_done and !idle.exhausted()) {
-        const conn_timeout = conn.nextTimeout();
+        // While waiting for a NewSessionTicket, wake when the 1 s budget ends:
+        // with nothing in flight the connection may arm no timer at all (#136).
+        const nst_deadline: ?i64 = if (downloads_done_ns) |t| t +| NST_WAIT_NS else null;
+        const conn_timeout = minDeadline(conn.nextTimeout(), nst_deadline);
         const now_pre: i64 = @truncate(std.Io.Clock.awake.now(io).nanoseconds);
         const timeout = if (conn_timeout) |ct| blk: {
             const delta = ct - now_pre;
@@ -395,7 +398,7 @@ fn runConnection(
                     // Cap the wait at 1s so connection 2 can still proceed (full HS).
                     const now_wait: i64 = @truncate(std.Io.Clock.awake.now(io).nanoseconds);
                     if (downloads_done_ns == null) downloads_done_ns = now_wait;
-                    if (now_wait - downloads_done_ns.? >= 1_000_000_000) all_done = true;
+                    if (now_wait - downloads_done_ns.? >= NST_WAIT_NS) all_done = true;
                 }
             }
         }
@@ -891,6 +894,23 @@ fn incompleteReason(d: *const Download, is_h3: bool) ?[]const u8 {
 /// deadline, counts as a whole idle tick: 100 of them pass in well under a
 /// millisecond. With the floor, 100 idle ticks take at least 100 ms.
 const MIN_WAIT_NS: i64 = 1_000_000;
+
+/// How long a resumption/zerortt client waits for a NewSessionTicket after its
+/// downloads finish before going on without one.
+const NST_WAIT_NS: i64 = 1_000_000_000;
+
+fn minDeadline(a: ?i64, b: ?i64) ?i64 {
+    const x = a orelse return b;
+    const y = b orelse return x;
+    return @min(x, y);
+}
+
+test "minDeadline: the NST wait bounds an unarmed connection timer (#136)" {
+    try std.testing.expectEqual(@as(?i64, 5), minDeadline(null, 5));
+    try std.testing.expectEqual(@as(?i64, 5), minDeadline(5, null));
+    try std.testing.expectEqual(@as(?i64, 3), minDeadline(3, 5));
+    try std.testing.expectEqual(@as(?i64, null), minDeadline(null, null));
+}
 
 fn waitNs(delta_ns: i64) i64 {
     return @max(delta_ns, MIN_WAIT_NS);
