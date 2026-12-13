@@ -1803,3 +1803,60 @@ test "handshake: server sends no HANDSHAKE_DONE before client Finished" {
     try testing.expect(server.hot.state == .established);
     try testing.expect(server.handshake_done_pn != null);
 }
+
+// RFC 9001 §4.9.2 (#139): the client keeps Handshake keys until HANDSHAKE_DONE,
+// so a lost Finished flight is resent and the server still completes.
+test "pair: client resends Finished when its last Handshake flight is lost" {
+    const io = std.testing.io;
+    const SERVER_ADDR: SocketAddr = .{ .v4 = .{ .addr = .{ 127, 0, 0, 1 }, .port = 4433 } };
+    var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 7 });
+    var server = try Connection(16).accept(.{}, io);
+    server.current_time_ns = sim.now_ns;
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
+    client.current_time_ns = sim.now_ns;
+
+    var dropped: usize = 0;
+    var out: [1500]u8 = undefined;
+    var ticks: usize = 0;
+    while (ticks < 10000) : (ticks += 1) {
+        // Client → wire, dropping its first Handshake flight after it is established.
+        const client_drained_established = client.hot.state == .established;
+        while (true) {
+            const n = client.send(&out, sim.now_ns);
+            if (n == 0) break;
+            // Long header, type Handshake (v1: bits 0x30 == 0x20).
+            const is_hs = (out[0] & 0x80) != 0 and (out[0] & 0x30) == 0x20;
+            if (client_drained_established and is_hs and dropped == 0 and !server.handshake_confirmed) {
+                dropped += 1;
+                continue;
+            }
+            sim.send(out[0..n], .c2s);
+        }
+        sim.drainEndpointSend(&server, .s2c);
+        if (dropped > 0 and server.handshake_confirmed and client.handshake_confirmed) break;
+
+        const nt = sim.nextDeliveryTime();
+        const ct = client.nextTimeout();
+        const st = server.nextTimeout();
+        var next: ?i64 = nt;
+        inline for (.{ ct, st }) |t| {
+            if (t) |v| next = if (next) |cur| @min(cur, v) else v;
+        }
+        const next_time = next orelse break;
+        if (next_time > sim.now_ns + 10_000_000_000) break;
+        sim.advanceTo(next_time);
+        if (ct) |t| if (sim.now_ns >= t) client.tick(sim.now_ns);
+        if (st) |t| if (sim.now_ns >= t) server.tick(sim.now_ns);
+        while (sim.deliver()) |pkt| switch (pkt.dir) {
+            .c2s => server.receive(pkt.data, CLIENT_ADDR, sim.now_ns, 0, io) catch {},
+            .s2c => client.receive(pkt.data, SERVER_ADDR, sim.now_ns, 0, io) catch {},
+        };
+    }
+
+    try std.testing.expectEqual(@as(usize, 1), dropped);
+    try std.testing.expect(server.hot.state == .established);
+    try std.testing.expect(server.handshake_confirmed);
+    try std.testing.expect(client.handshake_confirmed);
+    // Confirmation discarded the client's Handshake recovery state.
+    try std.testing.expectEqual(@as(u8, 0), client.crypto_pending_retx_count);
+}
