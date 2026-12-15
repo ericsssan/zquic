@@ -131,6 +131,9 @@ pub const TlsClient = struct {
     /// Current time in nanoseconds (set by the connection layer before
     /// processCrypto); stamps received tickets and computes their age.
     current_time_ns: i64 = 0,
+    /// Offer early_data when resuming with a ticket. Off gives a 1-RTT
+    /// resumption.
+    offer_early_data: bool = true,
     /// True when a valid session ticket is stored and can be used for PSK.
     has_ticket: bool = false,
     /// Server name and verification status bound to the stored ticket (see
@@ -423,10 +426,12 @@ pub const TlsClient = struct {
             pos += 1;
 
             // early_data (0x002a): signal willingness for 0-RTT
-            std.mem.writeInt(u16, out[pos..][0..2], 0x002a, .big);
-            pos += 2;
-            std.mem.writeInt(u16, out[pos..][0..2], 0, .big); // empty ext
-            pos += 2;
+            if (self.offer_early_data) {
+                std.mem.writeInt(u16, out[pos..][0..2], 0x002a, .big);
+                pos += 2;
+                std.mem.writeInt(u16, out[pos..][0..2], 0, .big); // empty ext
+                pos += 2;
+            }
 
             // pre_shared_key (0x0029) — MUST be last
             std.mem.writeInt(u16, out[pos..][0..2], 0x0029, .big);
@@ -505,7 +510,7 @@ pub const TlsClient = struct {
         // Derive 0-RTT keys if offering a PSK ticket (RFC 8446 §7.1).
         // client_early_traffic_secret = Derive-Secret(early_secret, "c e traffic", H(CH))
         // Must happen AFTER transcript includes ClientHello.
-        if (self.offer_ticket and self.has_ticket) {
+        if (self.offer_ticket and self.has_ticket and self.offer_early_data) {
             const zero32 = @as([32]u8, @splat(0));
             const early_secret = HkdfSha256.extract(&zero32, &self.ticket_psk);
             var ch_hash: [32]u8 = undefined;
@@ -2051,4 +2056,37 @@ test "tls #87: replay cache is bounded and declines when full" {
     const later = t + 2 * tls.TICKET_AGE_WINDOW_MS * std.time.ns_per_ms;
     try std.testing.expect(cache.insert("c", later));
     try std.testing.expect(cache.insert("a", later));
+}
+
+test "tls #87: a 1-RTT resumption does not use up the ticket's 0-RTT" {
+    const io = std.testing.io;
+    const t0: i64 = 1_000_000_000;
+    const ticket = try issueReplayTicket(io, t0);
+    var entries: [4]tls.ReplayCache.Entry = undefined;
+    var cache = tls.ReplayCache.init(&entries);
+    var buf: [1024]u8 = undefined;
+    const now = t0 + std.time.ns_per_s;
+    var c = TlsClient.init(io);
+    c.verify_peer = false;
+    c.current_time_ns = now;
+    c.setTicket(ticket);
+    c.offer_early_data = false;
+    var n = c.buildClientHello(&buf);
+    var r = try serverSees(io, buf[0..n], now, &cache);
+    try std.testing.expect(r.psk and !r.early);
+    n = resumeHello(io, ticket, now + std.time.ns_per_s, &buf);
+    r = try serverSees(io, buf[0..n], now + std.time.ns_per_s, &cache);
+    try std.testing.expect(r.psk and r.early);
+}
+
+test "tls #87: ticket age de-obfuscates across u32 wrap" {
+    const t0: i64 = 1_000_000_000;
+    // age_add near the top of u32: age_ms + age_add wraps.
+    const age_add: u32 = 0xFFFFFFF0;
+    const claimed = t0 + 5 * std.time.ns_per_s;
+    const age_ms: u32 = 5_000;
+    const obf = age_ms +% age_add;
+    try std.testing.expect(obf < age_add);
+    try std.testing.expect(tls.ticketAgeFresh(obf, age_add, claimed - t0));
+    try std.testing.expect(!tls.ticketAgeFresh(obf, age_add, claimed - t0 + (tls.TICKET_AGE_WINDOW_MS + 1) * std.time.ns_per_ms));
 }

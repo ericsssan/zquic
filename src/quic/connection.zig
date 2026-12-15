@@ -274,7 +274,11 @@ pub const Config = struct {
     ticket_key: ?*const [32]u8 = null,
     /// Single-use store for 0-RTT tickets (RFC 8446 §8.1), shared by every
     /// server connection using the same ticket_key. When null, replay of
-    /// 0-RTT is limited only by the ticket-age window.
+    /// 0-RTT is limited only by the 10 s ticket-age window; set it if 0-RTT
+    /// requests are not idempotent. Size it at about peak 0-RTT attempts per
+    /// second × 20; when full it declines all 0-RTT. It is not thread-safe and
+    /// is per process: servers sharing a ticket_key behind a load balancer need
+    /// a shared store or session affinity. See tls.ReplayCache.
     replay_cache: ?*tls.ReplayCache = null,
     /// 32-byte key for deterministic stateless reset token derivation via
     /// HMAC-SHA256(key, cid)[:16] (RFC 9000 §10.3.1). When null, tokens are

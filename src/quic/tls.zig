@@ -596,7 +596,10 @@ pub const TlsServer = struct {
                         self.early_secret = psk_early_secret;
                         // Anti-replay (RFC 8446 §8): a stale or reused ticket
                         // still resumes, but only as a 1-RTT PSK handshake.
-                        early_data_ok = ticketAgeFresh(ch.psk_obfuscated_age, ticket_data.age_add, age_ns) and
+                        // The cache is consulted only when 0-RTT is offered, so a
+                        // 1-RTT resumption does not use up the ticket's 0-RTT.
+                        early_data_ok = ch.has_early_data and
+                            ticketAgeFresh(ch.psk_obfuscated_age, ticket_data.age_add, age_ns) and
                             (self.replay_cache == null or
                                 self.replay_cache.?.insert(ch.psk_identity[0..ch.psk_identity_len], self.current_time_ns));
                     }
@@ -1538,7 +1541,7 @@ pub const TICKET_AGE_WINDOW_MS: i64 = 10_000;
 /// RFC 8446 §8.3: the client's ticket age (obfuscated_ticket_age minus
 /// ticket_age_add, in ms) must be within TICKET_AGE_WINDOW_MS of the age the
 /// server measures from the ticket's issue time.
-fn ticketAgeFresh(obfuscated_age: u32, age_add: u32, server_age_ns: i64) bool {
+pub fn ticketAgeFresh(obfuscated_age: u32, age_add: u32, server_age_ns: i64) bool {
     const client_age_ms: i64 = obfuscated_age -% age_add;
     const server_age_ms = @divTrunc(server_age_ns, std.time.ns_per_ms);
     return @abs(client_age_ms - server_age_ms) <= TICKET_AGE_WINDOW_MS;
@@ -1548,8 +1551,17 @@ fn ticketAgeFresh(obfuscated_age: u32, age_add: u32, server_age_ns: i64) bool {
 /// early data is accepted at most once. An entry only needs to outlive the
 /// span in which a replayed ClientHello could still pass the freshness check
 /// (2 × TICKET_AGE_WINDOW_MS), so expired entries are reused. When every slot
-/// is live, 0-RTT is declined rather than forgetting a ticket. Not thread-safe:
-/// connections sharing one cache must be driven from a single thread.
+/// is live, 0-RTT is declined rather than forgetting a ticket.
+///
+/// Sizing: each 0-RTT attempt holds a slot for 2 × TICKET_AGE_WINDOW_MS
+/// (20 s), so give it about peak 0-RTT attempts per second × 20 entries. A
+/// full cache declines all 0-RTT (connections still resume over 1-RTT) until
+/// slots expire.
+///
+/// Not thread-safe: connections sharing one cache must be driven from a single
+/// thread. The cache is per process, so servers that share a ticket_key behind
+/// a load balancer need a shared store or session affinity, or a ticket's
+/// 0-RTT can be accepted once per server.
 pub const ReplayCache = struct {
     pub const Entry = struct {
         key: [16]u8 = @splat(0),
@@ -1608,7 +1620,7 @@ pub fn decryptTicket(ticket_key: *const [32]u8, ticket: []const u8) ?TicketData 
         ticket_key[0..16].*,
     ) catch return null;
 
-    // Parse plaintext: PSK(32) || cipher(2) || alpn_len(1) || alpn(N) || timestamp(8)
+    // Parse plaintext: PSK(32) || cipher(2) || alpn_len(1) || alpn(N) || timestamp(8) || age_add(4)
     // ct_len >= TICKET_PLAINTEXT_MIN guaranteed by the initial ticket.len check
     var td: TicketData = .{
         .psk = plaintext[0..32].*,

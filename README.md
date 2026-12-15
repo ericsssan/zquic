@@ -6,7 +6,10 @@ A QUIC protocol library for Zig. Sans-I/O — you own the socket; the library ow
 
 - QUIC v1 (RFC 9000) and v2 (RFC 9369)
 - TLS 1.3 client and server handshake with AES-128-GCM and ChaCha20-Poly1305 (RFC 9001)
-- Session resumption and 0-RTT
+- Session resumption and 0-RTT. Replay protection for 0-RTT is opt-in: set
+  `Config.replay_cache` to a `tls.ReplayCache` to accept each ticket's 0-RTT
+  once. Without it, only the 10 s ticket-age window limits replay, so enable it
+  if your 0-RTT requests are not idempotent.
 - Loss recovery, RTT estimation, PTO (RFC 9002)
 - CUBIC and BBR v3 congestion control (RFC 9438)
 - Stream multiplexing and flow control
