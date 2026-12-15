@@ -272,6 +272,10 @@ pub const Config = struct {
     /// 32-byte key for session ticket encryption (enables resumption/0-RTT).
     /// When null, session tickets are not issued.
     ticket_key: ?*const [32]u8 = null,
+    /// Single-use store for 0-RTT tickets (RFC 8446 §8.1), shared by every
+    /// server connection using the same ticket_key. When null, replay of
+    /// 0-RTT is limited only by the ticket-age window.
+    replay_cache: ?*tls.ReplayCache = null,
     /// 32-byte key for deterministic stateless reset token derivation via
     /// HMAC-SHA256(key, cid)[:16] (RFC 9000 §10.3.1). When null, tokens are
     /// random (per-connection, no stateless reset after state loss).
@@ -674,6 +678,7 @@ pub fn Connection(comptime max_streams: usize) type {
             tls_server.server_configured_version = config.initial_quic_version;
             tls_server.preferred_cipher = config.preferred_cipher;
             tls_server.ticket_key = config.ticket_key;
+            tls_server.replay_cache = config.replay_cache;
             if (config.alpn.len > 0) {
                 const n = @min(config.alpn.len, 32);
                 @memcpy(tls_server.required_alpn[0..n], config.alpn[0..n]);
@@ -907,14 +912,16 @@ pub fn Connection(comptime max_streams: usize) type {
             }
             tls_client.our_transport_params = our_params;
 
-            // Build ClientHello via processCrypto (data is ignored in idle state).
-            var ch_buf: [32768]u8 = undefined;
-            const ch_len = try tls_client.processCrypto(&.{}, &ch_buf, io);
-
             // Snapshot real time so idle/PTO timers start from the correct epoch.
             // Without this, reserveSendSlot sets idle_deadline_ns = 0 + 30s (1970),
             // which fires immediately when the caller later assigns the real time.
+            // The ClientHello also uses it for the PSK's obfuscated_ticket_age.
             const now_ns: i64 = @truncate(std.Io.Clock.awake.now(io).nanoseconds);
+            tls_client.current_time_ns = now_ns;
+
+            // Build ClientHello via processCrypto (data is ignored in idle state).
+            var ch_buf: [32768]u8 = undefined;
+            const ch_len = try tls_client.processCrypto(&.{}, &ch_buf, io);
 
             self.* = Self{
                 .hot = .{
@@ -2844,6 +2851,7 @@ pub fn Connection(comptime max_streams: usize) type {
                     // The TLS client defaults to V1; for V2 handshakes we must set it
                     // before processCrypto derives handshake keys from ServerHello.
                     c.quic_version = self.quic_version;
+                    c.current_time_ns = self.current_time_ns;
                 },
             }
 
@@ -4603,6 +4611,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 .client => |*c| fresh_tls.carryConfig(c),
                 else => return,
             }
+            fresh_tls.current_time_ns = self.current_time_ns;
             self.tls_state = .{ .client = fresh_tls };
 
             var ch_buf: [32768]u8 = undefined;
@@ -4686,6 +4695,7 @@ pub fn Connection(comptime max_streams: usize) type {
             @memcpy(isci[0..our_scid.len], our_scid);
             fresh_tls.our_transport_params.initial_source_connection_id = isci;
             fresh_tls.our_transport_params.initial_source_connection_id_len = @intCast(our_scid.len);
+            fresh_tls.current_time_ns = self.current_time_ns;
             self.tls_state = .{ .client = fresh_tls };
 
             // Re-build and queue a new ClientHello.

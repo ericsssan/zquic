@@ -301,6 +301,10 @@ pub const TlsServer = struct {
     accept_early_data: bool = false,
     ticket_key: ?*const [32]u8 = null,
     ticket_nonce_counter: u8 = 0,
+    /// Optional single-use store for 0-RTT (RFC 8446 §8.1). Shared by every
+    /// connection that uses the same ticket_key. When null, only the
+    /// ticket-age freshness check (RFC 8446 §8.3) limits replay.
+    replay_cache: ?*ReplayCache = null,
     /// Current time in nanoseconds (set by connection layer before processCrypto).
     current_time_ns: i64 = 0,
 
@@ -556,6 +560,7 @@ pub const TlsServer = struct {
 
         // PSK validation (RFC 8446 §4.2.11): before ECDH, check if client offered a valid PSK.
         var psk_for_schedule: ?[32]u8 = null;
+        var early_data_ok = false;
         if (ch.has_psk and ch.has_psk_dhe_ke and self.ticket_key != null) {
             if (decryptTicket(self.ticket_key.?, ch.psk_identity[0..ch.psk_identity_len])) |ticket_data| {
                 const cipher_ok = ticket_data.cipher == self.negotiated_cipher;
@@ -589,6 +594,11 @@ pub const TlsServer = struct {
                         self.is_psk_handshake = true;
                         psk_for_schedule = ticket_data.psk;
                         self.early_secret = psk_early_secret;
+                        // Anti-replay (RFC 8446 §8): a stale or reused ticket
+                        // still resumes, but only as a 1-RTT PSK handshake.
+                        early_data_ok = ticketAgeFresh(ch.psk_obfuscated_age, ticket_data.age_add, age_ns) and
+                            (self.replay_cache == null or
+                                self.replay_cache.?.insert(ch.psk_identity[0..ch.psk_identity_len], self.current_time_ns));
                     }
                 }
             }
@@ -609,7 +619,7 @@ pub const TlsServer = struct {
 
         // Derive client_early_traffic_secret BEFORE hashing SH into transcript.
         // At this point, self.transcript = H(CH) only (RFC 8446 §7.1).
-        if (self.is_psk_handshake and ch.has_early_data) {
+        if (self.is_psk_handshake and ch.has_early_data and early_data_ok) {
             var ch_transcript = self.transcript;
             var ch_hash: [32]u8 = undefined;
             ch_transcript.final(&ch_hash);
@@ -989,7 +999,7 @@ pub const TlsServer = struct {
         var psk: [32]u8 = undefined;
         crypto.hkdfExpandLabel(&psk, self.resumption_master_secret, "resumption", &[_]u8{nonce_val});
 
-        // Build ticket plaintext: PSK(32) || cipher(2) || alpn_len(1) || alpn(N) || timestamp(8)
+        // Build ticket plaintext: PSK(32) || cipher(2) || alpn_len(1) || alpn(N) || timestamp(8) || age_add(4)
         var pt: [TICKET_PLAINTEXT_MAX]u8 = undefined;
         @memcpy(pt[0..32], &psk);
         std.mem.writeInt(u16, pt[32..34], @backingInt(self.negotiated_cipher), .big);
@@ -1000,12 +1010,15 @@ pub const TlsServer = struct {
         const ts_off: usize = 35 + @as(usize, self.negotiated_alpn_len);
         const now: u64 = @bitCast(self.current_time_ns);
         std.mem.writeInt(u64, pt[ts_off..][0..8], now, .big);
-        const pt_len = ts_off + 8;
 
         // Derive enc_nonce and age_add deterministically from key material
         // (no io.random needed — avoids needing std.Io in tick()).
         var derived_random: [32]u8 = undefined;
         crypto.hkdfExpandLabel(&derived_random, self.resumption_master_secret, "tkt rand", &[_]u8{nonce_val});
+        // age_add goes into the ticket so the server can de-obfuscate the
+        // client's ticket age on resumption (RFC 8446 §4.2.11.1).
+        @memcpy(pt[ts_off + 8 ..][0..4], derived_random[12..16]);
+        const pt_len = ts_off + 12;
         var enc_nonce: [12]u8 = undefined;
         @memcpy(&enc_nonce, derived_random[0..12]);
 
@@ -1511,15 +1524,73 @@ const TicketData = struct {
     alpn: [32]u8,
     alpn_len: u8,
     timestamp: i64,
+    age_add: u32,
 };
 
-/// Ticket plaintext layout: PSK(32) || cipher(2) || alpn_len(1) || alpn(N) || timestamp(8)
-const TICKET_PLAINTEXT_MAX = 32 + 2 + 1 + 32 + 8; // 75 bytes max
+/// Ticket plaintext layout: PSK(32) || cipher(2) || alpn_len(1) || alpn(N) || timestamp(8) || age_add(4)
+const TICKET_PLAINTEXT_MIN = 32 + 2 + 1 + 8 + 4;
+const TICKET_PLAINTEXT_MAX = TICKET_PLAINTEXT_MIN + 32; // 79 bytes max
+
+/// How far the client's reported ticket age may differ from the server's
+/// view before 0-RTT is declined (RFC 8446 §8.3).
+pub const TICKET_AGE_WINDOW_MS: i64 = 10_000;
+
+/// RFC 8446 §8.3: the client's ticket age (obfuscated_ticket_age minus
+/// ticket_age_add, in ms) must be within TICKET_AGE_WINDOW_MS of the age the
+/// server measures from the ticket's issue time.
+fn ticketAgeFresh(obfuscated_age: u32, age_add: u32, server_age_ns: i64) bool {
+    const client_age_ms: i64 = obfuscated_age -% age_add;
+    const server_age_ms = @divTrunc(server_age_ns, std.time.ns_per_ms);
+    return @abs(client_age_ms - server_age_ms) <= TICKET_AGE_WINDOW_MS;
+}
+
+/// Bounded single-use store for 0-RTT tickets (RFC 8446 §8.1). Each ticket's
+/// early data is accepted at most once. An entry only needs to outlive the
+/// span in which a replayed ClientHello could still pass the freshness check
+/// (2 × TICKET_AGE_WINDOW_MS), so expired entries are reused. When every slot
+/// is live, 0-RTT is declined rather than forgetting a ticket. Not thread-safe:
+/// connections sharing one cache must be driven from a single thread.
+pub const ReplayCache = struct {
+    pub const Entry = struct {
+        key: [16]u8 = @splat(0),
+        inserted_ns: i64 = 0,
+        used: bool = false,
+    };
+    const lifetime_ns: i64 = 2 * TICKET_AGE_WINDOW_MS * std.time.ns_per_ms;
+
+    entries: []Entry,
+
+    /// `entries` is caller-owned storage; its length is the capacity.
+    pub fn init(entries: []Entry) ReplayCache {
+        @memset(entries, .{});
+        return .{ .entries = entries };
+    }
+
+    /// Records `ticket` and returns true if its 0-RTT may be accepted: false
+    /// if the ticket was already seen within the window or the cache is full.
+    pub fn insert(self: *ReplayCache, ticket: []const u8, now_ns: i64) bool {
+        var digest: [32]u8 = undefined;
+        Sha256.hash(ticket, &digest, .{});
+        const key = digest[0..16].*;
+        var free: ?*Entry = null;
+        for (self.entries) |*e| {
+            const live = e.used and now_ns -| e.inserted_ns < lifetime_ns;
+            if (!live) {
+                if (free == null) free = e;
+                continue;
+            }
+            if (std.mem.eql(u8, &e.key, &key)) return false;
+        }
+        const slot = free orelse return false;
+        slot.* = .{ .key = key, .inserted_ns = now_ns, .used = true };
+        return true;
+    }
+};
 
 /// Decrypt a session ticket. Returns null if invalid.
 /// Ticket wire format: nonce(12) || ciphertext || tag(16)
 pub fn decryptTicket(ticket_key: *const [32]u8, ticket: []const u8) ?TicketData {
-    if (ticket.len < 12 + 43 + 16) return null; // min: nonce(12) + min_plaintext(43) + tag(16)
+    if (ticket.len < 12 + TICKET_PLAINTEXT_MIN + 16) return null; // nonce(12) + min plaintext + tag(16)
     const nonce = ticket[0..12];
     const ct_and_tag = ticket[12..];
     const ct_len = ct_and_tag.len - 16;
@@ -1538,13 +1609,14 @@ pub fn decryptTicket(ticket_key: *const [32]u8, ticket: []const u8) ?TicketData 
     ) catch return null;
 
     // Parse plaintext: PSK(32) || cipher(2) || alpn_len(1) || alpn(N) || timestamp(8)
-    // ct_len >= 43 guaranteed by the initial ticket.len check
+    // ct_len >= TICKET_PLAINTEXT_MIN guaranteed by the initial ticket.len check
     var td: TicketData = .{
         .psk = plaintext[0..32].*,
         .cipher = undefined,
         .alpn = @as([32]u8, @splat(0)),
         .alpn_len = 0,
         .timestamp = 0,
+        .age_add = 0,
     };
     const cipher_val = std.mem.readInt(u16, plaintext[32..34], .big);
     td.cipher = switch (cipher_val) {
@@ -1554,12 +1626,13 @@ pub fn decryptTicket(ticket_key: *const [32]u8, ticket: []const u8) ?TicketData 
     };
     td.alpn_len = plaintext[34];
     if (td.alpn_len > 32) return null;
-    if (ct_len < 35 + @as(usize, td.alpn_len) + 8) return null;
+    if (ct_len < 35 + @as(usize, td.alpn_len) + 12) return null;
     if (td.alpn_len > 0) {
         @memcpy(td.alpn[0..td.alpn_len], plaintext[35..][0..td.alpn_len]);
     }
     const ts_off = 35 + @as(usize, td.alpn_len);
     td.timestamp = @bitCast(std.mem.readInt(u64, plaintext[ts_off..][0..8], .big));
+    td.age_add = std.mem.readInt(u32, plaintext[ts_off + 8 ..][0..4], .big);
     return td;
 }
 
