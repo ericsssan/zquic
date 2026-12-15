@@ -128,6 +128,12 @@ pub const TlsClient = struct {
     ticket_age_add: u32 = 0,
     /// Timestamp (ns) when ticket was received — used to compute ticket age.
     ticket_received_ns: i64 = 0,
+    /// Current time in nanoseconds (set by the connection layer before
+    /// processCrypto); stamps received tickets and computes their age.
+    current_time_ns: i64 = 0,
+    /// Offer early_data when resuming with a ticket. Off gives a 1-RTT
+    /// resumption.
+    offer_early_data: bool = true,
     /// True when a valid session ticket is stored and can be used for PSK.
     has_ticket: bool = false,
     /// Server name and verification status bound to the stored ticket (see
@@ -420,10 +426,12 @@ pub const TlsClient = struct {
             pos += 1;
 
             // early_data (0x002a): signal willingness for 0-RTT
-            std.mem.writeInt(u16, out[pos..][0..2], 0x002a, .big);
-            pos += 2;
-            std.mem.writeInt(u16, out[pos..][0..2], 0, .big); // empty ext
-            pos += 2;
+            if (self.offer_early_data) {
+                std.mem.writeInt(u16, out[pos..][0..2], 0x002a, .big);
+                pos += 2;
+                std.mem.writeInt(u16, out[pos..][0..2], 0, .big); // empty ext
+                pos += 2;
+            }
 
             // pre_shared_key (0x0029) — MUST be last
             std.mem.writeInt(u16, out[pos..][0..2], 0x0029, .big);
@@ -439,8 +447,10 @@ pub const TlsClient = struct {
             pos += 2;
             @memcpy(out[pos..][0..self.ticket_identity_len], self.ticket_identity[0..self.ticket_identity_len]);
             pos += self.ticket_identity_len;
-            // obfuscated_ticket_age: ticket_age_ms + ticket_age_add
-            std.mem.writeInt(u32, out[pos..][0..4], self.ticket_age_add, .big);
+            // obfuscated_ticket_age: ticket_age_ms + ticket_age_add (RFC 8446 §4.2.11.1)
+            const age_ns = @max(self.current_time_ns - self.ticket_received_ns, 0);
+            const age_ms: u32 = @truncate(@as(u64, @intCast(@divTrunc(age_ns, std.time.ns_per_ms))));
+            std.mem.writeInt(u32, out[pos..][0..4], age_ms +% self.ticket_age_add, .big);
             pos += 4;
 
             // binders list: len(2) + [binder_len(1) + binder(32)]
@@ -500,7 +510,7 @@ pub const TlsClient = struct {
         // Derive 0-RTT keys if offering a PSK ticket (RFC 8446 §7.1).
         // client_early_traffic_secret = Derive-Secret(early_secret, "c e traffic", H(CH))
         // Must happen AFTER transcript includes ClientHello.
-        if (self.offer_ticket and self.has_ticket) {
+        if (self.offer_ticket and self.has_ticket and self.offer_early_data) {
             const zero32 = @as([32]u8, @splat(0));
             const early_secret = HkdfSha256.extract(&zero32, &self.ticket_psk);
             var ch_hash: [32]u8 = undefined;
@@ -1012,6 +1022,7 @@ pub const TlsClient = struct {
 
         // ticket_age_add (4 bytes)
         self.ticket_age_add = std.mem.readInt(u32, body[p..][0..4], .big);
+        self.ticket_received_ns = self.current_time_ns;
         p += 4;
 
         // ticket_nonce (variable length)
@@ -1082,6 +1093,7 @@ pub const TlsClient = struct {
         self.ticket_identity_len = ticket.identity_len;
         self.ticket_psk = ticket.psk;
         self.ticket_age_add = ticket.age_add;
+        self.ticket_received_ns = ticket.received_ns;
         self.negotiated_cipher = ticket.cipher;
         self.ticket_server_name = ticket.server_name;
         self.ticket_server_name_len = ticket.server_name_len;
@@ -1910,4 +1922,171 @@ test "tls_client #86: CertificateVerify scheme must match the leaf key type" {
         std.mem.writeInt(u16, cv[2..4], 64, .big);
         try std.testing.expectError(error.CertVerifyFailed, f.client.verifyCertVerify(&cv));
     }
+}
+
+// ---------------------------------------------------------------------------
+// 0-RTT anti-replay (#87, RFC 8446 §8)
+// ---------------------------------------------------------------------------
+
+const replay_ticket_key = @as([32]u8, @splat(0x5a));
+
+/// Full handshake with the server clock at `issued_ns`; the client receives
+/// the NewSessionTicket at the same instant.
+fn issueReplayTicket(io: std.Io, issued_ns: i64) !SessionTicket {
+    var c = TlsClient.init(io);
+    c.verify_peer = false;
+    c.current_time_ns = issued_ns;
+    var ch_buf: [1024]u8 = undefined;
+    const ch_len = c.buildClientHello(&ch_buf);
+    var s = try tls.TlsServer.init(io);
+    s.ticket_key = &replay_ticket_key;
+    s.current_time_ns = issued_ns;
+    var out: [8192]u8 = undefined;
+    const n = try s.processCrypto(ch_buf[0..ch_len], &out, io);
+    const sh_len = 4 + readU24(out[1..4]);
+    try c.processServerHello(out[0..sh_len]);
+    _ = try c.processHandshakeMessages(out[sh_len..n]);
+    var fin_buf: [36]u8 = undefined;
+    _ = c.buildClientFinished(&fin_buf);
+    var scratch: [8192]u8 = undefined;
+    _ = try s.processCrypto(&fin_buf, &scratch, io);
+    var nst: [512]u8 = undefined;
+    const nst_len = s.buildNewSessionTicket(&nst);
+    c.processPostHandshake(nst[0..nst_len]);
+    return c.getTicket() orelse error.NoTicket;
+}
+
+/// Build a resumption ClientHello with the client clock at `client_ns`.
+fn resumeHello(io: std.Io, ticket: SessionTicket, client_ns: i64, buf: []u8) usize {
+    var c = TlsClient.init(io);
+    c.verify_peer = false;
+    c.current_time_ns = client_ns;
+    c.setTicket(ticket);
+    return c.buildClientHello(buf);
+}
+
+const ResumeResult = struct { psk: bool, early: bool };
+
+/// Feed `ch` to a fresh server with its clock at `server_ns`.
+fn serverSees(io: std.Io, ch: []const u8, server_ns: i64, cache: ?*tls.ReplayCache) !ResumeResult {
+    var s = try tls.TlsServer.init(io);
+    s.ticket_key = &replay_ticket_key;
+    s.current_time_ns = server_ns;
+    s.replay_cache = cache;
+    var out: [8192]u8 = undefined;
+    _ = try s.processCrypto(ch, &out, io);
+    return .{ .psk = s.is_psk_handshake, .early = s.accept_early_data };
+}
+
+test "tls #87: obfuscated_ticket_age carries the ticket's age" {
+    const io = std.testing.io;
+    const ticket = try issueReplayTicket(io, 1_000_000_000);
+    var c = TlsClient.init(io);
+    c.verify_peer = false;
+    c.current_time_ns = 1_000_000_000 + 3_500 * std.time.ns_per_ms;
+    c.setTicket(ticket);
+    var buf: [1024]u8 = undefined;
+    const n = c.buildClientHello(&buf);
+    const ch = try tls.parseClientHello(buf[0..n]);
+    try std.testing.expectEqual(@as(u32, 3_500), ch.psk_obfuscated_age -% ticket.age_add);
+}
+
+test "tls #87: a fresh ticket's 0-RTT is accepted" {
+    const io = std.testing.io;
+    const t0: i64 = 1_000_000_000;
+    const ticket = try issueReplayTicket(io, t0);
+    var buf: [1024]u8 = undefined;
+    // An hour later, client and server agree on the age.
+    const later = t0 + 3600 * std.time.ns_per_s;
+    const n = resumeHello(io, ticket, later, &buf);
+    const r = try serverSees(io, buf[0..n], later + 50 * std.time.ns_per_ms, null);
+    try std.testing.expect(r.psk and r.early);
+}
+
+test "tls #87: a stale or skewed ticket age declines 0-RTT but still resumes" {
+    const io = std.testing.io;
+    const t0: i64 = 1_000_000_000;
+    const ticket = try issueReplayTicket(io, t0);
+    var buf: [1024]u8 = undefined;
+    const claimed = t0 + 20 * std.time.ns_per_s;
+    const n = resumeHello(io, ticket, claimed, &buf);
+    const ch = buf[0..n];
+    const win = tls.TICKET_AGE_WINDOW_MS * std.time.ns_per_ms;
+    // Server sees the ClientHello later than the client claims (a delayed replay).
+    var r = try serverSees(io, ch, claimed + win + std.time.ns_per_ms, null);
+    try std.testing.expect(r.psk and !r.early);
+    // Client claims an age older than the server measures.
+    r = try serverSees(io, ch, claimed - win - std.time.ns_per_ms, null);
+    try std.testing.expect(r.psk and !r.early);
+    // Just inside the window is still accepted.
+    r = try serverSees(io, ch, claimed + win, null);
+    try std.testing.expect(r.psk and r.early);
+}
+
+test "tls #87: a replayed ticket declines 0-RTT the second time" {
+    const io = std.testing.io;
+    const t0: i64 = 1_000_000_000;
+    const ticket = try issueReplayTicket(io, t0);
+    var entries: [4]tls.ReplayCache.Entry = undefined;
+    var cache = tls.ReplayCache.init(&entries);
+    var buf: [1024]u8 = undefined;
+    const n = resumeHello(io, ticket, t0 + std.time.ns_per_s, &buf);
+    const now = t0 + std.time.ns_per_s;
+    var r = try serverSees(io, buf[0..n], now, &cache);
+    try std.testing.expect(r.psk and r.early);
+    // Same ClientHello replayed: falls back to 1-RTT.
+    r = try serverSees(io, buf[0..n], now + std.time.ns_per_ms, &cache);
+    try std.testing.expect(r.psk and !r.early);
+    // A new ClientHello with the same ticket is also refused 0-RTT.
+    const n2 = resumeHello(io, ticket, now + 2 * std.time.ns_per_s, &buf);
+    r = try serverSees(io, buf[0..n2], now + 2 * std.time.ns_per_s, &cache);
+    try std.testing.expect(r.psk and !r.early);
+}
+
+test "tls #87: replay cache is bounded and declines when full" {
+    var entries: [2]tls.ReplayCache.Entry = undefined;
+    var cache = tls.ReplayCache.init(&entries);
+    const t: i64 = 5 * std.time.ns_per_s;
+    try std.testing.expect(cache.insert("a", t));
+    try std.testing.expect(cache.insert("b", t));
+    try std.testing.expect(!cache.insert("a", t));
+    // Full of live entries: decline rather than forget a ticket.
+    try std.testing.expect(!cache.insert("c", t));
+    // Once entries outlive the replay window their slots are reused.
+    const later = t + 2 * tls.TICKET_AGE_WINDOW_MS * std.time.ns_per_ms;
+    try std.testing.expect(cache.insert("c", later));
+    try std.testing.expect(cache.insert("a", later));
+}
+
+test "tls #87: a 1-RTT resumption does not use up the ticket's 0-RTT" {
+    const io = std.testing.io;
+    const t0: i64 = 1_000_000_000;
+    const ticket = try issueReplayTicket(io, t0);
+    var entries: [4]tls.ReplayCache.Entry = undefined;
+    var cache = tls.ReplayCache.init(&entries);
+    var buf: [1024]u8 = undefined;
+    const now = t0 + std.time.ns_per_s;
+    var c = TlsClient.init(io);
+    c.verify_peer = false;
+    c.current_time_ns = now;
+    c.setTicket(ticket);
+    c.offer_early_data = false;
+    var n = c.buildClientHello(&buf);
+    var r = try serverSees(io, buf[0..n], now, &cache);
+    try std.testing.expect(r.psk and !r.early);
+    n = resumeHello(io, ticket, now + std.time.ns_per_s, &buf);
+    r = try serverSees(io, buf[0..n], now + std.time.ns_per_s, &cache);
+    try std.testing.expect(r.psk and r.early);
+}
+
+test "tls #87: ticket age de-obfuscates across u32 wrap" {
+    const t0: i64 = 1_000_000_000;
+    // age_add near the top of u32: age_ms + age_add wraps.
+    const age_add: u32 = 0xFFFFFFF0;
+    const claimed = t0 + 5 * std.time.ns_per_s;
+    const age_ms: u32 = 5_000;
+    const obf = age_ms +% age_add;
+    try std.testing.expect(obf < age_add);
+    try std.testing.expect(tls.ticketAgeFresh(obf, age_add, claimed - t0));
+    try std.testing.expect(!tls.ticketAgeFresh(obf, age_add, claimed - t0 + (tls.TICKET_AGE_WINDOW_MS + 1) * std.time.ns_per_ms));
 }

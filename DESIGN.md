@@ -518,8 +518,9 @@ zquic/
 - **Version negotiation** (RFC 9000 §6) — respond to unknown QUIC versions with
   a Version Negotiation packet listing supported versions
 - **0-RTT session resumption** (RFC 9001 §4.6) — send application data in the
-  first packet for repeat clients; requires session ticket storage and replay
-  protection (RFC 8446 §8)
+  first packet for repeat clients. Done, including replay protection (RFC 8446
+  §8): a 10 s ticket-age window, plus single-use tickets via the opt-in
+  `Config.replay_cache`
 - **Loss detection improvements** (RFC 9002) — Probe Timeout (PTO), persistent
   congestion detection, ACK-based loss threshold (kPacketThreshold)
 - **PATH_CHALLENGE / PATH_RESPONSE frames** (RFC 9000 §19.17–19.18) — liveness
