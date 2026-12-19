@@ -228,6 +228,7 @@ pub fn build(b: *std.Build) void {
     client_test_mod.addImport("qpack", qpack_mod);
     const client_test = b.addTest(.{ .root_module = client_test_mod });
     client_test.stack_size = 64 * 1024 * 1024;
+    b.step("test-client", "Run client download regression tests").dependOn(&b.addRunArtifact(client_test).step);
     test_step.dependOn(&b.addRunArtifact(client_test).step);
 
     // `zig build fuzz` — smoke-run fuzz targets (one shot per target, same as
