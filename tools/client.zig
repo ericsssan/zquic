@@ -889,6 +889,29 @@ fn incompleteReason(d: *const Download, is_h3: bool) ?[]const u8 {
     return null;
 }
 
+test "H3 download completion rejects truncation and reset (#133)" {
+    var d: Download = .{ .active = true, .fin = true, .h3_headers_seen = true, .status = 200, .content_length = 100000, .received = 19600 };
+    try std.testing.expectEqualStrings("body length != content-length", incompleteReason(&d, true).?);
+    d.received = 100000;
+    try std.testing.expect(incompleteReason(&d, true) == null);
+    d.fin = false;
+    try std.testing.expect(incompleteReason(&d, true) != null);
+    d.fin = true;
+    d.reset_code = 0;
+    try std.testing.expect(incompleteReason(&d, true) != null);
+    d.reset_code = null;
+    d.h3_remaining = 1;
+    try std.testing.expect(incompleteReason(&d, true) != null);
+    d.h3_remaining = 0;
+    d.h3_hdr_len = 1;
+    try std.testing.expect(incompleteReason(&d, true) != null);
+    d.h3_hdr_len = 0;
+    d.content_length = null;
+    try std.testing.expect(incompleteReason(&d, true) == null);
+    d.h3_headers_seen = false;
+    try std.testing.expect(incompleteReason(&d, true) != null);
+}
+
 /// Shortest receive wait. A timer deadline already in the past would otherwise
 /// give a zero-length wait that returns at once and, reaching its (past)
 /// deadline, counts as a whole idle tick: 100 of them pass in well under a
