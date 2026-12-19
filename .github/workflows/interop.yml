@@ -12,7 +12,7 @@ permissions:
   packages: read
 
 concurrency:
-  group: interop-readme
+  group: interop-readme-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -63,8 +63,12 @@ jobs:
         env:
           RUNNER_SHA: 75fb917a53bb0fd99b5989ac8b2971cad7c164f9
 
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
       - name: Install Python dependencies
-        run: pip3 install -r runner/requirements.txt
+        run: pip3 install --require-hashes -r .github/interop-requirements.txt
 
       - name: Add zquic to implementations
         run: |
@@ -104,7 +108,7 @@ jobs:
 
       - name: Upload result
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: interop-result-${{ matrix.client }}
           path: results-${{ matrix.client }}.json
@@ -113,7 +117,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: interop-logs-${{ matrix.client }}
           path: runner/logs/
@@ -137,7 +141,7 @@ jobs:
           # run; a manual dispatch on a branch just reports.
           ref: ${{ github.event_name == 'workflow_run' && 'main' || github.ref }}
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           pattern: interop-result-*
           path: interop-results
@@ -157,7 +161,7 @@ jobs:
           echo "rc=$rc" >> "$GITHUB_OUTPUT"
 
       - name: Commit results
-        if: github.event_name == 'workflow_run' && steps.summary.outcome == 'success'
+        if: github.event_name == 'workflow_run'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
