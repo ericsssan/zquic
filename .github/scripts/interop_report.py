@@ -21,6 +21,13 @@ import os
 import re
 import sys
 
+def safe(value):
+    # Encode punctuation so Markdown, HTML and legacy runner commands stay text.
+    text = str(value).replace("%", "").replace("\r", "").replace("\n", "")
+    return "".join(c if c.isalnum() or c in " -:" else f"&#{ord(c)};"
+                   for c in text)
+
+
 results_dir, summary_out = sys.argv[1], sys.argv[2]
 readme = sys.argv[3] if len(sys.argv) > 3 else None
 expected = os.environ.get("INTEROP_CLIENTS", "").split()
@@ -40,7 +47,7 @@ for fn in sorted(os.listdir(results_dir)):
         if isinstance(rows, list) and rows and isinstance(rows[0], list):
             for r in rows[0]:
                 if isinstance(r, dict) and isinstance(r.get("name"), str):
-                    tests[r["name"]] = r.get("result")
+                    tests[r["name"]] = str(r.get("result"))
     except (OSError, ValueError, UnicodeDecodeError) as e:
         bad[client] = f"unreadable results file ({e.__class__.__name__})"
         continue
@@ -60,7 +67,7 @@ sym_readme = {"succeeded": "✅", "unsupported": "—"}
 
 
 def table(sym, fail, absent, missing):
-    out = ["| Test | " + " | ".join(clients) + " |",
+    out = ["| Test | " + " | ".join(safe(c) for c in clients) + " |",
            "| --- |" + " :---: |" * len(clients)]
     for t in tests:
         cells = []
@@ -71,7 +78,7 @@ def table(sym, fail, absent, missing):
                 cells.append(absent)
             else:
                 cells.append(sym.get(per_client[c][t], fail))
-        out.append(f"| {t} | " + " | ".join(cells) + " |")
+        out.append(f"| {safe(t)} | " + " | ".join(cells) + " |")
     return "\n".join(out)
 
 
@@ -90,13 +97,13 @@ with open(summary_out, "w") as f:
         f.write("`?` = test missing from that client's results.\n\n")
     if no_result:
         f.write("**No result:** " + ", ".join(
-            f"{c} ({reasons[c]})" for c in no_result) + "\n\n")
+            f"{safe(c)} ({safe(reasons[c])})" for c in no_result) + "\n\n")
     f.write(f"{len(failed)} failed test(s).\n")
 
 for c, t, v in failed:
-    print(f"FAILED: {c} / {t} ({v})")
+    print(f"FAILED: {safe(c)} / {safe(t)} ({safe(v)})")
 for c in no_result:
-    print(f"::error title=Interop no result::{c}: {reasons[c]}")
+    print(f"::error title=Interop no result::{safe(c)}: {safe(reasons[c])}")
 if failed:
     print(f"::warning title=Interop failures::{len(failed)} failed test(s) "
           f"across {len({c for c, _, _ in failed})} client(s)")

@@ -12,7 +12,7 @@ permissions:
   packages: read
 
 concurrency:
-  group: interop-readme
+  group: interop-readme-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -54,6 +54,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y tshark jq
 
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
       - name: Clone quic-interop-runner
         # Pinned so upstream runner changes can't silently change results.
         run: |
@@ -64,7 +68,7 @@ jobs:
           RUNNER_SHA: 75fb917a53bb0fd99b5989ac8b2971cad7c164f9
 
       - name: Install Python dependencies
-        run: pip3 install -r runner/requirements.txt
+        run: pip3 install --require-hashes -r .github/interop-requirements.txt
 
       - name: Add zquic to implementations
         run: |
@@ -104,7 +108,7 @@ jobs:
 
       - name: Upload result
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: interop-result-${{ matrix.client }}
           path: results-${{ matrix.client }}.json
@@ -113,7 +117,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: interop-logs-${{ matrix.client }}
           path: runner/logs/
@@ -137,7 +141,7 @@ jobs:
           # run; a manual dispatch on a branch just reports.
           ref: ${{ github.event_name == 'workflow_run' && 'main' || github.ref }}
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: interop-result-*
           path: interop-results
@@ -157,7 +161,7 @@ jobs:
           echo "rc=$rc" >> "$GITHUB_OUTPUT"
 
       - name: Commit results
-        if: github.event_name == 'workflow_run' && steps.summary.outcome == 'success'
+        if: github.event_name == 'workflow_run'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
