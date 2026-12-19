@@ -22,7 +22,10 @@ import re
 import sys
 
 def safe(value):
-    return str(value).replace("%", "").replace("\r", "").replace("\n", "").replace("|", "&#124;")
+    # Encode punctuation so Markdown, HTML and legacy runner commands stay text.
+    text = str(value).replace("%", "").replace("\r", "").replace("\n", "")
+    return "".join(c if c.isalnum() or c in " -:" else f"&#{ord(c)};"
+                   for c in text)
 
 
 results_dir, summary_out = sys.argv[1], sys.argv[2]
