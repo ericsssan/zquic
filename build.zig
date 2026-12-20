@@ -8,6 +8,7 @@ pub fn build(b: *std.Build) void {
     const Algorithm = enum { bbr, cubic };
     const congestion = b.option(Algorithm, "congestion", "Congestion control algorithm: bbr (default) or cubic") orelse .bbr;
     const congestion_cubic = congestion == .cubic;
+    const qlog_metrics = b.option(bool, "qlog_metrics", "Enable opt-in congestion metrics logging in the interop client") orelse false;
 
     const send_queue_depth = b.option(usize, "send_queue_depth", "Send queue ring buffer depth (power of 2, default 256)") orelse 256;
     const max_sent = b.option(usize, "max_sent", "Sent packet tracking depth (power of 2, default 2048)") orelse 2048;
@@ -15,6 +16,7 @@ pub fn build(b: *std.Build) void {
 
     const build_options = b.addOptions();
     build_options.addOption(bool, "congestion_cubic", congestion_cubic);
+    build_options.addOption(bool, "qlog_metrics", qlog_metrics);
     build_options.addOption(usize, "send_queue_depth", send_queue_depth);
     build_options.addOption(usize, "max_sent", max_sent);
     build_options.addOption(usize, "send_buf_size", send_buf_size);
@@ -88,6 +90,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     client_mod.addImport("zquic", zquic_mod);
+    client_mod.addImport("build_options", build_options_mod);
     client_mod.addImport("http3", http3_mod);
     client_mod.addImport("qpack", qpack_mod);
     const client = b.addExecutable(.{
@@ -224,6 +227,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     client_test_mod.addImport("zquic", zquic_mod);
+    client_test_mod.addImport("build_options", build_options_mod);
     client_test_mod.addImport("http3", http3_mod);
     client_test_mod.addImport("qpack", qpack_mod);
     const client_test = b.addTest(.{ .root_module = client_test_mod });

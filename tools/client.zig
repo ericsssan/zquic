@@ -9,6 +9,8 @@ const std = @import("std");
 const quic = @import("zquic");
 const http3 = @import("http3");
 const qpack = @import("qpack");
+const qlog = @import("qlog_metrics.zig");
+const qlog_metrics = @import("build_options").qlog_metrics;
 
 const net = std.Io.net;
 const page_allocator = std.heap.page_allocator;
@@ -174,27 +176,31 @@ pub noinline fn main(init: std.process.Init) !void {
         for (0..req_count) |i| {
             const paths = req_paths[i .. i + 1];
             const lens = req_path_lens[i .. i + 1];
-            _ = try runConnection(config, &sock, effective_server_addr, io, testcase, paths, lens, 1, downloads_dir);
+            _ = try runConnection(config, &sock, effective_server_addr, io, testcase, paths, lens, 1, downloads_dir, null);
         }
     } else if (std.mem.eql(u8, testcase, "resumption")) {
         // Connection 1: download first half, collect session ticket.
         const half = if (req_count > 1) req_count / 2 else req_count;
-        const ticket = try runConnection(config, &sock, effective_server_addr, io, testcase, req_paths, req_path_lens, half, downloads_dir);
+        const ticket = try runConnection(config, &sock, effective_server_addr, io, testcase, req_paths, req_path_lens, half, downloads_dir, null);
         // Connection 2: resume with PSK, download second half.
         if (req_count > half) {
             var config2 = config;
             config2.session_ticket = ticket;
-            _ = try runConnection(config2, &sock, effective_server_addr, io, testcase, req_paths[half..], req_path_lens[half..], req_count - half, downloads_dir);
+            _ = try runConnection(config2, &sock, effective_server_addr, io, testcase, req_paths[half..], req_path_lens[half..], req_count - half, downloads_dir, null);
         }
     } else if (std.mem.eql(u8, testcase, "zerortt")) {
         // Connection 1: download one file to warm up the ticket.
-        const ticket = try runConnection(config, &sock, effective_server_addr, io, testcase, req_paths[0..1], req_path_lens[0..1], 1, downloads_dir);
+        const ticket = try runConnection(config, &sock, effective_server_addr, io, testcase, req_paths[0..1], req_path_lens[0..1], 1, downloads_dir, null);
         // Connection 2: reconnect with PSK + 0-RTT, send all requests.
         var config2 = config;
         config2.session_ticket = ticket;
-        _ = try runConnection(config2, &sock, effective_server_addr, io, testcase, req_paths, req_path_lens, req_count, downloads_dir);
+        _ = try runConnection(config2, &sock, effective_server_addr, io, testcase, req_paths, req_path_lens, req_count, downloads_dir, null);
     } else {
-        _ = try runConnection(config, &sock, effective_server_addr, io, testcase, req_paths, req_path_lens, req_count, downloads_dir);
+        const qlog_path = if (qlog_metrics and std.mem.eql(u8, testcase, "transfer"))
+            init.environ_map.get("QLOG_FILE")
+        else
+            null;
+        _ = try runConnection(config, &sock, effective_server_addr, io, testcase, req_paths, req_path_lens, req_count, downloads_dir, qlog_path);
     }
 
     std.debug.print("Client done\n", .{});
@@ -212,7 +218,20 @@ fn runConnection(
     req_path_lens: anytype,
     req_count: usize,
     downloads_dir: []const u8,
+    qlog_path: if (qlog_metrics) ?[]const u8 else @TypeOf(null),
 ) !?quic.tls.SessionTicket {
+    const qlog_file = if (qlog_metrics and qlog_path != null)
+        try std.Io.Dir.cwd().createFile(io, qlog_path.?, .{ .exclusive = true })
+    else
+        null;
+    defer if (qlog_file) |file| file.close(io);
+    var qlog_writer: if (qlog_metrics) std.Io.File.Writer else void = undefined;
+    var metrics_log: if (qlog_metrics) qlog.Encoder else void = if (qlog_metrics) .{} else {};
+    if (qlog_file) |file| {
+        qlog_writer = file.writer(io, &.{});
+        metrics_log.writer = &qlog_writer.interface;
+    }
+
     const conn_ptr = try page_allocator.create(Conn);
     defer page_allocator.destroy(conn_ptr);
     try conn_ptr.connectInto(config, io); // init in place — no stack temp (#3)
@@ -223,6 +242,7 @@ fn runConnection(
 
     var send_buf: [MAX_DATAGRAM]u8 = undefined;
     drainSend(conn, sock, io, dest, &send_buf);
+    if (qlog_metrics) recordCongestionMetrics(&metrics_log, conn, io);
 
     // For zerortt: send all requests immediately as 0-RTT if keys are available.
     const is_zerortt = std.mem.eql(u8, testcase, "zerortt");
@@ -276,6 +296,7 @@ fn runConnection(
             conn.receive(recv_buf[0..msg.data.len], src_addr, now_ns, 0, io) catch |err| {
                 std.debug.print("recv error: {}\n", .{err});
             };
+            if (qlog_metrics) recordCongestionMetrics(&metrics_log, conn, io);
             drainSend(conn, sock, io, dest, &send_buf);
             idle.onPacket();
         } else |err| {
@@ -402,6 +423,8 @@ fn runConnection(
                 }
             }
         }
+
+        if (qlog_metrics) recordCongestionMetrics(&metrics_log, conn, io);
 
         // Note: "handshake" test also requires file downloads (do not exit early).
 
@@ -999,4 +1022,20 @@ test "IdleTracker: early timeouts do not end the connection (#133)" {
     try std.testing.expect(idle.exhausted());
     idle.onPacket();
     try std.testing.expect(!idle.exhausted());
+}
+
+fn recordCongestionMetrics(log: *qlog.Encoder, conn: *const Conn, io: std.Io) void {
+    if (log.writer == null) return;
+    log.record(@truncate(std.Io.Clock.awake.now(io).nanoseconds), .{
+        .congestion_window = conn.congestion.cwnd,
+        .bytes_in_flight = conn.loss.bytes_in_flight,
+        .smoothed_rtt_ns = if (conn.loss.rtt.initialized) conn.loss.rtt.smoothed_rtt else null,
+    }) catch {
+        std.debug.print("qlog metrics write failed; disabling logging\n", .{});
+        log.writer = null;
+    };
+}
+
+test {
+    _ = qlog;
 }
