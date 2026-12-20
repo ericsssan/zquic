@@ -499,75 +499,25 @@ zquic/
 
 ## 8. Implementation Roadmap
 
-### Phase 1: Core QUIC transport ✅
-- QUIC packet parsing (Initial, Handshake, 1-RTT)
-- Connection establishment + state machine
-- TLS 1.3 handshake (RFC 9001)
-- Stream multiplexing + flow control (RFC 9000 §2, §4)
-- Basic congestion control (CUBIC, RFC 9438)
-- Pool allocator (no malloc in hot path)
-- **Milestone**: 110/110 tests passing, all core RFC 9000/9001 modules complete ✅
+See the [Roadmap tracking issue (#108)](https://github.com/ericsssan/zquic/issues/108)
+for current priorities.
 
-### Phase 2: RFC compliance — remaining transport features
-- **Connection migration** (RFC 9000 §9) — client switches IP/port mid-connection;
-  server validates new path and migrates without dropping streams
-- **Stateless reset** (RFC 9000 §10.3) — terminate a connection without keeping
-  state; token derived from CID so any server instance can issue it
-- **Retry packets** (RFC 9000 §8.1) — address validation before committing state;
-  server sends Retry, client echoes token in subsequent Initial
-- **Version negotiation** (RFC 9000 §6) — respond to unknown QUIC versions with
-  a Version Negotiation packet listing supported versions
-- **0-RTT session resumption** (RFC 9001 §4.6) — send application data in the
-  first packet for repeat clients. Done, including replay protection (RFC 8446
-  §8): a 10 s ticket-age window, plus single-use tickets via the opt-in
-  `Config.replay_cache`
-- **Loss detection improvements** (RFC 9002) — Probe Timeout (PTO), persistent
-  congestion detection, ACK-based loss threshold (kPacketThreshold)
-- **PATH_CHALLENGE / PATH_RESPONSE frames** (RFC 9000 §19.17–19.18) — liveness
-  and path validation used by migration and preferred address
-- **NEW_CONNECTION_ID / RETIRE_CONNECTION_ID** (RFC 9000 §19.15–19.16) — CID
-  rotation for privacy and migration support
-- **Preferred address** (RFC 9000 §9.6) — server advertises a preferred address
-  in transport parameters; client migrates to it after handshake
-- **HANDSHAKE_DONE frame** (RFC 9000 §19.20) — server signals handshake
-  confirmation to the client, which lets the client discard its Handshake keys
-- **Transport parameters** (RFC 9000 §18) — full encoding/decoding of all
-  mandatory and optional transport parameters in TLS extensions
-- **Milestone**: passes quic-interop-runner; connection migration verified
-  against a reference client
+### Phase 1 — Core QUIC transport (implemented)
 
-### Phase 3: Performance — I/O and multi-core
-- **io_uring backend** (Linux 5.1+) — SQPOLL + fixed buffer registration;
-  zero syscalls in hot path; replaces blocking recvmsg/sendmsg
-- **UDP GSO/GRO** — batch 16–64 QUIC packets per sendmsg (GSO TX);
-  coalesce incoming packets before delivery (GRO RX, Linux 5.10+)
-- **Thread-per-core + SO_REUSEPORT** — one io_uring ring + socket per core;
-  no cross-core locking in hot path
-- **CID-encoded thread affinity** (Novel §1) — SO_REUSEPORT_CBPF routes
-  packets to the correct core socket using CID bits 0–1; no XDP needed
-- **kqueue backend** (macOS/FreeBSD) — development + CI platform support
-- **Milestone**: loopback benchmark on Linux; confirm linear core scaling
+Packet parsing, connection establishment, the TLS 1.3 handshake, stream
+multiplexing and flow control, CUBIC congestion control, and the pool allocator
+are implemented.
 
-### Phase 4: Performance — CPU and memory
-- **SIMD batch packet header processing** — @Vector(8, u64) CID lookup
-- **ILP-pipelined AES-NI** — interleaved AES-GCM across packets to saturate
-  the AES pipeline (~4 cycle throughput vs 4×N sequential latency)
-- **Huge pages for packet buffer pool** (Novel §2) — mmap(MAP_HUGETLB)
-  reduces TLB pressure at 5M+ RPS
-- **Speculative CID ring lookup** (Novel §5) — recent-16 CID ring checked
-  with one SIMD compare before main hash table
-- **Zero-copy in-place TLS decryption** (Novel §6) — AES-GCM decrypts into
-  io_uring fixed buffer; app handler receives pointer, no copy
-- **Comptime congestion control** (Novel §4) — CC algorithm as comptime type
-  parameter; inlined into hot path, zero dispatch overhead
-- **NUMA-aware allocation** — pin threads and memory to same NUMA node
-- **Milestone**: architecture review — confirm design scales to 100G without
-  structural changes
+### Phase 2 — Additional transport features (implemented)
 
-### Phase 5: Measured benchmarks (requires hardware)
-- Loopback benchmark on target hardware
-- Publish: RPS, P50/P99/P999 latency, CPU% per core, cycles/packet
-- **Milestone**: published benchmark results with full methodology
+The transport supports path validation and migration, stateless reset detection,
+Retry, Version Negotiation, session resumption and 0-RTT, probe timeout (PTO) and
+loss detection, connection ID updates and retirement, and handshake confirmation.
+The server can advertise a preferred address and validate migration to it.
+
+See the [integration tests](src/quic/integration_test.zig) for transport scenarios
+and the [oracle plan](oracle/PLAN.md) for reference-implementation coverage,
+including preferred-address migration with zquic as the server.
 
 ---
 

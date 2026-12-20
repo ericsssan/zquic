@@ -1,5 +1,8 @@
 # Performance TODO
 
+See the [Roadmap tracking issue (#108)](https://github.com/ericsssan/zquic/issues/108)
+for project-wide priorities.
+
 ## High-bandwidth scaling (target: 100 Gbps)
 
 ### Ring buffer sizing
