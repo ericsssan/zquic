@@ -53,15 +53,6 @@ on Linux x86_64 with 0.17.0. The broader CI suite uses 0.17.1.
 ## Interop Results
 
 <!-- INTEROP_START -->
-The [December 20, 2026 Interop run](https://github.com/ericsssan/zquic/actions/runs/50585871193)
-tested zquic as the server at revision
-[`80e72fdadbac14a05f15d72635f6d3d75044c3d8`](https://github.com/ericsssan/zquic/commit/80e72fdadbac14a05f15d72635f6d3d75044c3d8).
-All 16 client jobs pulled the image published by the
-[matching Docker build](https://github.com/ericsssan/zquic/actions/runs/50585614902).
-
-✅ Passed, ❌ Failed, and — Unsupported are runner-reported outcomes.
-All 352 cells have a published result.
-
 | Test | quic-go | ngtcp2 | mvfst | quiche | kwik | picoquic | aioquic | neqo | msquic | chrome | xquic | lsquic | quinn | s2n-quic | go-x-net | rama |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | amplificationlimit | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ | ✅ | ❌ | — | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ |
@@ -70,19 +61,19 @@ All 352 cells have a published result.
 | connectionmigration | ❌ | ✅ | ❌ | ❌ | ❌ | ✅ | ✅ | ❌ | ❌ | — | ❌ | ✅ | ❌ | ❌ | ❌ | ✅ |
 | ecn | — | ✅ | — | — | — | ✅ | — | ✅ | — | — | — | ❌ | ✅ | ✅ | — | ✅ |
 | handshake | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| handshakecorruption | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ✅ | ❌ | ✅ | — | ✅ | ❌ | ✅ | ❌ | — | ❌ |
-| handshakeloss | ✅ | ❌ | ❌ | ❌ | ✅ | ✅ | ✅ | ❌ | ✅ | — | ✅ | ❌ | ✅ | ❌ | — | ❌ |
+| handshakecorruption | ❌ | ✅ | ❌ | ❌ | ✅ | ✅ | ✅ | ❌ | ✅ | — | ✅ | ❌ | ❌ | ❌ | — | ❌ |
+| handshakeloss | ✅ | ✅ | ❌ | ❌ | ✅ | ❌ | ✅ | ❌ | ✅ | — | ✅ | ❌ | ✅ | ❌ | — | ❌ |
 | http3 | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ |
 | ipv6 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | keyupdate | ✅ | ✅ | — | — | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | — | ✅ | — | ✅ | ✅ |
 | longrtt | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| multiplexing | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ | ✅ | ❌ | ✅ | — | ✅ | ❌ | ✅ | ❌ | ✅ | ✅ |
-| rebind-addr | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ❌ | ✅ | ✅ | ✅ | ❌ | ✅ |
-| rebind-port | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ❌ | ✅ | ✅ | ✅ | ❌ | ✅ |
-| resumption | ✅ | ✅ | — | ❌ | ✅ | ❌ | ❌ | ✅ | ✅ | — | ✅ | ❌ | ✅ | ❌ | — | ✅ |
+| multiplexing | ✅ | ✅ | ❌ | ✅ | ❌ | ❌ | ✅ | ❌ | ✅ | — | ✅ | ❌ | ✅ | ❌ | ✅ | ✅ |
+| rebind-addr | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ❌ | ✅ | ✅ | ✅ | ❌ | ✅ |
+| rebind-port | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ❌ | ✅ | ✅ | ✅ | ❌ | ✅ |
+| resumption | ✅ | ✅ | — | ❌ | ✅ | ❌ | ❌ | ❌ | ✅ | — | ✅ | ❌ | ✅ | ❌ | — | ✅ |
 | retry | ✅ | ✅ | — | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | — | ❌ | ❌ | ❌ | ❌ | — | ❌ |
 | transfer | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| transfercorruption | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| transfercorruption | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | transferloss | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | v2 | — | ✅ | — | — | ✅ | ✅ | ✅ | ✅ | ✅ | — | — | ✅ | ❌ | — | — | ✅ |
 | zerortt | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | — | ✅ | ❌ | ❌ | — | — | ❌ |
