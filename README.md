@@ -11,7 +11,7 @@ A QUIC protocol library for Zig. Sans-I/O — you own the socket; the library ow
   once. Without it, only the 10 s ticket-age window limits replay, so enable it
   if your 0-RTT requests are not idempotent.
 - Loss recovery, RTT estimation, PTO (RFC 9002)
-- CUBIC and BBR v3 congestion control (RFC 9438)
+- CUBIC (RFC 9438) with HyStart++ ([RFC 9406](https://www.rfc-editor.org/rfc/rfc9406.html)) and BBR v3 congestion control
 - Stream multiplexing and flow control
 - Path migration and NAT rebinding
 - Pacing with wire-time accounting

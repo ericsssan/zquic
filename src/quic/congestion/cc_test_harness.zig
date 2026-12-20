@@ -147,6 +147,128 @@ test "cc harness: cubic slow start doubles cwnd per round" {
     try testing.expectEqual(initial * 4, after2);
 }
 
+const CubicHarness = CcTestHarness(Cubic);
+const MS = std.time.ns_per_ms;
+
+// Deliver one independently sampled ACK per packet in a flight.
+fn cubicFlight(h: *CubicHarness, packets: u64, rtt_ns: u64, fresh_rtt: bool) void {
+    h.advance(@intCast(rtt_ns));
+    for (0..packets) |i| {
+        h.ackSample(.{
+            .bytes_acked = MSS,
+            .rtt_ns = rtt_ns,
+            .latest_rtt_ns = if (fresh_rtt) rtt_ns else 0,
+            .round_start = i == 0,
+        });
+    }
+}
+
+test "cc harness: HyStart++ samples, CSS growth and five-round limit" {
+    const testing = std.testing;
+    var h = CubicHarness.init();
+    cubicFlight(&h, 10, 40 * MS, true);
+    cubicFlight(&h, 10, 60 * MS, false);
+    try testing.expectEqual(null, h.cc.hystart.css_baseline_ns);
+    cubicFlight(&h, 10, 40 * MS, true);
+    cubicFlight(&h, 7, 45 * MS, true);
+    try testing.expectEqual(null, h.cc.hystart.css_baseline_ns);
+
+    const before_css = h.cwnd();
+    h.ackSample(.{ .bytes_acked = MSS, .latest_rtt_ns = 45 * MS });
+    try testing.expectEqual(@as(?u64, 45 * MS), h.cc.hystart.css_baseline_ns);
+    try testing.expectEqual(before_css + MSS, h.cwnd());
+    for (0..4) |_| {
+        const before = h.cwnd();
+        cubicFlight(&h, 8, 45 * MS, true);
+        try testing.expectEqual(before + 8 * MSS / 4, h.cwnd());
+        try testing.expect(h.cwnd() < h.cc.ssthresh);
+    }
+    const before_ca = h.cwnd();
+    cubicFlight(&h, 8, 45 * MS, true);
+    try testing.expectEqual(before_ca, h.cc.ssthresh);
+    try testing.expectEqual(null, h.cc.hystart.css_baseline_ns);
+}
+
+test "cc harness: HyStart++ resumes slow start after transient RTT inflation" {
+    var h = CubicHarness.init();
+    cubicFlight(&h, 10, 40 * MS, true);
+    cubicFlight(&h, 10, 45 * MS, true);
+    const before = h.cwnd();
+    cubicFlight(&h, 8, 44 * MS, true);
+    try std.testing.expectEqual(before + 8 * MSS / 4, h.cwnd());
+    try std.testing.expectEqual(null, h.cc.hystart.css_baseline_ns);
+    cubicFlight(&h, 8, 44 * MS, true);
+    try std.testing.expectEqual(before + 10 * MSS, h.cwnd());
+    // Returning to slow start also re-arms the delay detector.
+    cubicFlight(&h, 8, 50 * MS, true);
+    try std.testing.expectEqual(@as(?u64, 50 * MS), h.cc.hystart.css_baseline_ns);
+}
+
+test "cc harness: HyStart++ leaves CSS on loss, CE or persistent congestion" {
+    for (0..3) |event| {
+        var h = CubicHarness.init();
+        cubicFlight(&h, 10, 40 * MS, true);
+        cubicFlight(&h, 10, 45 * MS, true);
+        try std.testing.expect(h.cc.hystart.css_baseline_ns != null);
+        switch (event) {
+            0 => h.loss(MSS),
+            1 => h.cc.onEcnCe(1, null, h.now_ns),
+            2 => h.persistentCongestion(),
+            else => unreachable,
+        }
+        try std.testing.expectEqual(h.cwnd(), h.cc.ssthresh);
+        try std.testing.expectEqual(null, h.cc.hystart.css_baseline_ns);
+    }
+}
+
+const FlightResults = struct {
+    delivered: u64 = 0,
+    dropped: u64 = 0,
+    first_css: ?usize = null,
+    first_loss: ?usize = null,
+    elapsed_ns: u64 = 0,
+};
+
+fn runCubicFlights(buffered: bool, fresh_rtt: bool) FlightResults {
+    var h = CubicHarness.init();
+    const start = h.now_ns;
+    var result: FlightResults = .{};
+    for (0..8) |round| {
+        const sent = h.cwnd() / MSS;
+        // The buffered path has a 40-packet BDP and space for 180
+        // queued packets. Each queued packet takes 1 ms to serialize.
+        const accepted = if (buffered) @min(sent, 220) else sent;
+        const rtt_ns = (40 + if (buffered) accepted -| 40 else 0) * MS;
+        cubicFlight(&h, accepted, rtt_ns, fresh_rtt);
+        if (result.first_css == null and h.cc.hystart.css_baseline_ns != null) result.first_css = round;
+        result.delivered += accepted * MSS;
+        if (sent > accepted) {
+            const dropped = (sent - accepted) * MSS;
+            result.dropped += dropped;
+            if (result.first_loss == null) result.first_loss = round;
+            h.loss(dropped);
+        }
+    }
+    result.elapsed_ns = @intCast(h.now_ns - start);
+    return result;
+}
+
+test "cc harness: HyStart++ enters CSS early and reduces loss on a deep-buffer path" {
+    const baseline = runCubicFlights(true, false);
+    const hystart = runCubicFlights(true, true);
+    try std.testing.expect(hystart.first_css.? < baseline.first_loss.?);
+    try std.testing.expect(hystart.dropped < baseline.dropped);
+}
+
+test "cc harness: HyStart++ preserves goodput on a stable lossless path" {
+    const baseline = runCubicFlights(false, false);
+    const hystart = runCubicFlights(false, true);
+    try std.testing.expectEqual(null, hystart.first_css);
+    try std.testing.expectEqual(@as(u64, 0), hystart.dropped);
+    try std.testing.expectEqual(baseline.delivered, hystart.delivered);
+    try std.testing.expectEqual(baseline.elapsed_ns, hystart.elapsed_ns);
+}
+
 test "cc harness: cubic loss reduces cwnd by beta" {
     const testing = std.testing;
     var h = CcTestHarness(Cubic).init();

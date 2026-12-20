@@ -632,6 +632,7 @@ pub const LossRecovery = struct {
                 .delivery_rate = delivered_delta *| 1_000_000_000 / interval,
                 .is_app_limited = snap.is_app_limited,
                 .rtt_ns = if (self.rtt.initialized) self.rtt.smoothed_rtt else 0,
+                .latest_rtt_ns = if (result.rtt_updated) self.rtt.latest_rtt else 0,
                 .bytes_acked = result.bytes_acked,
                 .bytes_lost = result.bytes_lost,
                 .prior_inflight = prior_inflight,
@@ -847,6 +848,26 @@ test "loss_detection: packet threshold — pn 1-7 declared lost when largest_ack
     // pn 8-9: 8+3=11 > 10, elapsed=0 < threshold  →  still in flight
     try testing.expectEqual(@as(u32, 1), result.newly_acked);
     try testing.expectEqual(@as(u32, 7), result.newly_lost);
+}
+
+test "delivery sample exposes only RTT measured by the current ACK" {
+    const testing = std.testing;
+    const ms = std.time.ns_per_ms;
+    var lr = LossRecovery.init();
+    for (1..4) |pn| lr.onPacketSent(pn, 2, 1200, true, 1, 1, .{});
+
+    const first = lr.onAckReceived(1, 0, &.{.{ .low = 1, .high = 1 }}, 2, 1 + 20 * ms, 0);
+    try testing.expectEqual(@as(u64, 20 * ms), first.delivery_rate_sample.latest_rtt_ns);
+    const second = lr.onAckReceived(3, 0, &.{.{ .low = 3, .high = 3 }}, 2, 1 + 22 * ms, 0);
+    try testing.expectEqual(@as(u64, 22 * ms), second.delivery_rate_sample.latest_rtt_ns);
+    try testing.expectEqual(@as(u64, 20 * ms + 250_000), second.delivery_rate_sample.rtt_ns);
+
+    // Packet 3 was already acknowledged. Packet 2 is newly acknowledged,
+    // but the largest ACKed packet supplies no new RTT measurement.
+    const reordered = lr.onAckReceived(3, 0, &.{.{ .low = 2, .high = 3 }}, 2, 1 + 23 * ms, 0);
+    try testing.expectEqual(@as(u32, 1), reordered.newly_acked);
+    try testing.expectEqual(@as(u64, 0), reordered.delivery_rate_sample.latest_rtt_ns);
+    try testing.expectEqual(second.delivery_rate_sample.rtt_ns, reordered.delivery_rate_sample.rtt_ns);
 }
 
 test "loss_detection: time threshold — old packet detected as lost" {
