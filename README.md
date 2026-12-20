@@ -47,7 +47,8 @@ zig build                       # build server binary
 zig build -Dcongestion=cubic    # build with CUBIC
 ```
 
-Requires Zig 0.17.0 or later (CI pins 0.17.1).
+Requires Zig 0.17.0 or later. CI builds and runs the default BBR tests in Debug
+on Linux x86_64 with 0.17.0. The broader CI suite uses 0.17.1.
 
 ## Interop Results
 

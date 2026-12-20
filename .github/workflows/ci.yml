@@ -56,6 +56,23 @@ jobs:
       - name: Test (ReleaseSafe)
         run: zig build test -Doptimize=ReleaseSafe -Dcongestion=${{ matrix.congestion }} --summary all
 
+  minimum-zig:
+    name: Minimum Zig (0.17.0, Linux x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: '0.17.0'
+
+      - name: Build with default congestion control
+        run: zig build
+
+      - name: Test (Debug)
+        run: zig build test --summary all
+
   cross-compile:
     name: Cross-compile (${{ matrix.target }})
     runs-on: ubuntu-latest
