@@ -88,6 +88,8 @@ All 352 cells have a published result.
 | zerortt | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | — | ✅ | ❌ | ❌ | — | — | ❌ |
 <!-- INTEROP_END -->
 
+Open a run under [Actions → Interop](https://github.com/ericsssan/zquic/actions/workflows/interop.yml) and download the `interop-logs-<client>` artifact from its **Artifacts** section. Newly uploaded log artifacts are kept for 30 days from upload. The log artifacts from the December 20 run linked above keep their original seven-day expiration.
+
 ## Testing
 
 Beyond the [quic-interop-runner](https://github.com/quic-interop/quic-interop-runner) suite above, an in-tree oracle harness (`oracle/run.sh`) cross-checks zquic — as both server and client — against quic-go, ngtcp2, and quiche through a capturing proxy. Its server-direction loss cases run **deterministically**: `transferloss` (6% drop) and `transfercorruption` (2% bit-flip) pass reliably under a fixed seed, and `oracle/run.sh -n N` gates on N consecutive all-green runs.
