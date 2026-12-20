@@ -23,6 +23,23 @@ const BETA_CUBIC: f64 = 0.7;
 /// congestion event after persistent congestion never raises cwnd.
 pub const MIN_CWND: u64 = 8 * MSS;
 
+// RFC 9406 §4.3. CUBIC paces, so neither slow-start phase caps bytes per ACK.
+const MIN_RTT_THRESH_NS = 4 * std.time.ns_per_ms;
+const MAX_RTT_THRESH_NS = 16 * std.time.ns_per_ms;
+const MIN_RTT_DIVISOR = 8;
+const N_RTT_SAMPLE = 8;
+const CSS_GROWTH_DIVISOR = 4;
+const CSS_ROUNDS = 5;
+
+const HyStart = struct {
+    last_min_rtt_ns: ?u64 = null,
+    round_min_rtt_ns: ?u64 = null,
+    samples: u8 = 0,
+    css_baseline_ns: ?u64 = null,
+    css_rounds: u8 = 0,
+    css_growth_remainder: u64 = 0,
+};
+
 pub const Cubic = struct {
     /// Congestion window in bytes.
     cwnd: u64,
@@ -47,6 +64,8 @@ pub const Cubic = struct {
     /// most once per congestion event, so losses (or CE marks) on packets sent
     /// at or before this instant belong to the event already reacted to.
     recovery_start_ns: ?i64,
+
+    hystart: HyStart = .{},
 
     /// Pacing state (shared token bucket).
     pacing: common.Pacing,
@@ -77,7 +96,6 @@ pub const Cubic = struct {
     }
 
     /// Called when an ACK is received with a delivery rate sample.
-    /// CUBIC uses only bytes_acked and rtt_ns from the sample.
     /// `largest_acked_sent_ns` — send time of the largest packet newly
     ///   acknowledged by this ACK, or null if unknown.  Packet numbers (and so
     ///   send times) are monotonic, so if the largest was sent before recovery
@@ -90,12 +108,7 @@ pub const Cubic = struct {
         // start of the current recovery period.  Recovery ends once a packet
         // sent after it started is acknowledged.
         const in_recovery = if (largest_acked_sent_ns) |s| self.inRecovery(s) else false;
-        if (in_recovery) {
-            // No window growth; still refresh the pacing rate below.
-        } else if (self.cwnd < self.ssthresh) {
-            // Slow start: double cwnd per RTT (exponential growth).
-            self.cwnd += bytes_acked;
-        } else {
+        if (!in_recovery and (self.cwnd >= self.ssthresh or !self.updateSlowStart(sample))) {
             self.updateCwndCubic(bytes_acked, rtt_ns, now_ns);
         }
         // Update pacing rate: 2× cwnd/RTT.  Enforced by the pacing gate
@@ -109,6 +122,56 @@ pub const Cubic = struct {
         }
     }
 
+    /// Returns false when this ACK starts a round in congestion avoidance.
+    fn updateSlowStart(self: *Cubic, sample: DeliveryRateSample) bool {
+        if (sample.bytes_acked == 0) return true;
+        const hs = &self.hystart;
+        // Loss recovery's packet-timed delivery round begins when this
+        // ACK delivers a packet sent after the previous round began.
+        if (sample.round_start) {
+            if (hs.css_baseline_ns != null) {
+                // The round that entered CSS counts even if it was partial.
+                hs.css_rounds += 1;
+                if (hs.css_rounds == CSS_ROUNDS) {
+                    self.ssthresh = self.cwnd;
+                    hs.* = .{};
+                    return false;
+                }
+            }
+            hs.last_min_rtt_ns = hs.round_min_rtt_ns;
+            hs.round_min_rtt_ns = null;
+            hs.samples = 0;
+        }
+
+        if (hs.css_baseline_ns != null) {
+            // Keep fractional byte growth across ACKs.
+            const bytes = sample.bytes_acked +| hs.css_growth_remainder;
+            self.cwnd +|= bytes / CSS_GROWTH_DIVISOR;
+            hs.css_growth_remainder = bytes % CSS_GROWTH_DIVISOR;
+        } else {
+            self.cwnd +|= sample.bytes_acked;
+        }
+
+        const rtt_ns = sample.latest_rtt_ns;
+        if (rtt_ns == 0) return true;
+        const round_min = @min(hs.round_min_rtt_ns orelse rtt_ns, rtt_ns);
+        hs.round_min_rtt_ns = round_min;
+        hs.samples +|= 1;
+        if (hs.samples < N_RTT_SAMPLE) return true;
+
+        if (hs.css_baseline_ns) |baseline| {
+            if (round_min < baseline) {
+                hs.css_baseline_ns = null;
+                hs.css_rounds = 0;
+                hs.css_growth_remainder = 0;
+            }
+        } else if (hs.last_min_rtt_ns) |last_min| {
+            const threshold = std.math.clamp(last_min / MIN_RTT_DIVISOR, MIN_RTT_THRESH_NS, MAX_RTT_THRESH_NS);
+            if (round_min -| last_min >= threshold) hs.css_baseline_ns = round_min;
+        }
+        return true;
+    }
+
     /// Called when persistent congestion is detected (RFC 9002 §6.1.2).
     /// Collapses cwnd to the minimum (MIN_CWND) and resets the CUBIC epoch.
     pub fn onPersistentCongestion(self: *Cubic) void {
@@ -116,6 +179,7 @@ pub const Cubic = struct {
         self.ssthresh = self.cwnd;
         self.epoch_start_ns = null;
         self.cwnd_remainder = 0;
+        self.hystart = .{};
         // RFC 9002 §B.8: leave recovery so the next loss is a fresh event.
         self.recovery_start_ns = null;
         // Reset pacing so stale rate/tokens from the old path don't cause bursts.
@@ -170,6 +234,7 @@ pub const Cubic = struct {
         }
         self.ssthresh = self.cwnd;
         self.cwnd_remainder = 0;
+        self.hystart = .{};
         self.epoch_start_ns = now_ns; // begin new epoch at loss time
         self.cwnd_at_epoch = @floatFromInt(self.cwnd);
         self.w_est = self.cwnd_at_epoch; // reset TCP-friendly estimate to post-loss cwnd
