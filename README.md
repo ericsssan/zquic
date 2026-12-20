@@ -50,6 +50,18 @@ zig build -Dcongestion=cubic    # build with CUBIC
 Requires Zig 0.17.0 or later. CI builds and runs the default BBR tests in Debug
 on Linux x86_64 with 0.17.0. The broader CI suite uses 0.17.1.
 
+### Client congestion metrics
+
+Build with `zig build -Dqlog_metrics=true` and set
+`QLOG_FILE=/path/to/transfer.sqlog` for an interop client run with
+`TESTCASE=transfer`. Use a new output path for each run. The client writes
+JSON-SEQ snapshots of the congestion window and bytes in flight in bytes,
+plus the smoothed RTT in milliseconds once it has a sample. Output follows
+the [qlog main schema draft 16](https://datatracker.ietf.org/doc/html/draft-ietf-quic-qlog-main-schema-16#section-11.2)
+and the [QUIC events draft 16](https://datatracker.ietf.org/doc/html/draft-ietf-quic-qlog-quic-events-16#section-7.2).
+The build flag defaults to false. With the flag enabled, leaving `QLOG_FILE`
+unset also disables output.
+
 ## Interop Results
 
 <!-- INTEROP_START -->
