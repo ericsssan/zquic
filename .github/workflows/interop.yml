@@ -122,7 +122,7 @@ jobs:
           name: interop-logs-${{ matrix.client }}
           path: runner/logs/
           if-no-files-found: ignore
-          retention-days: 7
+          retention-days: 30
 
   report:
     name: quic-interop-runner
