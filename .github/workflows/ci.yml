@@ -56,6 +56,14 @@ jobs:
       - name: Test (ReleaseSafe)
         run: zig build test -Doptimize=ReleaseSafe -Dcongestion=${{ matrix.congestion }} --summary all
 
+      - name: Build with client qlog metrics enabled
+        if: matrix.os == 'ubuntu-latest' && matrix.congestion == 'bbr'
+        run: zig build -Dqlog_metrics=true -j4 --summary all
+
+      - name: Test qlog encoder fixtures
+        if: matrix.os == 'ubuntu-latest' && matrix.congestion == 'bbr'
+        run: zig test tools/qlog_metrics.zig -j4
+
   minimum-zig:
     name: Minimum Zig (0.17.0, Linux x86_64)
     runs-on: ubuntu-latest
