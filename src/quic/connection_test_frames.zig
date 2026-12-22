@@ -1684,36 +1684,122 @@ test "connection: server-initiated stream ID in STREAM frame closes with STREAM_
     try testing.expect(got_05);
 }
 
-// Bug D: processNewConnectionId must accept frames with seq < highest-seen
-// when seq >= retire_prior_to (out-of-order delivery).
+fn cidFrame(seq: u62, retire_prior_to: u62, value: u8) frame.Frame {
+    return .{ .new_connection_id = .{
+        .sequence_number = seq,
+        .retire_prior_to = retire_prior_to,
+        .cid_len = 12,
+        .cid = @splat(value),
+        .stateless_reset_token = @splat(value),
+    } };
+}
 
-test "NEW_CONNECTION_ID: retired seq is silently dropped" {
-    // After retire_prior_to advances to 6, a CID with seq=5 must be dropped.
+fn receiveCidFrame(conn: *Connection(16), f: frame.Frame) !void {
+    var plaintext: [64]u8 = undefined;
+    const len = frame.encodeFrame(&plaintext, f);
+    try conn.processFrames(plaintext[0..len], 2, null);
+}
+
+test "CID lifecycle: duplicates, conflicts and active limit" {
     const testing = std.testing;
-    const io = std.testing.io;
-    var conn = try Connection(16).accept(.{}, io);
+    var conn = try Connection(16).accept(.{}, testing.io);
+    defer conn.deinit();
 
-    // First frame: seq=10, retire_prior_to=6 → advances peer_cid_retire_prior to 6.
-    conn.processNewConnectionId(.{
-        .sequence_number = 10,
-        .retire_prior_to = 6,
-        .cid_len = 8,
-        .cid = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
-        .stateless_reset_token = @as([16]u8, @splat(0)),
-    });
+    const first = cidFrame(10, 0, 1);
+    try receiveCidFrame(&conn, first);
+    try receiveCidFrame(&conn, first);
+    try testing.expect(!conn.peer_cid_table[1].valid);
+    // Reordering is allowed when the sequence is still above Retire Prior To.
+    try receiveCidFrame(&conn, cidFrame(9, 0, 2));
+    try testing.expectError(error.ProtocolViolation, receiveCidFrame(&conn, cidFrame(10, 0, 3)));
+    try testing.expectError(error.ProtocolViolation, receiveCidFrame(&conn, cidFrame(11, 0, 1)));
+    var other_token = first;
+    other_token.new_connection_id.stateless_reset_token = @splat(3);
+    try testing.expectError(error.ProtocolViolation, receiveCidFrame(&conn, other_token));
+    try testing.expectError(error.FrameEncodingError, receiveCidFrame(&conn, cidFrame(11, 12, 3)));
+    try testing.expectError(error.ConnectionIdLimitError, receiveCidFrame(&conn, cidFrame(11, 0, 3)));
+}
+
+test "CID lifecycle: rotation removes reset token and retires late arrivals" {
+    const testing = std.testing;
+    var conn = try Connection(16).accept(.{}, testing.io);
+    defer conn.deinit();
+    try receiveCidFrame(&conn, cidFrame(0, 0, 1));
+    try receiveCidFrame(&conn, cidFrame(1, 0, 2));
+    try testing.expect(conn.checkStatelessReset(&@as([32]u8, @splat(1))));
+
+    try receiveCidFrame(&conn, cidFrame(10, 6, 3));
     try testing.expectEqual(@as(u62, 6), conn.peer_cid_retire_prior);
+    try testing.expectEqualSlices(u8, &@as([12]u8, @splat(3)), conn.peer_scid[0..conn.peer_scid_len]);
+    try testing.expect(!conn.checkStatelessReset(&@as([32]u8, @splat(1))));
+    try testing.expect(!conn.checkStatelessReset(&@as([32]u8, @splat(2))));
+    try testing.expect(conn.checkStatelessReset(&@as([32]u8, @splat(3))));
+    try testing.expectEqual(@as(u62, 0), conn.cid_retirements[0].?.seq);
+    try testing.expectEqual(@as(u62, 1), conn.cid_retirements[1].?.seq);
+    try receiveCidFrame(&conn, cidFrame(5, 0, 4));
+    try receiveCidFrame(&conn, cidFrame(5, 0, 4));
+    try testing.expectEqual(@as(u62, 5), conn.cid_retirements[2].?.seq);
+    try testing.expect(!conn.peer_cid_table[1].valid);
+    try testing.expect(!conn.checkStatelessReset(&@as([32]u8, @splat(4))));
+    try testing.expectError(error.ProtocolViolation, receiveCidFrame(&conn, cidFrame(5, 0, 5)));
+    try receiveCidFrame(&conn, cidFrame(4, 0, 6));
+    try testing.expectError(error.ConnectionIdLimitError, receiveCidFrame(&conn, cidFrame(3, 0, 7)));
+}
 
-    // Second frame: seq=5 < retire_prior_to=6 → must be silently dropped.
-    conn.processNewConnectionId(.{
-        .sequence_number = 5,
-        .retire_prior_to = 0,
-        .cid_len = 8,
-        .cid = [_]u8{ 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
-        .stateless_reset_token = @as([16]u8, @splat(0)),
-    });
-    // seq=10 CID in slot 0, seq=5 was dropped → slot 1 must be invalid.
-    try testing.expectEqual(@as(u62, 10), conn.peer_cid_table[0].seq);
-    try testing.expectEqual(false, conn.peer_cid_table[1].valid);
+test "CID lifecycle: zero-length initial CID disallows NEW_CONNECTION_ID" {
+    const testing = std.testing;
+    var conn = try Connection(16).accept(.{}, testing.io);
+    defer conn.deinit();
+    conn.peer_initial_scid_set = true;
+    conn.peer_initial_scid_len = 0;
+    try testing.expectError(error.ProtocolViolation, receiveCidFrame(&conn, cidFrame(1, 0, 2)));
+}
+
+test "CID lifecycle: reject retirement of unknown or packet destination CID" {
+    const testing = std.testing;
+    var conn = try Connection(16).accept(.{}, testing.io);
+    defer conn.deinit();
+    try testing.expectError(error.ProtocolViolation, receiveCidFrame(&conn, .{ .retire_connection_id = 0 }));
+    try testing.expectError(error.ProtocolViolation, receiveCidFrame(&conn, .{ .retire_connection_id = 1 }));
+    try testing.expectError(error.ProtocolViolation, receiveCidFrame(&conn, .{ .retire_connection_id = 2 }));
+    conn.alt_local_cid_issued = true;
+    try receiveCidFrame(&conn, .{ .retire_connection_id = 1 });
+    try receiveCidFrame(&conn, .{ .retire_connection_id = 1 });
+    try testing.expect(conn.acceptsLocalCid(&conn.local_cid.bytes));
+    try testing.expect(!conn.acceptsLocalCid(&conn.alt_local_cid.bytes));
+}
+
+test "CID lifecycle: wire errors carry the RFC transport codes" {
+    const testing = std.testing;
+    const Cases = struct { frame: frame.Frame, code: u62 };
+    const cases = [_]Cases{
+        .{ .frame = cidFrame(3, 0, 3), .code = 0x09 },
+        .{ .frame = cidFrame(3, 4, 3), .code = 0x07 },
+        .{ .frame = cidFrame(2, 0, 3), .code = 0x0a },
+        .{ .frame = .{ .retire_connection_id = 0 }, .code = 0x0a },
+        .{ .frame = .{ .retire_connection_id = 2 }, .code = 0x0a },
+    };
+    for (cases) |case| {
+        var conn = try Connection(16).accept(.{}, testing.io);
+        defer conn.deinit();
+        try receiveCidFrame(&conn, cidFrame(1, 0, 1));
+        try receiveCidFrame(&conn, cidFrame(2, 0, 2));
+
+        const keys: crypto.PacketKeys = .{ .key = @splat(0xaa), .iv = @splat(0xbb), .hp = @splat(0xcc), .suite = .aes_128_gcm };
+        conn.hot.state = .established;
+        conn.app_keys = .{ .client = keys, .server = keys };
+        var plaintext: [64]u8 = undefined;
+        const len = frame.encodeFrame(&plaintext, case.frame);
+        var wire: [256]u8 = undefined;
+        const hdr_len = packet.encodeShortHeader(&wire, &conn.local_cid.bytes, 1, false);
+        crypto.encryptPayload(keys, 1, wire[0..hdr_len], plaintext[0..len], wire[hdr_len..][0 .. len + 16]);
+        crypto.applyHeaderProtection(keys, &wire[0], wire[hdr_len - 4 ..][0..4], wire[hdr_len..][0..16]);
+
+        _ = try conn.processShortHeaderPacket(wire[0 .. hdr_len + len + 16], null);
+        try testing.expectEqual(ConnState.closing, conn.hot.state);
+        const closed = conn.events.pop().?.connection_closed;
+        try testing.expectEqual(case.code, closed.error_code);
+    }
 }
 
 // ============================================================================

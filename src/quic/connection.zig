@@ -195,6 +195,7 @@ const SendMeta = struct {
     /// send_elapsed and depressing BBR's bandwidth estimate.
     queued_ns: i64 = 0,
     frame_info: loss_recovery_mod.SentFrameInfo = .{},
+    dcid_sequence: ?u62 = null,
 };
 
 // ---------------------------------------------------------------------------
@@ -290,13 +291,35 @@ pub const Config = struct {
 // Peer CID table
 // ---------------------------------------------------------------------------
 
-const MAX_PEER_CIDS = 4;
+const PEER_CID_LIMIT = 2;
+const MAX_PENDING_CID_RETIREMENTS = 2 * PEER_CID_LIMIT;
+
+const PeerCid = struct {
+    bytes: [20]u8 = @splat(0),
+    len: u8 = cid_mod.len,
+
+    fn init(bytes: []const u8) PeerCid {
+        var cid: PeerCid = .{ .len = @intCast(bytes.len) };
+        @memcpy(cid.bytes[0..bytes.len], bytes);
+        return cid;
+    }
+
+    fn slice(self: *const PeerCid) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
 
 const PeerCidEntry = struct {
-    cid: ConnectionId,
+    cid: PeerCid = .{},
+    seq: u62 = 0,
+    reset_token: ?[16]u8 = null,
+    valid: bool = false,
+};
+
+const CidRetirement = struct {
     seq: u62,
-    reset_token: [16]u8,
-    valid: bool,
+    state: enum { pending, queued, in_flight } = .pending,
+    packet_number: u64 = 0,
 };
 
 // ---------------------------------------------------------------------------
@@ -426,8 +449,17 @@ pub fn Connection(comptime max_streams: usize) type {
         peer_max_stream_data_bidi_local: u64,
 
         // Peer connection ID table (NEW_CONNECTION_ID)
-        peer_cid_table: [MAX_PEER_CIDS]PeerCidEntry,
-        peer_cid_retire_prior: u62,
+        peer_cid_table: [PEER_CID_LIMIT]PeerCidEntry = @splat(.{}),
+        peer_cid_retire_prior: u62 = 0,
+        peer_dcid_sequence: u62 = 0,
+        cid_retirements: [MAX_PENDING_CID_RETIREMENTS]?CidRetirement = @splat(null),
+        // Keep retired identities for duplicate validation. Only active entries
+        // are eligible for stateless reset matching.
+        retired_peer_cids: std.AutoHashMapUnmanaged(u62, PeerCidEntry) = .empty,
+        retired_peer_sequences: std.AutoHashMapUnmanaged(PeerCid, u62) = .empty,
+        local_cid_retired: bool = false,
+        alt_local_cid_issued: bool = false,
+        alt_local_cid_retired: bool = false,
 
         // Amplification limit tracking (RFC 9000 §8.1.2).
         /// True once the client address has been validated (handshake complete).
@@ -559,7 +591,7 @@ pub fn Connection(comptime max_streams: usize) type {
         /// VN is ignored.
         vn_handled: bool = false,
 
-        /// Alternative local CID advertised to peer via NEW_CONNECTION_ID (sequence=1).
+        /// Local CID with sequence 1, issued in preferred_address or NEW_CONNECTION_ID.
         /// Helps tshark track 1-RTT packets when the primary CID appears in client
         /// long-header DCID before the server's Initial SCID in the trace.
         alt_local_cid: ConnectionId,
@@ -639,8 +671,6 @@ pub fn Connection(comptime max_streams: usize) type {
         /// Total bytes currently staged per epoch (DoS defense: prevents unbounded memory pinning).
         /// Limit: 16KB per epoch. Frames exceeding this are silently dropped.
         crypto_staged_bytes: [3]u32 = [_]u32{ 0, 0, 0 },
-        /// Highest peer-provided sequence in NEW_CONNECTION_ID (monotonic bound for validation).
-        peer_cid_highest_seq: u62 = 0,
 
         /// Deferred ACK flags: set when an ack-eliciting frame is received in an epoch.
         /// Flushed to encrypted ACK packets at the end of receive().
@@ -766,13 +796,6 @@ pub fn Connection(comptime max_streams: usize) type {
                 .local_max_streams_bidi = @min(config.initial_max_streams_bidi, @as(u64, std.math.maxInt(u62))),
                 .local_max_streams_uni = @min(config.initial_max_streams_uni, @as(u64, std.math.maxInt(u62))),
                 .peer_max_stream_data_bidi_local = flow_control.DEFAULT_MAX_STREAM_DATA,
-                .peer_cid_table = @as([MAX_PEER_CIDS]PeerCidEntry, @splat(.{
-                    .cid = .{},
-                    .seq = 0,
-                    .reset_token = @as([16]u8, @splat(0)),
-                    .valid = false,
-                })),
-                .peer_cid_retire_prior = 0,
                 .path_validated = false,
                 .bytes_unvalidated_recv = 0,
                 .bytes_unvalidated_sent = 0,
@@ -892,6 +915,7 @@ pub fn Connection(comptime max_streams: usize) type {
             // window incrementally as the application reads.
             const stream_buf: u64 = @import("stream.zig").STREAM_BUF_SIZE;
             var our_params = transport_params.TransportParams{
+                .active_connection_id_limit = PEER_CID_LIMIT,
                 .initial_max_streams_bidi = @min(config.initial_max_streams_bidi, @as(u64, std.math.maxInt(u62))),
                 .initial_max_streams_uni = @min(config.initial_max_streams_uni, @as(u64, std.math.maxInt(u62))),
                 .initial_source_connection_id = isci,
@@ -984,13 +1008,6 @@ pub fn Connection(comptime max_streams: usize) type {
                 .local_max_streams_bidi = @min(config.initial_max_streams_bidi, @as(u64, std.math.maxInt(u62))),
                 .local_max_streams_uni = @min(config.initial_max_streams_uni, @as(u64, std.math.maxInt(u62))),
                 .peer_max_stream_data_bidi_local = flow_control.DEFAULT_MAX_STREAM_DATA,
-                .peer_cid_table = @as([MAX_PEER_CIDS]PeerCidEntry, @splat(.{
-                    .cid = .{},
-                    .seq = 0,
-                    .reset_token = @as([16]u8, @splat(0)),
-                    .valid = false,
-                })),
-                .peer_cid_retire_prior = 0,
                 .path_validated = true, // Client is not amplification-limited
                 .bytes_unvalidated_recv = 0,
                 .bytes_unvalidated_sent = 0,
@@ -1075,6 +1092,8 @@ pub fn Connection(comptime max_streams: usize) type {
         /// `io`      — I/O handle (needed for TLS key generation).
         pub fn receive(self: *Self, data: []u8, src: SocketAddr, now_ns: i64, ecn_bits: u2, io: std.Io) !void {
             self.current_time_ns = now_ns;
+            if (data.len > cid_mod.len and data[0] & 0x80 == 0 and
+                self.isRetiredLocalCid(data[1..][0..cid_mod.len])) return;
 
             // Flush any unconsumed inline borrows before the recv buffer is overwritten.
             // Sans-IO guarantee: receive() is the only entry that overwrites the buffer,
@@ -1179,6 +1198,7 @@ pub fn Connection(comptime max_streams: usize) type {
             // peer learns immediately when our flow-control window opens.  Without this,
             // the server can exhaust the initial 32 KB window and stall until the client's
             // idle timer fires (~30 s) — by which point the oracle test has timed out.
+            self.flushCidRetirements();
             if (self.hot.state == .established) self.flushControlFrames() catch {};
         }
 
@@ -1195,6 +1215,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 .ack_eliciting = ack_eliciting,
                 .queued_ns = self.current_time_ns,
                 .frame_info = fi,
+                .dcid_sequence = self.peer_dcid_sequence,
             };
             if (ack_eliciting) {
                 self.bytes_queued += sz;
@@ -1219,6 +1240,17 @@ pub fn Connection(comptime max_streams: usize) type {
                 return 0;
             }
             const mask = SEND_QUEUE_DEPTH - 1;
+            // The queue can hold packets prepared before the peer rotated its
+            // DCID. Discard those packets and recover their frames as for loss.
+            while (self.sq_head != self.sq_tail) {
+                const queued = self.sq_meta[self.sq_head & mask];
+                const sequence = queued.dcid_sequence orelse break;
+                if (sequence >= self.peer_cid_retire_prior) break;
+                self.sq_head += 1;
+                if (queued.ack_eliciting) self.bytes_queued -|= queued.size;
+                if (!self.isClosed()) self.recoverUnsentPacket(queued);
+            }
+            if (self.sq_head == self.sq_tail) return 0;
             const meta = self.sq_meta[self.sq_head & mask];
             // Pacing gate: refill tokens and check if we can send.
             // Bypass pacing when nothing is in flight — there is no congestion
@@ -1251,7 +1283,7 @@ pub fn Connection(comptime max_streams: usize) type {
             if (meta.epoch < 2) {
                 while (self.sq_head < self.sq_tail) {
                     const next_meta = self.sq_meta[self.sq_head & mask];
-                    if (next_meta.epoch >= 2) break;
+                    if (next_meta.epoch >= 2 or (next_meta.dcid_sequence orelse self.peer_dcid_sequence) < self.peer_cid_retire_prior) break;
                     const next_slot = &self.sq[self.sq_head & mask];
                     if (total + next_slot.len > out.len) break;
                     @memcpy(out[total..][0..next_slot.len], next_slot.buf[0..next_slot.len]);
@@ -1317,6 +1349,13 @@ pub fn Connection(comptime max_streams: usize) type {
         fn recordSent(self: *Self, meta: anytype, now_ns: i64) void {
             if (meta.epoch < self.firstLossEpoch()) return;
             self.loss.onPacketSent(meta.pn, meta.epoch, meta.size, meta.ack_eliciting, now_ns, meta.queued_ns, meta.frame_info);
+            for (meta.frame_info.frames[0..meta.frame_info.count]) |fi| {
+                if (fi == .retire_connection_id) {
+                    if (self.findCidRetirement(fi.retire_connection_id)) |slot| {
+                        if (slot.*.?.packet_number == meta.pn) slot.*.?.state = .in_flight;
+                    }
+                }
+            }
         }
 
         /// tick() runs neither PTO nor time-threshold loss detection while
@@ -1429,6 +1468,14 @@ pub fn Connection(comptime max_streams: usize) type {
                             // confirmed the client keeps Handshake keys, so a PTO probes
                             // in the Handshake space with the saved CRYPTO (Finished).
                             if (!self.handshake_confirmed) self.retransmitCryptoSaved(1);
+                            // Re-probe outstanding retirements even when the original
+                            // packet could not be declared lost (e.g. no ACKs yet).
+                            for (&self.cid_retirements) |*slot| {
+                                if (slot.*) |*retirement| {
+                                    if (retirement.state == .in_flight) retirement.state = .pending;
+                                }
+                            }
+                            self.flushCidRetirements();
                             if (self.pending_path_challenge) |challenge| {
                                 self.sendPathChallenge(challenge) catch {};
                             } else {
@@ -1592,6 +1639,7 @@ pub fn Connection(comptime max_streams: usize) type {
             if (self.pending_reset_count > 0) self.flushPendingResets() catch {};
 
             // Batch MAX_DATA + MAX_STREAM_DATA into a single 1-RTT packet (coalescing).
+            self.flushCidRetirements();
             if (self.hot.state == .established) self.flushControlFrames() catch {};
         }
 
@@ -1744,6 +1792,10 @@ pub fn Connection(comptime max_streams: usize) type {
 
         pub fn deinit(self: *Self) void {
             self.streams.deinit();
+            self.retired_peer_cids.deinit(std.heap.page_allocator);
+            self.retired_peer_sequences.deinit(std.heap.page_allocator);
+            self.retired_peer_cids = .empty;
+            self.retired_peer_sequences = .empty;
             self.tls_state.deinit();
             std.crypto.secureZero(u8, @as(*volatile [@sizeOf(crypto.InitialKeys)]u8, @ptrCast(&self.initial_keys)));
             std.crypto.secureZero(u8, @as(*volatile [32]u8, @ptrCast(&self.next_client_secret)));
@@ -1923,6 +1975,7 @@ pub fn Connection(comptime max_streams: usize) type {
 
             // Packet type bits 5–4 are NOT header-protected (RFC 9001 §5.4.1).
             const raw_pkt_type = packet.longHeaderType(data[0], ver);
+            if (self.isRetiredLocalCid(raw_dcid)) return skipLongHeaderPacket(data, raw_dcid_len, raw_pkt_type);
 
             // RFC 9000 §9: Discard Initial packets in established state.
             // In established state, all Initial packets (even with matching DCID) must be
@@ -2121,7 +2174,7 @@ pub fn Connection(comptime max_streams: usize) type {
 
                     // Client mode: extract server's SCID from first server Initial.
                     // RFC 9000 §7.2: client switches DCID to server's SCID after first Initial.
-                    if (!self.config.is_server and std.mem.eql(u8, &self.peer_cid.bytes, &ConnectionId.zero.bytes)) {
+                    if (!self.config.is_server and !self.peer_initial_scid_set) {
                         if (data.len >= 6 + raw_dcid_len + 1) {
                             const raw_scid_len = data[6 + raw_dcid_len];
                             if (raw_scid_len <= 20 and data.len >= 6 + raw_dcid_len + 1 + raw_scid_len) {
@@ -2192,7 +2245,9 @@ pub fn Connection(comptime max_streams: usize) type {
                     self.markPnReceived(2, pn);
                     self.bytes_recv += result.consumed;
                     self.pkts_recv += 1;
-                    try self.processFramesZeroRtt(data[payload_start..][0..pt_len], io);
+                    self.processFramesZeroRtt(data[payload_start..][0..pt_len], io, raw_dcid) catch |err| {
+                        self.close(frameErrorCode(err), false, "") catch {};
+                    };
                     return result.consumed;
                 },
                 else => return result.consumed, // ignore retry
@@ -2325,8 +2380,9 @@ pub fn Connection(comptime max_streams: usize) type {
             // Reject packets larger than MAX_PACKET_SIZE (RFC 9000 compliance).
             if (data.len > MAX_PACKET_SIZE) return 0;
 
-            // DCID in short headers = server's SCID = local_cid (always cid_mod.len bytes).
+            // All locally issued CIDs have the same length.
             const our_scid_len: usize = cid_mod.len;
+            if (data.len > our_scid_len and self.isRetiredLocalCid(data[1..][0..our_scid_len])) return data.len;
 
             // Remove header protection in-place on the caller's buffer (zero copy).
             const pn_off = packet.shortHeaderPnOffset(our_scid_len);
@@ -2456,17 +2512,22 @@ pub fn Connection(comptime max_streams: usize) type {
             self.bytes_recv += data.len;
             self.pkts_recv += 1;
             // Process frames from in-place decrypted plaintext (zero copy).
-            self.processFrames(data[payload_start..][0..pt_len], 2, io) catch |err| {
-                const code: u62 = switch (err) {
-                    error.FlowControlViolation => 0x03,
-                    error.StreamLimitError => 0x04,
-                    error.StreamStateError => 0x05,
-                    error.FrameEncodingError => 0x07,
-                    else => 0x0a,
-                };
-                self.close(code, false, "") catch {};
+            self.processFramesInner(data[payload_start..][0..pt_len], 2, io, false, data[1..][0..our_scid_len]) catch |err| {
+                self.close(frameErrorCode(err), false, "") catch {};
             };
             return data.len;
+        }
+
+        fn frameErrorCode(err: anyerror) u62 {
+            return switch (err) {
+                error.FlowControlViolation => 0x03,
+                error.StreamLimitError => 0x04,
+                error.StreamStateError => 0x05,
+                error.FrameEncodingError => 0x07,
+                error.ConnectionIdLimitError => 0x09,
+                error.OutOfMemory => 0x01,
+                else => 0x0a,
+            };
         }
 
         /// RFC 9000 §10.3: check if the last 16 bytes of a received packet match any
@@ -2495,7 +2556,9 @@ pub fn Connection(comptime max_streams: usize) type {
         fn checkStatelessResetToken(self: *Self, token: *const [16]u8) bool {
             for (&self.peer_cid_table) |*entry| {
                 if (!entry.valid) continue;
-                if (std.crypto.timing_safe.eql([16]u8, entry.reset_token, token.*)) return true;
+                if (entry.reset_token) |expected| {
+                    if (std.crypto.timing_safe.eql([16]u8, expected, token.*)) return true;
+                }
             }
             return false;
         }
@@ -2548,14 +2611,14 @@ pub fn Connection(comptime max_streams: usize) type {
         }
 
         pub fn processFrames(self: *Self, plaintext: []const u8, epoch: u8, io: ?std.Io) !void {
-            return self.processFramesInner(plaintext, epoch, io, false);
+            return self.processFramesInner(plaintext, epoch, io, false, &self.local_cid.bytes);
         }
 
-        fn processFramesZeroRtt(self: *Self, plaintext: []const u8, io: ?std.Io) !void {
-            return self.processFramesInner(plaintext, 2, io, true);
+        fn processFramesZeroRtt(self: *Self, plaintext: []const u8, io: ?std.Io, dcid: []const u8) !void {
+            return self.processFramesInner(plaintext, 2, io, true, dcid);
         }
 
-        fn processFramesInner(self: *Self, plaintext: []const u8, epoch: u8, io: ?std.Io, is_zero_rtt: bool) !void {
+        fn processFramesInner(self: *Self, plaintext: []const u8, epoch: u8, io: ?std.Io, is_zero_rtt: bool, dcid: []const u8) !void {
             var pos: usize = 0;
             while (pos < plaintext.len) {
                 // RFC 9000 §12.4: a malformed frame MUST trigger FRAME_ENCODING_ERROR.
@@ -2669,8 +2732,8 @@ pub fn Connection(comptime max_streams: usize) type {
                     .max_streams_uni => |v| {
                         if (v > self.peer_max_streams_uni) self.peer_max_streams_uni = v;
                     },
-                    .new_connection_id => |ncid| self.processNewConnectionId(ncid),
-                    .retire_connection_id => {}, // silently consumed — single-CID server
+                    .new_connection_id => |ncid| try self.applyNewConnectionId(ncid),
+                    .retire_connection_id => |seq| try self.processRetireConnectionId(seq, dcid),
                     // RFC 9000 §4.1: when the peer signals it is blocked on flow
                     // control, respond with updated credits on the next tick().
                     .data_blocked => self.pending_max_data = true,
@@ -2781,6 +2844,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 .server => |*s| {
                     if (s.state == .wait_client_hello) {
                         var our_params = transport_params.TransportParams{
+                            .active_connection_id_limit = PEER_CID_LIMIT,
                             .initial_max_streams_bidi = self.local_max_streams_bidi,
                             .initial_max_streams_uni = self.local_max_streams_uni,
                         };
@@ -2832,6 +2896,7 @@ pub fn Connection(comptime max_streams: usize) type {
                             var pa_cid: [20]u8 = @as([20]u8, @splat(0));
                             const pa_cid_len = self.alt_local_cid.bytes.len;
                             @memcpy(pa_cid[0..pa_cid_len], &self.alt_local_cid.bytes);
+                            self.alt_local_cid_issued = true;
                             our_params.preferred_address = transport_params.PreferredAddress{
                                 .ipv4_addr = ipv4,
                                 .ipv4_port = self.config.preferred_addr_ipv4_port,
@@ -2917,6 +2982,11 @@ pub fn Connection(comptime max_streams: usize) type {
             @memcpy(self.peer_initial_scid[0..scid.len], scid);
             self.peer_initial_scid_len = @intCast(scid.len);
             self.peer_initial_scid_set = true;
+            if (scid.len != 0) self.peer_cid_table[0] = .{
+                .cid = PeerCid.init(scid),
+                .seq = 0,
+                .valid = true,
+            };
         }
 
         /// True once the TLS state machine has decoded the peer's transport
@@ -3091,17 +3161,15 @@ pub fn Connection(comptime max_streams: usize) type {
 
             self.peer_disable_migration = params.disable_active_migration;
 
-            // RFC 9000 §18.2: server sends stateless_reset_token for its initial
-            // connection ID in transport parameters. Store it in peer_cid_table so
-            // checkStatelessResetToken() can match a reset using the initial CID.
-            // The client always uses peer_cid (= server SCID from handshake) as DCID.
             if (!self.config.is_server) {
-                if (params.stateless_reset_token) |tok| {
-                    self.peer_cid_table[0] = .{
+                // The initial SCID is sequence 0 and preferred_address is sequence 1.
+                if (self.peer_cid_table[0].valid) self.peer_cid_table[0].reset_token = params.stateless_reset_token;
+                if (params.preferred_address) |preferred| {
+                    self.peer_cid_table[1] = .{
+                        .cid = PeerCid.init(preferred.cid[0..preferred.cid_len]),
+                        .seq = 1,
+                        .reset_token = preferred.reset_token,
                         .valid = true,
-                        .seq = 0,
-                        .cid = self.peer_cid,
-                        .reset_token = tok,
                     };
                 }
             }
@@ -3368,6 +3436,9 @@ pub fn Connection(comptime max_streams: usize) type {
             for (result.acked_frames[0..result.acked_frame_count]) |fi| {
                 for (fi.frames[0..fi.count]) |frame_info| {
                     switch (frame_info) {
+                        .retire_connection_id => |seq| {
+                            if (self.findCidRetirement(seq)) |slot| slot.* = null;
+                        },
                         .handshake_done => {
                             // Remove any NewSessionTicket still in bif: it cannot be
                             // retransmitted (drainPendingCryptoRetx skips epoch>=2), so
@@ -3436,68 +3507,84 @@ pub fn Connection(comptime max_streams: usize) type {
             var stream_retx_buf: [MAX_SEND_PACKET_SIZE]u8 = undefined;
             for (result.lost_frames[0..result.lost_frame_count], result.lost_epochs[0..result.lost_frame_count]) |fi, epoch| {
                 for (fi.frames[0..fi.count]) |frame_info| {
-                    switch (frame_info) {
-                        .stream => |s| {
-                            if (self.streams.get(s.stream_id)) |st| {
-                                // Cap read to the original frame length to avoid encoding
-                                // more than was originally sent (getSendData may return
-                                // adjacent buffered data beyond the lost frame boundary).
-                                const n = @min(st.getSendData(s.offset, &stream_retx_buf), s.len);
-                                if (n > 0 or s.fin) {
-                                    // Cap retransmission queueing to avoid bytes_queued
-                                    // exceeding cwnd.  When bytes_queued is already at
-                                    // or above cwnd, defer remaining retransmissions.
-                                    const enqueued = enq: {
-                                        if (self.bytes_queued + n + 64 > self.congestion.cwnd) break :enq false;
-                                        self.encryptAndEnqueueStreamFrame(
-                                            s.stream_id,
-                                            s.offset,
-                                            stream_retx_buf[0..n],
-                                            s.fin,
-                                        ) catch break :enq false;
-                                        break :enq true;
-                                    };
-                                    if (!enqueued) {
-                                        self.deferStreamRetx(s.stream_id, s.offset, @intCast(n), s.fin);
-                                    }
-                                }
-                            }
-                        },
-                        .handshake_done => {
-                            self.pending_handshake_done = true;
-                        },
-                        .max_data => {
-                            self.pending_max_data = true;
-                        },
-                        .max_streams_bidi => |max_bidi| {
-                            self.pending_max_streams_bidi = max_bidi;
-                        },
-                        .max_streams_uni => |max_uni| {
-                            self.pending_max_streams_uni = max_uni;
-                        },
-                        .ping => {
-                            self.queuePing() catch {};
-                        },
-                        .reset_stream => |rs| {
-                            self.queueResetStream(rs.stream_id, rs.error_code, rs.final_size) catch {};
-                        },
-                        .connection_close => {
-                            self.queueConnectionClose() catch {};
-                        },
-                        .crypto_frame => |cf| {
-                            // Queue lost CRYPTO frame for immediate retransmission.
-                            if (self.crypto_pending_retx_count < MAX_PENDING_RETX) {
-                                self.crypto_pending_retx[self.crypto_pending_retx_count] = .{
-                                    .epoch = epoch,
-                                    .offset = cf.offset,
-                                    .len = cf.len,
-                                };
-                                self.crypto_pending_retx_count += 1;
-                            }
-                        },
-                        .max_stream_data, .none => {},
-                    }
+                    self.recoverLostFrame(frame_info, epoch, &stream_retx_buf);
                 }
+            }
+        }
+
+        fn recoverUnsentPacket(self: *Self, meta: SendMeta) void {
+            if (!meta.ack_eliciting) self.sendEncryptedAck(meta.epoch) catch {};
+            var stream_retx_buf: [MAX_SEND_PACKET_SIZE]u8 = undefined;
+            for (meta.frame_info.frames[0..meta.frame_info.count]) |fi| {
+                self.recoverLostFrame(fi, meta.epoch, &stream_retx_buf);
+            }
+            self.flushCidRetirements();
+        }
+
+        fn recoverLostFrame(self: *Self, frame_info: loss_recovery_mod.FrameInfo, epoch: u8, stream_retx_buf: []u8) void {
+            switch (frame_info) {
+                .stream => |s| {
+                    if (self.streams.get(s.stream_id)) |st| {
+                        // Cap read to the original frame length to avoid encoding
+                        // more than was originally sent (getSendData may return
+                        // adjacent buffered data beyond the lost frame boundary).
+                        const n = @min(st.getSendData(s.offset, stream_retx_buf), s.len);
+                        if (n > 0 or s.fin) {
+                            // Cap retransmission queueing to avoid bytes_queued
+                            // exceeding cwnd.  When bytes_queued is already at
+                            // or above cwnd, defer remaining retransmissions.
+                            const enqueued = enq: {
+                                if (self.bytes_queued + n + 64 > self.congestion.cwnd) break :enq false;
+                                self.encryptAndEnqueueStreamFrame(
+                                    s.stream_id,
+                                    s.offset,
+                                    stream_retx_buf[0..n],
+                                    s.fin,
+                                ) catch break :enq false;
+                                break :enq true;
+                            };
+                            if (!enqueued) {
+                                self.deferStreamRetx(s.stream_id, s.offset, @intCast(n), s.fin);
+                            }
+                        }
+                    }
+                },
+                .handshake_done => {
+                    self.pending_handshake_done = true;
+                },
+                .max_data => {
+                    self.pending_max_data = true;
+                },
+                .max_streams_bidi => |max_bidi| {
+                    self.pending_max_streams_bidi = max_bidi;
+                },
+                .max_streams_uni => |max_uni| {
+                    self.pending_max_streams_uni = max_uni;
+                },
+                .ping => {
+                    self.queuePing() catch {};
+                },
+                .reset_stream => |rs| {
+                    self.queueResetStream(rs.stream_id, rs.error_code, rs.final_size) catch {};
+                },
+                .connection_close => {
+                    self.queueConnectionClose() catch {};
+                },
+                .crypto_frame => |cf| {
+                    // Queue lost CRYPTO frame for immediate retransmission.
+                    if (self.crypto_pending_retx_count < MAX_PENDING_RETX) {
+                        self.crypto_pending_retx[self.crypto_pending_retx_count] = .{
+                            .epoch = epoch,
+                            .offset = cf.offset,
+                            .len = cf.len,
+                        };
+                        self.crypto_pending_retx_count += 1;
+                    }
+                },
+                .retire_connection_id => |seq| {
+                    if (self.findCidRetirement(seq)) |slot| slot.*.?.state = .pending;
+                },
+                .max_stream_data, .none => {},
             }
         }
 
@@ -4078,7 +4165,7 @@ pub fn Connection(comptime max_streams: usize) type {
             self.crypto_send_offset[2] += nst_len;
         }
 
-        /// Send a HANDSHAKE_DONE + NEW_CONNECTION_ID packet.
+        /// Send HANDSHAKE_DONE and advertise the alternate CID if needed.
         /// idle_deadline_ns is managed by reserveSendSlot's idle_sent_ae logic:
         /// retransmits don't reset the clock because idle_sent_ae is already true.
         fn queueHandshakeDone(self: *Self, is_retransmit: bool) !void {
@@ -4086,20 +4173,23 @@ pub fn Connection(comptime max_streams: usize) type {
             const pn = self.hot.tx_pn[2]; // pn of the packet about to be sent
             var pos: usize = 0;
             pos += frame.encodeFrame(self.pkt_scratch[pos..], .handshake_done);
-            var ncid_frame = frame.NewConnectionIdFrame{
-                .sequence_number = 1,
-                .retire_prior_to = 0,
-                .cid = undefined,
-                .cid_len = @intCast(self.alt_local_cid.bytes.len),
-                .stateless_reset_token = self.alt_local_reset_token,
-            };
-            @memcpy(ncid_frame.cid[0..self.alt_local_cid.bytes.len], &self.alt_local_cid.bytes);
-            pos += frame.encodeFrame(self.pkt_scratch[pos..], .{ .new_connection_id = ncid_frame });
+            const advertise_alt = self.config.preferred_addr_ipv4 == null and !self.alt_local_cid_retired;
+            if (advertise_alt) {
+                const cid = PeerCid.init(&self.alt_local_cid.bytes);
+                pos += frame.encodeFrame(self.pkt_scratch[pos..], .{ .new_connection_id = .{
+                    .sequence_number = 1,
+                    .retire_prior_to = 0,
+                    .cid = cid.bytes,
+                    .cid_len = cid.len,
+                    .stateless_reset_token = self.alt_local_reset_token,
+                } });
+            }
 
             var fi = loss_recovery_mod.SentFrameInfo{};
             fi.frames[0] = .handshake_done;
             fi.count = 1;
             _ = try self.sendShortHeaderPacket(pos, fi, true);
+            if (advertise_alt) self.alt_local_cid_issued = true;
             self.handshake_done_pn = pn;
             // Arm the HSDONE retransmit timer: if this HSDONE is not ACKed by the
             // next PTO interval (or 200ms fallback), re-queue it.  This ensures
@@ -4955,48 +5045,139 @@ pub fn Connection(comptime max_streams: usize) type {
             self.sq_tail -%= 1;
         }
 
-        /// Process a NEW_CONNECTION_ID frame: store the CID and retire entries below retire_prior_to.
-        /// Security: Validate sequence number is monotonic and not excessively large (DoS defense).
+        fn rememberRetiredPeerCid(self: *Self, entry: PeerCidEntry) !void {
+            const allocator = std.heap.page_allocator;
+            for (&self.cid_retirements) |*slot| {
+                if (slot.* == null) {
+                    try self.retired_peer_cids.ensureUnusedCapacity(allocator, 1);
+                    try self.retired_peer_sequences.ensureUnusedCapacity(allocator, 1);
+                    slot.* = .{ .seq = entry.seq };
+                    self.retired_peer_cids.putAssumeCapacityNoClobber(entry.seq, entry);
+                    self.retired_peer_sequences.putAssumeCapacityNoClobber(entry.cid, entry.seq);
+                    return;
+                }
+            }
+            return error.ConnectionIdLimitError;
+        }
+
+        fn checkPeerCidIdentity(known: PeerCidEntry, received: PeerCidEntry) !void {
+            if (!std.mem.eql(u8, known.cid.slice(), received.cid.slice()) or
+                !std.meta.eql(known.reset_token, received.reset_token)) return error.ProtocolViolation;
+        }
+
+        /// Apply a peer CID announcement outside the packet parser.
         pub fn processNewConnectionId(self: *Self, ncid: frame.NewConnectionIdFrame) void {
-            // RFC 9000 §19.15: reject CIDs that are already retired.
-            if (ncid.sequence_number < self.peer_cid_retire_prior) return;
+            self.applyNewConnectionId(ncid) catch |err| self.close(frameErrorCode(err), false, "") catch {};
+        }
 
-            // Security: Sequence number must not exceed current_max + 1000 (DoS defense).
-            // This prevents attacker from causing unbounded sequence space exploration.
-            // Note: we do NOT reject seq < peer_cid_highest_seq because frames may arrive
-            // out-of-order; RFC 9000 only requires rejection when seq < retire_prior_to.
-            const max_allowed_seq = self.peer_cid_highest_seq +| 1000;
-            if (ncid.sequence_number > max_allowed_seq) return;
+        fn applyNewConnectionId(self: *Self, ncid: frame.NewConnectionIdFrame) !void {
+            if (ncid.retire_prior_to > ncid.sequence_number or ncid.cid_len == 0 or ncid.cid_len > ncid.cid.len)
+                return error.FrameEncodingError;
+            if (self.peer_initial_scid_set and self.peer_initial_scid_len == 0)
+                return error.ProtocolViolation;
 
-            // Update the highest-seen sequence number
-            if (ncid.sequence_number > self.peer_cid_highest_seq) {
-                self.peer_cid_highest_seq = ncid.sequence_number;
+            const entry: PeerCidEntry = .{
+                .cid = PeerCid.init(ncid.cid[0..ncid.cid_len]),
+                .seq = ncid.sequence_number,
+                .reset_token = ncid.stateless_reset_token,
+                .valid = true,
+            };
+            if (self.retired_peer_cids.get(entry.seq)) |known| {
+                try checkPeerCidIdentity(known, entry);
+                return;
+            }
+            if (self.retired_peer_sequences.contains(entry.cid)) return error.ProtocolViolation;
+
+            var duplicate = false;
+            for (self.peer_cid_table) |known| {
+                if (!known.valid) continue;
+                if (known.seq == entry.seq) {
+                    try checkPeerCidIdentity(known, entry);
+                    duplicate = true;
+                } else if (std.mem.eql(u8, known.cid.slice(), entry.cid.slice())) {
+                    return error.ProtocolViolation;
+                }
             }
 
-            // Update the retire-prior-to pointer (monotonically increasing).
-            if (ncid.retire_prior_to > self.peer_cid_retire_prior) {
-                self.peer_cid_retire_prior = ncid.retire_prior_to;
-                // Invalidate any stored CIDs that are now below the threshold.
-                for (&self.peer_cid_table) |*entry| {
-                    if (entry.valid and entry.seq < ncid.retire_prior_to) {
-                        entry.valid = false;
+            self.peer_cid_retire_prior = @max(self.peer_cid_retire_prior, ncid.retire_prior_to);
+            if (self.peer_dcid_sequence < self.peer_cid_retire_prior) {
+                self.peer_dcid_sequence = entry.seq;
+                @memcpy(self.peer_scid[0..entry.cid.len], entry.cid.slice());
+                self.peer_scid_len = entry.cid.len;
+                @memset(&self.peer_cid.bytes, 0);
+                const n = @min(entry.cid.len, cid_mod.len);
+                @memcpy(self.peer_cid.bytes[0..n], entry.cid.bytes[0..n]);
+            }
+
+            for (&self.peer_cid_table) |*known| {
+                if (known.valid and known.seq < self.peer_cid_retire_prior) {
+                    try self.rememberRetiredPeerCid(known.*);
+                    known.* = .{};
+                }
+            }
+
+            if (entry.seq < self.peer_cid_retire_prior) {
+                try self.rememberRetiredPeerCid(entry);
+                return;
+            }
+
+            if (!duplicate) {
+                for (&self.peer_cid_table) |*known| {
+                    if (!known.valid) {
+                        known.* = entry;
+                        break;
                     }
-                }
+                } else return error.ConnectionIdLimitError;
             }
+        }
 
-            // Store in the first free slot.
-            for (&self.peer_cid_table) |*entry| {
-                if (!entry.valid) {
-                    var new_cid: ConnectionId = .{};
-                    const copy_len = @min(@as(usize, ncid.cid_len), cid_mod.len);
-                    @memcpy(new_cid.bytes[0..copy_len], ncid.cid[0..copy_len]);
-                    entry.cid = new_cid;
-                    entry.seq = ncid.sequence_number;
-                    entry.reset_token = ncid.stateless_reset_token;
-                    entry.valid = true;
-                    break;
+        fn findCidRetirement(self: *Self, seq: u62) ?*?CidRetirement {
+            for (&self.cid_retirements) |*slot| {
+                if (slot.* != null and slot.*.?.seq == seq) return slot;
+            }
+            return null;
+        }
+
+        fn flushCidRetirements(self: *Self) void {
+            if (self.hot.state != .established) return;
+            for (&self.cid_retirements) |*slot| {
+                if (slot.*) |*retirement| {
+                    if (retirement.state == .queued) continue;
+                    if (retirement.state == .in_flight and self.loss.sent.get(retirement.packet_number, 2) != null)
+                        continue;
+                    const pos = frame.encodeFrame(&self.pkt_scratch, .{ .retire_connection_id = retirement.seq });
+                    var fi = loss_recovery_mod.SentFrameInfo{ .count = 1 };
+                    fi.frames[0] = .{ .retire_connection_id = retirement.seq };
+                    retirement.packet_number = self.sendShortHeaderPacket(pos, fi, true) catch return;
+                    retirement.state = .queued;
                 }
             }
+        }
+
+        /// Return whether a locally issued CID still routes to this connection.
+        pub fn acceptsLocalCid(self: *const Self, dcid: []const u8) bool {
+            return (!self.local_cid_retired and std.mem.eql(u8, &self.local_cid.bytes, dcid)) or
+                (self.alt_local_cid_issued and !self.alt_local_cid_retired and
+                    std.mem.eql(u8, &self.alt_local_cid.bytes, dcid));
+        }
+
+        pub fn isRetiredLocalCid(self: *const Self, dcid: []const u8) bool {
+            return (self.local_cid_retired and std.mem.eql(u8, &self.local_cid.bytes, dcid)) or
+                (self.alt_local_cid_retired and std.mem.eql(u8, &self.alt_local_cid.bytes, dcid));
+        }
+
+        fn processRetireConnectionId(self: *Self, seq: u62, dcid: []const u8) !void {
+            const cid = switch (seq) {
+                0 => &self.local_cid.bytes,
+                1 => if (self.alt_local_cid_issued) &self.alt_local_cid.bytes else return error.ProtocolViolation,
+                else => return error.ProtocolViolation,
+            };
+            if (std.mem.eql(u8, cid, dcid)) return error.ProtocolViolation;
+
+            // This connection issues a fixed set. A valid packet retiring one
+            // of these IDs must arrive on a different, still-active local ID.
+            if (!self.acceptsLocalCid(dcid)) return error.ProtocolViolation;
+            if (seq == 0) self.local_cid_retired = true else self.alt_local_cid_retired = true;
         }
 
         /// Queue a MAX_STREAM_DATA frame advertising `new_max` bytes for `stream_id`.

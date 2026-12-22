@@ -48,6 +48,7 @@ pub const FrameInfo = union(enum) {
     crypto_frame: struct { offset: u62, len: u16 },
     ping,
     handshake_done,
+    retire_connection_id: u62,
     max_data: u62,
     max_stream_data: struct { stream_id: u62, max_data: u62 },
     max_streams_bidi: u62,

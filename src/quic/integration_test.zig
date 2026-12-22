@@ -422,6 +422,85 @@ test "pair: client → server data transfer" {
     try std.testing.expectEqual(@as(usize, 16384), received);
 }
 
+test "CID lifecycle: preferred-address CID rotation during a transfer survives a lost retirement" {
+    const testing = std.testing;
+    const io = testing.io;
+    const frame = @import("frame.zig");
+    var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 8989 });
+    var server = try Connection(16).accept(.{
+        .preferred_addr_ipv4 = .{ 127, 0, 0, 1 },
+        .preferred_addr_ipv4_port = 4434,
+    }, io);
+    defer server.deinit();
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
+    defer client.deinit();
+    try testing.expect(try sim.runPairHandshake(&client, &server, io));
+    try sim.runPairIdle(&client, &server, io);
+
+    var payload: [2048]u8 = undefined;
+    for (&payload, 0..) |*byte, i| byte.* = @truncate(i *% 31 + i / 256);
+    try client.streamSend(0, payload[0..1024], false);
+    sim.drainEndpointSend(&client, .c2s);
+    sim.advanceTo(sim.nextDeliveryTime().?);
+    const first_chunk = sim.deliver().?;
+    try server.receive(first_chunk.data, CLIENT_ADDR, sim.now_ns, 0, io);
+    var received: [2048]u8 = undefined;
+    // Read while the simulator's in-order receive buffer still holds the data.
+    try testing.expectEqual(@as(usize, 1024), server.streamRecv(0, received[0..1024]));
+    try sim.runPairIdle(&client, &server, io);
+
+    // The preferred-address CID already counts toward the advertised limit.
+    var cid: [20]u8 = @splat(0x89);
+    var pos = frame.encodeFrame(&client.pkt_scratch, .{ .new_connection_id = .{
+        .sequence_number = 2,
+        .retire_prior_to = 0,
+        .cid = cid,
+        .cid_len = 8,
+        .stateless_reset_token = @splat(0x89),
+    } });
+    try testing.expectError(error.ConnectionIdLimitError, client.processFrames(client.pkt_scratch[0..pos], 2, null));
+
+    // Queue the rest of the stream before the rotation reaches the client.
+    try client.streamSend(0, payload[1024..], true);
+    @memcpy(cid[0..8], &server.alt_local_cid.bytes);
+    pos = frame.encodeFrame(&server.pkt_scratch, .{ .new_connection_id = .{
+        .sequence_number = 1,
+        .retire_prior_to = 1,
+        .cid = cid,
+        .cid_len = 8,
+        .stateless_reset_token = server.alt_local_reset_token,
+    } });
+    _ = try server.sendShortHeaderPacket(pos, null, true);
+    sim.drainEndpointSend(&server, .s2c);
+    sim.advanceTo(sim.nextDeliveryTime().?);
+    const rotation = sim.deliver().?;
+    const server_addr: SocketAddr = .{ .v4 = .{ .addr = .{ 127, 0, 0, 1 }, .port = 4433 } };
+    try client.receive(rotation.data, server_addr, sim.now_ns, 0, io);
+
+    // Drop the first retirement packet. Every packet that leaves the client
+    // after the rotation must already be addressed to the replacement CID.
+    var dropped = false;
+    var out: [1500]u8 = undefined;
+    while (true) {
+        const n = client.send(&out, sim.now_ns);
+        if (n == 0) break;
+        try testing.expectEqualSlices(u8, &server.alt_local_cid.bytes, out[1..9]);
+        if (!dropped and client.cid_retirements[0].?.state == .in_flight) {
+            dropped = true;
+        } else {
+            sim.send(out[0..n], .c2s);
+        }
+    }
+    try testing.expect(dropped);
+    try testing.expect(server.acceptsLocalCid(&server.local_cid.bytes));
+    try sim.runPairIdle(&client, &server, io);
+    try testing.expect(!server.acceptsLocalCid(&server.local_cid.bytes));
+    try testing.expect(client.cid_retirements[0] == null);
+    try testing.expectEqual(@as(usize, 1024), server.streamRecv(0, received[1024..]));
+    try testing.expectEqualSlices(u8, &payload, &received);
+    try testing.expect(server.streamFinished(0));
+}
+
 test "pair: server → client data transfer" {
     const io = std.testing.io;
     var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9002 });
