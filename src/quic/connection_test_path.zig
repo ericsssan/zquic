@@ -1,0 +1,969 @@
+//! When the peer address, the idle timer, the ECN counters and the amplification
+//! budget change (RFC 9000 §8, §9.1-§9.4, §10.1, §13.4.1).
+
+const std = @import("std");
+const testing = std.testing;
+const conn_mod = @import("connection.zig");
+const frame = @import("frame.zig");
+const packet = @import("packet.zig");
+const varint = @import("varint.zig");
+const NetSim = @import("netsim.zig").NetSim;
+const Conn = conn_mod.Connection(16);
+const SocketAddr = conn_mod.SocketAddr;
+
+const CLIENT_ADDR: SocketAddr = .{ .v4 = .{ .addr = .{ 127, 0, 0, 1 }, .port = 12345 } };
+const SERVER_ADDR: SocketAddr = .{ .v4 = .{ .addr = .{ 127, 0, 0, 1 }, .port = 4433 } };
+const NEW_ADDR: SocketAddr = .{ .v4 = .{ .addr = .{ 10, 0, 0, 7 }, .port = 5555 } };
+const OTHER_ADDR: SocketAddr = .{ .v4 = .{ .addr = .{ 10, 9, 9, 9 }, .port = 6666 } };
+
+const ECT0 = 2;
+const CE = 3;
+const MS = 1_000_000;
+
+const Role = enum { server, client };
+const ROLES = [_]Role{ .server, .client };
+const CHALLENGE: frame.Frame = .{ .path_challenge = .{ .data = @splat(0x5a) } };
+
+/// Everything a datagram that is not accepted must leave alone.
+const State = struct {
+    addr: SocketAddr,
+    path_validated: bool,
+    queued: usize,
+    challenge: ?[8]u8,
+    idle: ?i64,
+    ect0: [3]u64,
+    ce: [3]u64,
+    budget: [2]u64,
+
+    fn of(c: *const Conn) State {
+        return .{
+            .addr = c.peer_addr,
+            .path_validated = c.path_validated,
+            .queued = c.sendQueueLen(),
+            .challenge = c.pending_path_challenge,
+            .idle = c.idle_deadline_ns,
+            .ect0 = c.ecn_ect0_recv,
+            .ce = c.ecn_ce_recv,
+            .budget = .{ c.bytes_unvalidated_recv, c.bytes_unvalidated_sent },
+        };
+    }
+};
+
+/// A client and a server. `rx` is the endpoint under test, `tx` its peer.
+const Pair = struct {
+    sim: NetSim,
+    server: Conn,
+    client: Conn,
+    role: Role,
+    now: i64 = 0,
+    buf: [1500]u8 = undefined,
+
+    fn create(role: Role, server_config: conn_mod.Config, io: std.Io) !*Pair {
+        const p = try testing.allocator.create(Pair);
+        errdefer testing.allocator.destroy(p);
+        p.* = .{ .sim = NetSim.init(.{ .seed = 9000 }), .server = undefined, .client = undefined, .role = role };
+        p.server = try Conn.accept(server_config, io);
+        p.client = try Conn.connect(.{ .insecure_skip_server_verification = true }, io);
+        return p;
+    }
+
+    fn established(role: Role, io: std.Io) !*Pair {
+        const p = try create(role, .{}, io);
+        errdefer p.destroy();
+        try testing.expect(try p.sim.runPairHandshake(&p.client, &p.server, io));
+        try p.sim.runPairIdle(&p.client, &p.server, io);
+        p.now = p.sim.now_ns;
+        while (p.rx().pollEvent()) |_| {}
+        try testing.expectEqual(@as(usize, 0), p.rx().sendQueueLen());
+        try testing.expectEqual(@as(usize, 0), p.tx().sendQueueLen());
+        return p;
+    }
+
+    fn destroy(p: *Pair) void {
+        p.client.deinit();
+        p.server.deinit();
+        testing.allocator.destroy(p);
+    }
+
+    fn rx(p: *Pair) *Conn {
+        return if (p.role == .server) &p.server else &p.client;
+    }
+
+    fn tx(p: *Pair) *Conn {
+        return if (p.role == .server) &p.client else &p.server;
+    }
+
+    fn txAddr(p: *Pair) SocketAddr {
+        return if (p.role == .server) CLIENT_ADDR else SERVER_ADDR;
+    }
+
+    /// One 1-RTT packet from the peer with `frames`.
+    fn build(p: *Pair, buf: []u8, frames: []const frame.Frame) ![]u8 {
+        const t = p.tx();
+        var pos: usize = 0;
+        for (frames) |f| pos += frame.encodeFrame(t.pkt_scratch[pos..], f);
+        _ = try t.sendShortHeaderPacket(pos, null, false);
+        const n = t.send(buf, p.now);
+        try testing.expect(n > 0);
+        try testing.expectEqual(@as(usize, 0), t.sendQueueLen());
+        return buf[0..n];
+    }
+
+    fn deliver(p: *Pair, data: []u8, src: SocketAddr, ecn: u2, io: std.Io) !void {
+        p.now += MS;
+        try p.rx().receive(data, src, p.now, ecn, io);
+    }
+
+    fn sendFrames(p: *Pair, frames: []const frame.Frame, src: SocketAddr, ecn: u2, io: std.Io) !usize {
+        const data = try p.build(&p.buf, frames);
+        try p.deliver(data, src, ecn, io);
+        return data.len;
+    }
+
+    fn idleFromNow(p: *Pair) ?i64 {
+        return p.now + p.rx().idle_timeout_i64;
+    }
+
+    /// Discard what the endpoint under test has queued.
+    fn drain(p: *Pair) void {
+        var buf: [1500]u8 = undefined;
+        while (p.rx().send(&buf, p.now) > 0) {}
+    }
+
+    /// Hand the queued datagrams that go to `addr` to the peer, and return its
+    /// answers from `addr`. Datagrams to other addresses are lost.
+    fn exchange(p: *Pair, addr: SocketAddr, io: std.Io) !void {
+        var buf: [1500]u8 = undefined;
+        while (true) {
+            const n = p.rx().send(&buf, p.now);
+            if (n == 0) break;
+            if (!p.rx().sendAddr().eql(addr)) continue;
+            const from = if (p.role == .server) SERVER_ADDR else CLIENT_ADDR;
+            try p.tx().receive(buf[0..n], from, p.now, 0, io);
+        }
+        while (true) {
+            const n = p.tx().send(&buf, p.now);
+            if (n == 0) return;
+            try p.deliver(buf[0..n], addr, 0, io);
+        }
+    }
+};
+
+fn junk(c: *const Conn, buf: *[60]u8, long: bool) []u8 {
+    for (buf, 0..) |*b, i| b.* = @truncate(i *% 37 +% 11);
+    if (long) {
+        buf[0] = 0xe0; // Handshake
+        std.mem.writeInt(u32, buf[1..5], packet.QUIC_VERSION_1, .big);
+        buf[5] = 8;
+        buf[6..14].* = c.local_cid.bytes;
+        buf[14] = 0;
+        buf[15] = 44;
+    } else {
+        buf[0] = 0x43;
+        buf[1..9].* = c.local_cid.bytes;
+    }
+    return buf;
+}
+
+test "path: the address changes only with an accepted packet" {
+    const io = testing.io;
+    for (ROLES) |role| {
+        const p = try Pair.established(role, io);
+        defer p.destroy();
+        const before = State.of(p.rx());
+        var buf: [60]u8 = undefined;
+        for ([_]bool{ false, true }) |long| {
+            p.deliver(junk(p.rx(), &buf, long), NEW_ADDR, ECT0, io) catch {};
+            try testing.expectEqualDeep(before, State.of(p.rx()));
+        }
+        // A real packet with one changed bit, and one from the peer address.
+        for ([_]SocketAddr{ NEW_ADDR, p.txAddr() }) |src| {
+            const data = try p.build(&p.buf, &.{.ping});
+            data[data.len - 1] ^= 1;
+            try p.deliver(data, src, CE, io);
+            try testing.expectEqualDeep(before, State.of(p.rx()));
+        }
+        try testing.expectEqual(@as(?conn_mod.Event, null), p.rx().pollEvent());
+    }
+}
+
+test "path: a duplicate does not change the address" {
+    const io = testing.io;
+    for (ROLES) |role| {
+        const p = try Pair.established(role, io);
+        defer p.destroy();
+        const data = try p.build(&p.buf, &.{.ping});
+        var copy: [1500]u8 = undefined;
+        @memcpy(copy[0..data.len], data);
+        try p.deliver(data, p.txAddr(), ECT0, io);
+        try testing.expectEqual([3]u64{ 0, 0, 1 }, p.rx().ecn_ect0_recv);
+        p.drain();
+        const before = State.of(p.rx());
+        try p.deliver(copy[0..data.len], NEW_ADDR, ECT0, io);
+        try testing.expectEqualDeep(before, State.of(p.rx()));
+    }
+}
+
+test "path: a reordered older packet from a new address does not change the address" {
+    const io = testing.io;
+    for (ROLES) |role| {
+        const p = try Pair.established(role, io);
+        defer p.destroy();
+        var old_buf: [1500]u8 = undefined;
+        const old = try p.build(&old_buf, &.{.ping});
+        _ = try p.sendFrames(&.{.ping}, p.txAddr(), 0, io);
+        p.drain();
+        try p.deliver(old, NEW_ADDR, CE, io);
+        const r = p.rx();
+        try testing.expect(r.peer_addr.eql(p.txAddr()));
+        try testing.expect(r.path_validated);
+        try testing.expectEqual(@as(?[8]u8, null), r.pending_path_challenge);
+        try testing.expectEqual(@as(usize, 1), r.sendQueueLen()); // the ACK
+        // It was still a new packet.
+        try testing.expectEqual(p.idleFromNow(), r.idle_deadline_ns);
+        try testing.expectEqual([3]u64{ 0, 0, 1 }, r.ecn_ce_recv);
+    }
+}
+
+test "path: a probing packet is answered at its source without an address change" {
+    const io = testing.io;
+    for (ROLES) |role| {
+        const p = try Pair.established(role, io);
+        defer p.destroy();
+        const r = p.rx();
+        _ = try p.sendFrames(&.{ CHALLENGE, .{ .padding = 20 } }, NEW_ADDR, ECT0, io);
+        try testing.expect(r.peer_addr.eql(p.txAddr()));
+        try testing.expect(r.path_validated);
+        try testing.expectEqual(@as(?[8]u8, null), r.pending_path_challenge);
+        try testing.expectEqual(p.idleFromNow(), r.idle_deadline_ns);
+        try testing.expectEqual([3]u64{ 0, 0, 1 }, r.ecn_ect0_recv);
+        try testing.expectEqual(@as(?conn_mod.Event, null), r.pollEvent());
+
+        // PATH_RESPONSE to the source, ACK to the peer address.
+        try testing.expectEqual(@as(usize, 2), r.sendQueueLen());
+        var buf: [1500]u8 = undefined;
+        try testing.expect(r.send(&buf, p.now) > 0);
+        try testing.expect(r.sendAddr().eql(NEW_ADDR));
+        try testing.expect(r.send(&buf, p.now) > 0);
+        try testing.expect(r.sendAddr().eql(p.txAddr()));
+
+        // A later packet that is not probing completes the move.
+        const before = r.largest_nonprobing_pn;
+        _ = try p.sendFrames(&.{CHALLENGE}, NEW_ADDR, 0, io);
+        try testing.expectEqual(before, r.largest_nonprobing_pn);
+        p.drain();
+        _ = try p.sendFrames(&.{ CHALLENGE, .ping }, NEW_ADDR, 0, io);
+        try testing.expect(r.largest_nonprobing_pn.? > before.?);
+        try testing.expect(r.peer_addr.eql(NEW_ADDR));
+    }
+}
+
+test "path: a probing packet that arrives first does not hold back the address change" {
+    const io = testing.io;
+    for (ROLES) |role| {
+        const p = try Pair.established(role, io);
+        defer p.destroy();
+        var normal_buf: [1500]u8 = undefined;
+        const normal = try p.build(&normal_buf, &.{.ping});
+        _ = try p.sendFrames(&.{CHALLENGE}, NEW_ADDR, 0, io);
+        try testing.expect(p.rx().peer_addr.eql(p.txAddr()));
+        try p.deliver(normal, NEW_ADDR, 0, io);
+        try testing.expect(p.rx().peer_addr.eql(NEW_ADDR));
+    }
+}
+
+test "path: a queued PATH_RESPONSE keeps its destination when the address changes" {
+    const io = testing.io;
+    for (ROLES) |role| for ([_]bool{ false, true }) |retire| {
+        const p = try Pair.established(role, io);
+        defer p.destroy();
+        const r = p.rx();
+        _ = try p.sendFrames(&.{CHALLENGE}, p.txAddr(), 0, io);
+        _ = try p.sendFrames(&.{.ping}, NEW_ADDR, 0, io);
+        try testing.expect(r.peer_addr.eql(NEW_ADDR));
+        var buf: [1500]u8 = undefined;
+        try testing.expect(r.send(&buf, p.now) > 0); // the PATH_CHALLENGE
+        try testing.expect(r.sendAddr().eql(NEW_ADDR));
+        // The budget of the new address has no room left.
+        r.bytes_unvalidated_sent = 3 * r.bytes_unvalidated_recv;
+        const sent = r.bytes_unvalidated_sent;
+        if (retire) {
+            // Queued packets for the old connection ID are built again.
+            const seq = r.peer_dcid_sequence;
+            r.processNewConnectionId(.{
+                .sequence_number = seq + 1,
+                .retire_prior_to = seq + 1,
+                .cid = @splat(0x42),
+                .cid_len = 8,
+                .stateless_reset_token = @splat(0x24),
+            });
+        }
+        var responses: usize = 0;
+        while (r.send(&buf, p.now) > 0) {
+            if (r.last_send_addr) |to| {
+                try testing.expect(to.eql(p.txAddr()));
+                responses += 1;
+            }
+        }
+        try testing.expectEqual(@as(usize, 1), responses);
+        try testing.expectEqual(sent, r.bytes_unvalidated_sent);
+    };
+}
+
+test "path: replies to a probe stay within three times its size" {
+    const io = testing.io;
+    const p = try Pair.established(.server, io);
+    defer p.destroy();
+    const many: [100]frame.Frame = @splat(CHALLENGE);
+    const len = try p.sendFrames(&many, NEW_ADDR, 0, io);
+    var buf: [1500]u8 = undefined;
+    var replied: usize = 0;
+    while (true) {
+        const n = p.server.send(&buf, p.now);
+        if (n == 0) break;
+        if (p.server.sendAddr().eql(NEW_ADDR)) replied += n;
+    }
+    try testing.expect(replied > 2 * len);
+    try testing.expect(replied <= 3 * len);
+}
+
+test "path: a normal packet from a new address changes the address" {
+    const io = testing.io;
+    for (ROLES) |role| {
+        const p = try Pair.established(role, io);
+        defer p.destroy();
+        const r = p.rx();
+        // Bytes that are not accepted at the new address do not count for it.
+        var bad: [60]u8 = undefined;
+        try p.deliver(junk(r, &bad, false), NEW_ADDR, ECT0, io);
+        const cwnd = r.congestion.cwnd;
+        r.loss.rtt.initialized = true;
+        const len = try p.sendFrames(&.{.ping}, NEW_ADDR, ECT0, io);
+        try testing.expect(r.peer_addr.eql(NEW_ADDR));
+        try testing.expect(!r.loss.rtt.initialized);
+        try testing.expectEqual(cwnd, r.congestion.cwnd);
+        try testing.expect(r.pto_deadline_ns.? > p.now);
+        try testing.expect(!r.path_validated);
+        try testing.expect(r.pending_path_challenge != null);
+        try testing.expectEqual(@as(u64, len), r.bytes_unvalidated_recv);
+        try testing.expect(r.bytes_unvalidated_sent <= 3 * len);
+        try testing.expectEqual(p.idleFromNow(), r.idle_deadline_ns);
+        try testing.expectEqual([3]u64{ 0, 0, 1 }, r.ecn_ect0_recv);
+        try testing.expect(r.sq_meta[r.sq_head & (conn_mod.SEND_QUEUE_DEPTH - 1)].path_frame == .challenge);
+        try testing.expect(r.pollEvent().? == .path_migrated);
+        try testing.expectEqual(@as(?conn_mod.Event, null), r.pollEvent());
+
+        try p.exchange(NEW_ADDR, io);
+        try testing.expect(r.path_validated);
+        try testing.expect(r.validated_peer_addr.?.eql(NEW_ADDR));
+        try testing.expectEqual(@as(?i64, null), r.path_validation_deadline_ns);
+        try testing.expect(r.peer_addr.eql(NEW_ADDR));
+    }
+}
+
+test "path: back to the old address" {
+    const io = testing.io;
+    for (ROLES) |role| {
+        const p = try Pair.established(role, io);
+        defer p.destroy();
+        const r = p.rx();
+        var late_buf: [1500]u8 = undefined;
+        const late = try p.build(&late_buf, &.{.ping});
+        _ = try p.sendFrames(&.{.ping}, NEW_ADDR, 0, io);
+        try testing.expect(r.peer_addr.eql(NEW_ADDR));
+
+        // Neither an older packet nor a probe from the old address switches back.
+        try p.deliver(late, p.txAddr(), 0, io);
+        try testing.expect(r.peer_addr.eql(NEW_ADDR));
+        _ = try p.sendFrames(&.{CHALLENGE}, p.txAddr(), 0, io);
+        try testing.expect(r.peer_addr.eql(NEW_ADDR));
+        try testing.expect(!r.path_validated);
+
+        // The next packet does, and that address is validated already.
+        _ = try p.sendFrames(&.{.ping}, p.txAddr(), CE, io);
+        try testing.expect(r.peer_addr.eql(p.txAddr()));
+        try testing.expect(r.path_validated);
+        try testing.expectEqual(@as(?[8]u8, null), r.pending_path_challenge);
+        try testing.expectEqual(@as(?i64, null), r.path_validation_deadline_ns);
+        try testing.expectEqual(p.idleFromNow(), r.idle_deadline_ns);
+        try testing.expectEqual([3]u64{ 0, 0, 1 }, r.ecn_ce_recv);
+        p.drain();
+
+        // Once the new address is validated, the old one needs validation again.
+        _ = try p.sendFrames(&.{.ping}, NEW_ADDR, 0, io);
+        try p.exchange(NEW_ADDR, io);
+        try testing.expect(r.path_validated);
+        _ = try p.sendFrames(&.{.ping}, p.txAddr(), 0, io);
+        try testing.expect(r.peer_addr.eql(p.txAddr()));
+        try testing.expect(!r.path_validated);
+        try testing.expect(r.pending_path_challenge != null);
+    }
+}
+
+test "path: failed validation returns to the last validated address" {
+    const io = testing.io;
+    const rebound: SocketAddr = .{ .v4 = .{ .addr = CLIENT_ADDR.v4.addr, .port = 999 } };
+    for (ROLES) |role| for ([_]SocketAddr{ NEW_ADDR, rebound }) |addr| {
+        const p = try Pair.established(role, io);
+        defer p.destroy();
+        const r = p.rx();
+        _ = try p.sendFrames(&.{.ping}, OTHER_ADDR, 0, io);
+        _ = try p.sendFrames(&.{.ping}, addr, 0, io);
+        const deadline = r.path_validation_deadline_ns.?;
+        var buf: [1500]u8 = undefined;
+        var challenges: usize = 0;
+        var ticks: usize = 0;
+        while (p.now < deadline) : (ticks += 1) {
+            while (r.sendQueueLen() > 0) {
+                if (r.sq_meta[r.sq_head & (conn_mod.SEND_QUEUE_DEPTH - 1)].path_frame == .challenge) challenges += 1;
+                try testing.expect(r.send(&buf, p.now) > 0);
+            }
+            try testing.expect(r.peer_addr.eql(addr));
+            const next = r.nextTimeout().?;
+            try testing.expect(next > p.now and next <= deadline);
+            p.now = next;
+            r.tick(p.now);
+        }
+        try testing.expect(challenges >= 2);
+        try testing.expect(ticks < 20);
+        try testing.expect(r.peer_addr.eql(p.txAddr()));
+        try testing.expect(r.path_validated);
+        try testing.expectEqual(@as(?[8]u8, null), r.pending_path_challenge);
+        try testing.expectEqual(@as(?i64, null), r.path_validation_deadline_ns);
+        var migrated: usize = 0;
+        while (r.pollEvent()) |ev| {
+            if (ev == .path_migrated) migrated += 1;
+        }
+        try testing.expectEqual(@as(usize, 3), migrated);
+    };
+}
+
+test "path: probes resume as soon as a resent challenge is answered" {
+    const io = testing.io;
+    const p = try Pair.established(.server, io);
+    defer p.destroy();
+    _ = try p.sendFrames(&.{ .ping, .{ .padding = 200 } }, NEW_ADDR, 0, io);
+    p.drain(); // the first challenge is lost
+    p.now = p.server.pto_deadline_ns.?;
+    p.server.tick(p.now);
+    try testing.expect(p.server.pto_deadline_ns.? > p.now);
+    var buf: [1500]u8 = undefined;
+    const n = p.server.send(&buf, p.now);
+    try p.client.receive(buf[0..n], SERVER_ADDR, p.now, 0, io);
+    // Only the PATH_RESPONSE, not the ACK behind it.
+    try p.deliver(buf[0..p.client.send(&buf, p.now)], NEW_ADDR, 0, io);
+    try testing.expect(p.server.path_validated);
+    try testing.expect(p.server.nextTimeout().? <= p.now);
+}
+
+test "path: a port-only change takes a single packet and keeps the recovery state" {
+    const io = testing.io;
+    for (ROLES) |role| {
+        const p = try Pair.established(role, io);
+        defer p.destroy();
+        const r = p.rx();
+        const rtt = r.loss.rtt;
+        var rebound = p.txAddr();
+        rebound.v4.port += 1;
+        const len = try p.sendFrames(&.{.ping}, rebound, 0, io);
+        try testing.expect(r.peer_addr.eql(rebound));
+        try testing.expect(r.path_validated);
+        try testing.expect(r.pending_path_challenge != null);
+        try testing.expectEqual(rtt.smoothed_rtt, r.loss.rtt.smoothed_rtt);
+        try testing.expectEqual(@as(u64, len), r.bytes_unvalidated_recv);
+        try p.exchange(rebound, io);
+        try testing.expect(r.validated_peer_addr.?.eql(rebound));
+    }
+}
+
+test "path: the peer's disable_active_migration does not stop its own address change" {
+    // RFC 9000 §18.2: the parameter restricts its receiver, not its sender.
+    const io = testing.io;
+    for (ROLES) |role| {
+        const p = try Pair.established(role, io);
+        defer p.destroy();
+        p.rx().peer_disable_migration = true;
+        _ = try p.sendFrames(&.{.ping}, NEW_ADDR, ECT0, io);
+        try testing.expect(p.rx().peer_addr.eql(NEW_ADDR));
+        try p.exchange(NEW_ADDR, io);
+        try testing.expect(p.rx().path_validated);
+        try testing.expectEqual(@as(?[8]u8, null), p.rx().pending_path_challenge);
+    }
+}
+
+test "path: validation waits three PTOs of a new path and resends the challenge on its own timer" {
+    const io = testing.io;
+    for ([_]SocketAddr{ NEW_ADDR, .{ .v4 = .{ .addr = CLIENT_ADDR.v4.addr, .port = 40_000 } } }) |addr| {
+        const p = try Pair.established(.server, io);
+        defer p.destroy();
+        const r = p.rx();
+        _ = try p.sendFrames(&.{.ping}, addr, 0, io);
+        r.bytes_unvalidated_recv = 1200; // room for a second challenge
+        // RFC 9000 §8.2.4 with the initial RTT of RFC 9002 §6.2.2.
+        try testing.expect(r.path_validation_deadline_ns.? - p.now >= 3 * 999 * MS);
+        p.drain();
+        // Data that is acknowledged keeps the PTO in the future.
+        r.pto_deadline_ns = p.now + 60_000 * MS;
+        // Another timer (HANDSHAKE_DONE) can be due first.
+        while (r.sendQueueLen() == 0 or r.sq_meta[r.sq_head & (r.sq_meta.len - 1)].path_frame != .challenge) {
+            p.drain();
+            p.now = r.nextTimeout().?;
+            try testing.expect(p.now < r.path_validation_deadline_ns.?);
+            r.tick(p.now);
+            r.pto_deadline_ns = p.now + 60_000 * MS;
+        }
+        try p.exchange(addr, io);
+        try testing.expect(r.path_validated);
+        try testing.expectEqual(@as(?i64, null), r.path_validation_deadline_ns);
+        try testing.expect(r.peer_addr.eql(addr));
+    }
+}
+
+test "path: Retry and Version Negotiation go to the source of the Initial" {
+    const io = testing.io;
+    for ([_]bool{ false, true }) |retry| {
+        const p = try Pair.create(.server, .{ .validate_addr = retry, .token_secret = @splat(9) }, io);
+        defer p.destroy();
+        var buf: [1500]u8 = undefined;
+        const n = p.client.send(&buf, 0);
+        if (!retry) std.mem.writeInt(u32, buf[1..5], 0x1a2a3a4a, .big);
+        try p.server.receive(buf[0..n], CLIENT_ADDR, 1, 0, io);
+        try testing.expect(p.server.send(&buf, 1) > 0);
+        try testing.expect(p.server.hot.state == .idle);
+        try testing.expect(p.server.sendAddr().eql(CLIENT_ADDR));
+    }
+}
+
+test "path: a stateless reset is recognised from any address" {
+    const io = testing.io;
+    for (ROLES) |role| {
+        const p = try Pair.established(role, io);
+        defer p.destroy();
+        const r = p.rx();
+        r.peer_cid_table[0].used = true;
+        r.peer_cid_table[0].reset_token = @splat(0x77);
+        var buf: [60]u8 = undefined;
+        _ = junk(r, &buf, false);
+        @memset(buf[44..], 0x77);
+        try p.deliver(&buf, NEW_ADDR, ECT0, io);
+        try testing.expect(r.hot.state == .closed);
+        try testing.expect(r.peer_addr.eql(p.txAddr()));
+        try testing.expectEqual([3]u64{ 0, 0, 0 }, r.ecn_ect0_recv);
+    }
+}
+
+test "path: only the good packet of a coalesced datagram counts" {
+    const io = testing.io;
+    for (ROLES) |role| {
+        const p = try Pair.established(role, io);
+        defer p.destroy();
+        const r = p.rx();
+        // A late Initial, discarded in this state, then a 1-RTT packet.
+        var buf: [1500]u8 = @splat(0x33);
+        const head = packet.encodeLongHeader(&buf, .initial, packet.QUIC_VERSION_1, &r.local_cid.bytes, "", "", 7, 40) + 40;
+        const good = try p.build(buf[head..], &.{.ping});
+        try p.deliver(buf[0 .. head + good.len], NEW_ADDR, ECT0, io);
+        try testing.expect(r.peer_addr.eql(NEW_ADDR));
+        try testing.expect(!r.path_validated);
+        try testing.expectEqual(@as(u64, head + good.len), r.bytes_unvalidated_recv);
+        try testing.expectEqual(p.idleFromNow(), r.idle_deadline_ns);
+        try testing.expectEqual([3]u64{ 0, 0, 1 }, r.ecn_ect0_recv);
+    }
+}
+
+fn longPacketLen(d: []const u8) usize {
+    const pn_off = packet.longHeaderPnOffset(d, packet.QUIC_VERSION_1) catch unreachable;
+    // The Length field is a 1, 2 or 4 byte varint that ends at the packet number.
+    for ([_]usize{ 1, 2, 4 }) |n| {
+        const v = varint.decode(d[pn_off - n ..]).?;
+        if (v.len == n and pn_off + v.value <= d.len and v.value >= 20) return pn_off + @as(usize, @intCast(v.value));
+    }
+    unreachable;
+}
+
+test "path: Handshake state" {
+    const io = testing.io;
+    for (ROLES) |role| {
+        const p = try Pair.create(role, .{}, io);
+        defer p.destroy();
+        const r = p.rx();
+        var buf: [1500]u8 = undefined;
+        var first: [1500]u8 = undefined;
+        var n = p.client.send(&buf, 0);
+        if (role == .client) {
+            try p.server.receive(buf[0..n], CLIENT_ADDR, p.now, 0, io);
+            n = p.server.send(&buf, p.now);
+        }
+        @memcpy(first[0..n], buf[0..n]);
+        // Only the Initial: the client stays in the handshake.
+        n = longPacketLen(buf[0..n]);
+        if (role == .server) n = 1200;
+        try p.deliver(buf[0..n], p.txAddr(), ECT0, io);
+        try testing.expect(r.hot.state == .handshake);
+        try testing.expect(r.peer_addr.eql(p.txAddr()));
+        try testing.expectEqual([3]u64{ 1, 0, 0 }, r.ecn_ect0_recv);
+        try testing.expectEqual(p.idleFromNow(), r.idle_deadline_ns);
+        if (role == .server) try testing.expectEqual(@as(u64, n), r.bytes_unvalidated_recv);
+        p.drain();
+
+        // Only an accepted packet changes the state.
+        const before = State.of(r);
+        var bad: [60]u8 = undefined;
+        for ([_]bool{ false, true }) |long| {
+            p.deliver(junk(r, &bad, long), NEW_ADDR, ECT0, io) catch {};
+            try testing.expectEqualDeep(before, State.of(r));
+        }
+        @memcpy(buf[0..n], first[0..n]);
+        p.deliver(buf[0..n], NEW_ADDR, ECT0, io) catch {};
+        try testing.expectEqualDeep(before, State.of(r));
+
+        // From the peer address they add to its budget only (§8.1).
+        if (role == .server) {
+            p.deliver(junk(r, &bad, true), p.txAddr(), ECT0, io) catch {};
+            var after = State.of(r);
+            try testing.expectEqual(before.budget[0] + 60, after.budget[0]);
+            after.budget = before.budget;
+            after.queued = before.queued;
+            try testing.expectEqualDeep(before, after);
+        }
+    }
+}
+
+test "path: coalesced good and bad packets during the handshake" {
+    const io = testing.io;
+    // Client: a good Initial with a bad Handshake packet behind it.
+    {
+        const p = try Pair.create(.client, .{}, io);
+        defer p.destroy();
+        var buf: [1500]u8 = undefined;
+        var n = p.client.send(&buf, 0);
+        try p.server.receive(buf[0..n], CLIENT_ADDR, 0, 0, io);
+        n = p.server.send(&buf, 0);
+        const head = longPacketLen(buf[0..n]);
+        const end = head + longPacketLen(buf[head..n]);
+        buf[end - 1] ^= 1;
+        p.deliver(buf[0..n], SERVER_ADDR, ECT0, io) catch {};
+        try testing.expect(p.client.hot.state == .handshake);
+        try testing.expectEqual([3]u64{ 1, 0, 0 }, p.client.ecn_ect0_recv);
+        try testing.expectEqual(p.idleFromNow(), p.client.idle_deadline_ns);
+        try testing.expect(p.client.peer_addr.eql(SERVER_ADDR));
+    }
+    // Server: the client's Finished from a new address, and a bad 1-RTT packet.
+    {
+        const p = try Pair.create(.server, .{}, io);
+        defer p.destroy();
+        var buf: [1600]u8 = undefined;
+        var n = p.client.send(&buf, 0);
+        try p.server.receive(buf[0..n], CLIENT_ADDR, 0, 0, io);
+        while (true) {
+            n = p.server.send(&buf, 0);
+            if (n == 0) break;
+            try p.client.receive(buf[0..n], SERVER_ADDR, 0, 0, io);
+        }
+        try testing.expect(p.client.hot.state == .established);
+        while (p.server.hot.state == .handshake) {
+            n = p.client.send(&buf, p.now);
+            try testing.expect(n > 0);
+            var bad: [60]u8 = undefined;
+            @memcpy(buf[n..][0..60], junk(&p.server, &bad, false));
+            try p.deliver(buf[0 .. n + 60], NEW_ADDR, CE, io);
+        }
+        try testing.expect(p.server.hot.state == .established);
+        try testing.expect(p.server.peer_addr.eql(CLIENT_ADDR));
+        try testing.expect(p.server.path_validated);
+        try testing.expectEqual(@as(?[8]u8, null), p.server.pending_path_challenge);
+        try testing.expect(p.server.ecn_ce_recv[1] > 0);
+        try testing.expectEqual(@as(u64, 0), p.server.ecn_ce_recv[2]);
+        try testing.expectEqual(p.idleFromNow(), p.server.idle_deadline_ns);
+    }
+}
+
+test "path: a Retry token is used only once its Initial decrypts" {
+    const io = testing.io;
+    const p = try Pair.create(.server, .{ .validate_addr = true, .token_secret = @splat(9) }, io);
+    defer p.destroy();
+    var buf: [1500]u8 = undefined;
+    var n = p.client.send(&buf, 0);
+    try p.server.receive(buf[0..n], CLIENT_ADDR, 1, 0, io);
+    n = p.server.send(&buf, 1);
+    try p.client.receive(buf[0..n], SERVER_ADDR, 2, 0, io);
+    n = p.client.send(&buf, 2);
+    var copy = buf;
+    copy[longPacketLen(copy[0..n]) - 1] ^= 1;
+    p.server.receive(copy[0..n], CLIENT_ADDR, 3, 0, io) catch {};
+    try testing.expect(p.server.original_dcid == null);
+    try testing.expect(p.server.hot.state == .idle);
+    try p.server.receive(buf[0..n], CLIENT_ADDR, 4, 0, io);
+    try testing.expect(p.server.original_dcid != null);
+    try testing.expect(p.server.hot.state == .handshake);
+}
+
+test "path: a first datagram that is not accepted still times out" {
+    const io = testing.io;
+    const p = try Pair.create(.server, .{}, io);
+    defer p.destroy();
+    var buf: [60]u8 = undefined;
+    p.deliver(junk(&p.server, &buf, false), NEW_ADDR, ECT0, io) catch {};
+    const first = p.idleFromNow();
+    try testing.expectEqual(first, p.server.idle_deadline_ns);
+    p.deliver(junk(&p.server, &buf, false), NEW_ADDR, ECT0, io) catch {};
+    try testing.expectEqual(first, p.server.idle_deadline_ns);
+    try testing.expectEqual([3]u64{ 0, 0, 0 }, p.server.ecn_ect0_recv);
+}
+
+// ---------------------------------------------------------------------------
+// Random transfers
+// ---------------------------------------------------------------------------
+
+const TRANSFER = 96 * 1024;
+
+fn pattern(i: usize) u8 {
+    return @truncate(i *% 31 +% i / 251);
+}
+
+const Flight = struct {
+    at: i64,
+    to_server: bool,
+    src: SocketAddr,
+    dest: SocketAddr,
+    len: usize,
+    data: [1500]u8,
+};
+
+const Net = struct {
+    p: *Pair,
+    rng: std.Random,
+    flights: std.ArrayList(Flight) = .empty,
+    client_addr: SocketAddr = CLIENT_ADDR,
+    ports: u16 = 20_000,
+    datagrams: usize = 0,
+    moves: usize = 0,
+    /// One-way delay.
+    delay: i64 = 5 * MS,
+    /// Reorder some datagrams and add changed or repeated copies.
+    noise: bool = true,
+    /// PATH_CHALLENGE datagrams from the server still to be lost.
+    lose_challenges: usize = 0,
+    /// Stream data is borrowed from the receive buffer until the next receive().
+    rx: [2][2][1500]u8 = undefined,
+    turn: [2]usize = .{ 0, 0 },
+
+    fn buffer(net: *Net, f: *const Flight) []u8 {
+        const end = @intFromBool(f.to_server);
+        net.turn[end] ^= 1;
+        const buf = &net.rx[end][net.turn[end]];
+        @memcpy(buf[0..f.len], f.data[0..f.len]);
+        return buf[0..f.len];
+    }
+
+    fn put(net: *Net, f: Flight) !void {
+        try net.flights.append(testing.allocator, f);
+    }
+
+    fn move(net: *Net) void {
+        net.moves += 1;
+        net.ports += 1;
+        // Every other change is port-only.
+        if (net.moves % 2 == 0) net.client_addr.v4.addr[3] +%= 1;
+        net.client_addr.v4.port = net.ports;
+    }
+
+    fn collect(net: *Net) !void {
+        const p = net.p;
+        for ([_]bool{ true, false }) |to_server| {
+            const from = if (to_server) &p.client else &p.server;
+            while (true) {
+                var f: Flight = undefined;
+                const challenge = from.sendQueueLen() > 0 and
+                    from.sq_meta[from.sq_head & (conn_mod.SEND_QUEUE_DEPTH - 1)].path_frame == .challenge;
+                f.len = from.send(&f.data, p.now);
+                if (f.len == 0) break;
+                net.datagrams += 1;
+                if (!to_server and challenge and net.lose_challenges > 0) {
+                    net.lose_challenges -= 1;
+                    continue;
+                }
+                f.to_server = to_server;
+                f.src = if (to_server) net.client_addr else SERVER_ADDR;
+                f.dest = if (to_server) SERVER_ADDR else from.sendAddr();
+                f.at = p.now + net.delay;
+                if (!net.noise) {
+                    try net.put(f);
+                    continue;
+                }
+                // Up to 4 ms more for one in ten.
+                if (net.rng.uintLessThan(u8, 10) == 0) f.at += net.rng.intRangeLessThan(i64, 0, 4 * MS);
+                try net.put(f);
+                // Changed copies at any time, exact copies after the original.
+                if (net.rng.uintLessThan(u8, 8) == 0) {
+                    f.src = OTHER_ADDR;
+                    if (net.rng.boolean()) {
+                        f.at += 5 * MS;
+                    } else {
+                        f.data[9 + net.rng.uintLessThan(usize, f.len - 9)] ^= 0x10;
+                        f.at -= 2 * MS;
+                    }
+                    try net.put(f);
+                }
+            }
+        }
+    }
+
+    fn deliver(net: *Net, io: std.Io) !void {
+        const p = net.p;
+        while (true) {
+            var next: ?usize = null;
+            for (net.flights.items, 0..) |f, i| {
+                if (f.at <= p.now and (next == null or f.at < net.flights.items[next.?].at)) next = i;
+            }
+            const f = net.flights.orderedRemove(next orelse return);
+            if (f.to_server) {
+                try p.server.receive(net.buffer(&f), f.src, p.now, 0, io);
+                try testing.expect(!p.server.peer_addr.eql(OTHER_ADDR));
+            } else {
+                // The client only receives at its current address.
+                if (!f.dest.eql(net.client_addr)) continue;
+                try p.client.receive(net.buffer(&f), f.src, p.now, 0, io);
+                try testing.expect(p.client.peer_addr.eql(SERVER_ADDR));
+            }
+        }
+    }
+};
+
+const Half = struct {
+    from: *Conn,
+    to: *Conn,
+    stream: u62,
+    sent: usize = 0,
+    got: usize = 0,
+
+    fn pump(h: *Half) !void {
+        var buf: [4096]u8 = undefined;
+        while (h.sent < TRANSFER) {
+            const n = @min(1024, TRANSFER - h.sent);
+            for (buf[0..n], h.sent..) |*b, i| b.* = pattern(i);
+            h.from.streamSend(h.stream, buf[0..n], h.sent + n == TRANSFER) catch break;
+            h.sent += n;
+        }
+        while (true) {
+            const n = h.to.streamRecv(h.stream, &buf);
+            if (n == 0) return;
+            for (buf[0..n], h.got..) |b, i| try testing.expectEqual(pattern(i), b);
+            h.got += n;
+        }
+    }
+};
+
+test "path: random transfers with address changes and reordering" {
+    const io = testing.io;
+    for (0..20) |seed| {
+        const p = try Pair.established(.server, io);
+        defer p.destroy();
+        var prng = std.Random.DefaultPrng.init(seed);
+        var net: Net = .{ .p = p, .rng = prng.random() };
+        defer net.flights.deinit(testing.allocator);
+        var halves = [_]Half{
+            .{ .from = &p.client, .to = &p.server, .stream = 0 },
+            .{ .from = &p.server, .to = &p.client, .stream = 1 },
+        };
+        const limit = p.now + 60_000 * MS;
+        var next_move = net.datagrams + 40;
+        while (halves[0].got < TRANSFER or halves[1].got < TRANSFER) {
+            errdefer std.debug.print("seed {d}: got {d} and {d} bytes after {d} moves\n", .{ seed, halves[0].got, halves[1].got, net.moves });
+            try testing.expect(p.now < limit);
+            for (&halves) |*h| try h.pump();
+            try net.collect();
+            if (net.datagrams >= next_move) {
+                net.move();
+                next_move = net.datagrams + 20 + net.rng.uintLessThan(usize, 60);
+            }
+            p.now += MS;
+            // Keep-alive: a client with nothing to send cannot show its new address.
+            if (@mod(p.now, 50 * MS) < MS) try p.client.queuePing();
+            try net.deliver(io);
+            for ([_]*Conn{ &p.client, &p.server }) |c| {
+                if ((c.nextTimeout() orelse continue) <= p.now) c.tick(p.now);
+                try testing.expect(!c.isClosed());
+            }
+        }
+        try testing.expect(net.moves >= 2);
+
+        // The server ends up with the address the client has now.
+        try p.client.queuePing();
+        for (0..200) |_| {
+            try net.collect();
+            p.now += MS;
+            try net.deliver(io);
+        }
+        try testing.expect(p.server.peer_addr.eql(net.client_addr));
+        try testing.expect(p.server.path_validated);
+    }
+}
+
+/// The server sends `chunks` pieces of `size` bytes, one every `interval` ms (as fast
+/// as it can for 0). The client's address changes to `addr` halfway, and from then on
+/// the round trip is `rtt[1]` ms instead of `rtt[0]`. The transfer must complete with
+/// one address change.
+fn moveOnce(rtt: [2]i64, addr: SocketAddr, chunks: usize, size: usize, interval: i64, lose_challenges: usize, io: std.Io) !void {
+    errdefer std.debug.print("rtt {any} ms, interval {d} ms\n", .{ rtt, interval });
+    const p = try Pair.established(.server, io);
+    defer p.destroy();
+    var prng = std.Random.DefaultPrng.init(1);
+    var net: Net = .{ .p = p, .rng = prng.random(), .noise = false, .delay = @divExact(rtt[0] * MS, 2) };
+    defer net.flights.deinit(testing.allocator);
+    const start = p.now;
+    const total = chunks * size;
+    var sent: usize = 0;
+    var got: usize = 0;
+    var migrated: usize = 0;
+    var buf: [4096]u8 = undefined;
+    while (got < total or !p.server.path_validated or p.server.pending_path_challenge != null) {
+        try testing.expect(p.now < start + 120_000 * MS);
+        while (sent < total and p.now >= start + @as(i64, @intCast(sent / size)) * interval * MS) {
+            for (buf[0..size], sent..) |*b, i| b.* = pattern(i);
+            p.server.streamSend(1, buf[0..size], sent + size == total) catch break;
+            sent += size;
+        }
+        try net.collect();
+        p.now += MS;
+        try net.deliver(io);
+        for ([_]*Conn{ &p.client, &p.server }) |c| {
+            if ((c.nextTimeout() orelse continue) <= p.now) c.tick(p.now);
+            try testing.expect(!c.isClosed());
+        }
+        while (true) {
+            const n = p.client.streamRecv(1, &buf);
+            if (n == 0) break;
+            for (buf[0..n], got..) |b, i| try testing.expectEqual(pattern(i), b);
+            got += n;
+        }
+        if (net.moves == 0 and got >= total / 2) {
+            net.moves = 1;
+            net.client_addr = addr;
+            net.delay = @divExact(rtt[1] * MS, 2);
+            net.lose_challenges = lose_challenges;
+        }
+        while (p.server.pollEvent()) |ev| migrated += @intFromBool(ev == .path_migrated);
+    }
+    try testing.expectEqual(@as(usize, 1), migrated);
+    try testing.expectEqual(@as(usize, 0), net.lose_challenges);
+    try testing.expect(p.server.peer_addr.eql(addr));
+    try testing.expect(p.server.validated_peer_addr.?.eql(addr));
+}
+
+test "path: a transfer continues when the round trip grows with the address change" {
+    for ([_][2]i64{ .{ 20, 180 }, .{ 20, 250 }, .{ 20, 600 }, .{ 200, 200 } }) |rtt| {
+        try moveOnce(rtt, NEW_ADDR, 256, 1024, 0, 0, testing.io);
+    }
+}
+
+test "path: a lost PATH_CHALLENGE is resent while data flows" {
+    const rebound: SocketAddr = .{ .v4 = .{ .addr = CLIENT_ADDR.v4.addr, .port = 40_000 } };
+    for ([_]i64{ 10, 20, 50, 100 }) |rtt| {
+        for ([_]i64{ 5, 10, 22, 30, 40 }) |interval| {
+            // Data for 12 s, longer than the validation deadline.
+            const chunks: usize = @intCast(@divTrunc(12_000, interval));
+            try moveOnce(.{ rtt, rtt }, rebound, chunks, 300, interval, 1, testing.io);
+        }
+    }
+}
