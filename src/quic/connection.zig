@@ -205,6 +205,18 @@ const SendMeta = struct {
     rest: ?loss_recovery_mod.FrameInfo = null,
     /// The slot holds frame_info only; send() has to build the packet.
     unbuilt: bool = false,
+    /// Destination when it is not the peer address: a PATH_RESPONSE goes to the
+    /// address its PATH_CHALLENGE came from (RFC 9000 §8.2.2).
+    dest: ?SocketAddr = null,
+};
+
+/// The datagram receive() is working on. `src` is null outside receive().
+const RxDatagram = struct {
+    src: ?SocketAddr = null,
+    len: usize = 0,
+    ecn_bits: u2 = 0,
+    /// Bytes queued in reply to `src` while it is not the peer address.
+    replied: usize = 0,
 };
 
 const PathFrame = union(enum) { none, challenge: [8]u8, response: [8]u8 };
@@ -356,10 +368,16 @@ pub fn Connection(comptime max_streams: usize) type {
         peer_scid: [20]u8 = @as([20]u8, @splat(0)),
         peer_scid_len: u8 = 0,
         peer_addr: SocketAddr,
-        /// Previous peer address (before last migration).  Packets from this
-        /// address are silently accepted without triggering re-migration, since
-        /// they are late arrivals from the old path.
+        /// Peer address before the last change.
         prev_peer_addr: ?SocketAddr,
+        /// Last peer address that completed validation: the one to go back to when
+        /// validation of a newer address fails (RFC 9000 §9.3.2).
+        validated_peer_addr: ?SocketAddr = null,
+        /// When validation of a changed peer address fails (RFC 9000 §8.2.4).
+        path_validation_deadline_ns: ?i64 = null,
+        /// Destination of the datagram send() returned last; see sendAddr().
+        last_send_addr: ?SocketAddr = null,
+        rx: RxDatagram = .{},
 
         // Crypto
         initial_keys: crypto.InitialKeys,
@@ -1117,37 +1135,10 @@ pub fn Connection(comptime max_streams: usize) type {
             // so inline slices are valid from processStreamFrame until here.
             self.flushAllInlineBorrows();
 
-            // Track ECN bits if present (RFC 9001 Appendix A)
-            // ecn_bits: 0=not-ECT, 1=ECT(1), 2=ECT(0), 3=CE
-            if (ecn_bits != 0) {
-                const epoch: usize = self.hot.epoch;
-                if (ecn_bits == 2) {
-                    // ECT(0) - increment ECT(0) counter for this epoch
-                    if (epoch < self.ecn_ect0_recv.len) {
-                        self.ecn_ect0_recv[epoch] +|= 1;
-                    }
-                } else if (ecn_bits == 3) {
-                    // CE - increment CE counter for this epoch
-                    if (epoch < self.ecn_ce_recv.len) {
-                        self.ecn_ce_recv[epoch] +|= 1;
-                    }
-                }
-            }
-
-            // Path migration detection (RFC 9000 §9): only in established state,
-            // and only when the peer has not disabled active migration.
-            // Ignore packets from the previous peer address — those are late
-            // arrivals from the old path and must not trigger re-migration.
-            if (self.hot.state == .established and !self.peer_addr.eql(src)) {
-                const is_prev = if (self.prev_peer_addr) |prev| prev.eql(src) else false;
-                if (!is_prev and !self.peer_disable_migration) {
-                    if (SocketAddr.isPortOnlyChange(self.peer_addr, src)) {
-                        self.onNatRebind(src, io) catch {};
-                    } else {
-                        self.onPathMigration(src, io) catch {};
-                    }
-                }
-            }
+            // Address, idle timer and ECN counters change only once a packet of this
+            // datagram is accepted: see onPacketAccepted() and updatePeerAddr().
+            self.rx = .{ .src = src, .len = data.len, .ecn_bits = ecn_bits };
+            defer self.rx = .{};
 
             // Closing: retransmit CONNECTION_CLOSE, do not process the datagram.
             if (self.hot.state == .closing) {
@@ -1158,16 +1149,16 @@ pub fn Connection(comptime max_streams: usize) type {
             // Draining / closed: silently discard.
             if (self.hot.state == .draining or self.hot.state == .closed) return;
 
-            // Refresh idle timer and clear the "already sent since last receive" flag
-            // so the next outbound send (which is the first send since this receive)
-            // is allowed to extend the idle deadline (RFC 9000 §10.1).
-            if (self.idle_timeout_i64 > 0) {
+            // Before the first accepted packet there is no timer to refresh, but an
+            // object that never gets one must still time out.
+            if (self.hot.state == .idle and self.idle_deadline_ns == null and self.idle_timeout_i64 > 0) {
                 self.idle_deadline_ns = now_ns +| self.idle_timeout_i64;
-                self.idle_sent_ae = false;
             }
 
-            // Amplification limit: track bytes received before path validation.
-            if (!self.path_validated) {
+            // Amplification limit: track bytes received before path validation. The
+            // budget belongs to the peer address (RFC 9000 §8.1), so other sources
+            // do not add to it.
+            if (!self.path_validated and (self.hot.state == .idle or self.peer_addr.eql(src))) {
                 self.bytes_unvalidated_recv +|= data.len;
                 // Try to flush any Handshake CRYPTO data buffered during previous amplification limits
                 self.flushPendingHsCrypto();
@@ -1219,6 +1210,10 @@ pub fn Connection(comptime max_streams: usize) type {
             // idle timer fires (~30 s) — by which point the oracle test has timed out.
             self.flushCidRetirements();
             if (self.hot.state == .established) self.flushControlFrames() catch {};
+
+            // A PATH_CHALLENGE is resent on PTO, also with nothing else in flight.
+            if (self.path_validation_deadline_ns != null and self.pto_deadline_ns == null and
+                self.hot.state == .established) self.pto_deadline_ns = self.challengePto();
         }
 
         /// Store per-packet metadata for deferred wire-time accounting.
@@ -1249,6 +1244,9 @@ pub fn Connection(comptime max_streams: usize) type {
         /// RFC 9000 §12.2: coalesces consecutive long-header packets (Initial +
         /// Handshake) into a single UDP datagram so they share one loss event
         /// instead of being independently dropped.
+        ///
+        /// The datagram goes to `sendAddr()`, which is `peer_addr` except for a
+        /// PATH_RESPONSE to a probe from another address.
         pub fn send(self: *Self, out: []u8, now_ns: i64) usize {
             // RFC 9000 §10.2: draining state — must not send anything.
             if (self.hot.state == .draining) return 0;
@@ -1286,6 +1284,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 return 0;
             }
             const slot = &self.sq[self.sq_head & mask];
+            self.last_send_addr = meta.dest;
             var total = @min(slot.len, out.len);
             @memcpy(out[0..total], slot.buf[0..total]);
             // Wire-time accounting for the first packet.
@@ -1334,6 +1333,11 @@ pub fn Connection(comptime max_streams: usize) type {
             self.bytes_sent += total;
             self.pkts_sent += 1;
             return total;
+        }
+
+        /// Destination of the datagram the last send() call returned.
+        pub fn sendAddr(self: *const Self) SocketAddr {
+            return self.last_send_addr orelse self.peer_addr;
         }
 
         /// True when a queued packet cannot be sent as it is: it is addressed to a
@@ -1421,11 +1425,12 @@ pub fn Connection(comptime max_streams: usize) type {
             const drain = self.drain_deadline_ns orelse std.math.maxInt(i64);
             const tl = self.time_loss_alarm_ns orelse std.math.maxInt(i64);
             const hsdone = self.hsdone_retransmit_deadline_ns orelse std.math.maxInt(i64);
+            const validation = self.path_validation_deadline_ns orelse std.math.maxInt(i64);
             const pacing: i64 = if (self.sq_head != self.sq_tail)
                 self.congestion.pacing.nextSendTime() orelse std.math.maxInt(i64)
             else
                 std.math.maxInt(i64);
-            const m = @min(@min(@min(@min(@min(idle, pto), drain), tl), hsdone), pacing);
+            const m = @min(idle, pto, drain, tl, hsdone, validation, pacing);
             return if (m == std.math.maxInt(i64)) null else m;
         }
 
@@ -1464,8 +1469,10 @@ pub fn Connection(comptime max_streams: usize) type {
         /// tick() runs neither PTO nor time-threshold loss detection while
         /// closing/draining, so a deadline left armed from before would stay in
         /// the past and make nextTimeout() ask for zero-length waits until the
-        /// drain timer fires. Disarm both on entering those states.
+        /// drain timer fires. Disarm both on entering those states, and path
+        /// validation with them.
         fn disarmLossTimers(self: *Self) void {
+            self.path_validation_deadline_ns = null;
             self.time_loss_alarm_ns = null;
             self.pto_deadline_ns = null;
         }
@@ -1488,8 +1495,13 @@ pub fn Connection(comptime max_streams: usize) type {
                 if (now_ns >= d) {
                     self.hot.state = .closed;
                     self.idle_deadline_ns = null;
+                    self.path_validation_deadline_ns = null;
                     self.events.push(.idle_timed_out);
                 }
+            }
+
+            if (self.path_validation_deadline_ns) |d| {
+                if (now_ns >= d) self.onPathValidationFailed();
             }
 
             // HANDSHAKE_DONE retransmit timer (server only, RFC 9001 §4.1.2).
@@ -1581,6 +1593,7 @@ pub fn Connection(comptime max_streams: usize) type {
                             self.flushCidRetirements();
                             if (self.pending_path_challenge) |challenge| {
                                 self.sendPathChallenge(challenge) catch {};
+                                self.pto_deadline_ns = self.challengePto();
                             } else {
                                 if (self.stream_pending_retx_count > 0) {
                                     self.drainPendingStreamRetx(false);
@@ -2117,6 +2130,7 @@ pub fn Connection(comptime max_streams: usize) type {
             var transitioning_from_idle = false;
             var pending_version_keys: ?crypto.InitialKeys = null;
             defer if (pending_version_keys) |*k| std.crypto.secureZero(u8, std.mem.asBytes(k));
+            var pending_token: ?ValidatedToken = null;
             if (raw_pkt_type == .initial and self.hot.state == .idle) {
                 transitioning_from_idle = true;
                 self.initial_version = ver;
@@ -2189,15 +2203,7 @@ pub fn Connection(comptime max_streams: usize) type {
                             return result.consumed;
                         }
                         if (self.validateToken(hdr.token, src, self.current_time_ns)) |tok| {
-                            self.original_dcid = tok.raw;
-                            self.original_dcid_len = tok.len;
-                            // RFC 9000 §7.3: server MUST include retry_source_connection_id in
-                            // transport params when a Retry was used.  The post-Retry Initial's
-                            // DCID is exactly the SCID we put in the Retry packet.
-                            var rs: ConnectionId = .{};
-                            const copy_len = @min(raw_dcid_len, cid_mod.len);
-                            if (copy_len > 0) @memcpy(rs.bytes[0..copy_len], raw_dcid[0..copy_len]);
-                            self.retry_scid = rs;
+                            pending_token = tok; // committed once the packet decrypts
                         } else {
                             // RFC 9000 §8.1.3: "A server MUST drop any Initial packet that
                             // does not contain a valid token." Silent drop — do not error.
@@ -2232,6 +2238,18 @@ pub fn Connection(comptime max_streams: usize) type {
                     // Defense-in-depth: zero plaintext after frame processing (key material in Initial).
                     defer std.crypto.secureZero(u8, data[payload_start..][0..pt_len]);
 
+                    if (pending_token) |tok| {
+                        self.original_dcid = tok.raw;
+                        self.original_dcid_len = tok.len;
+                        // RFC 9000 §7.3: server MUST include retry_source_connection_id in
+                        // transport params when a Retry was used.  The post-Retry Initial's
+                        // DCID is exactly the SCID we put in the Retry packet.
+                        var rs: ConnectionId = .{};
+                        const copy_len = @min(raw_dcid_len, cid_mod.len);
+                        if (copy_len > 0) @memcpy(rs.bytes[0..copy_len], raw_dcid[0..copy_len]);
+                        self.retry_scid = rs;
+                    }
+
                     // Decryption succeeded — commit a pending compatible version switch.
                     if (pending_version_keys) |k| {
                         self.initial_version = ver;
@@ -2253,6 +2271,11 @@ pub fn Connection(comptime max_streams: usize) type {
                         // Record the client's address now so the first post-handshake 1-RTT
                         // packet does not trigger a false path migration (RFC 9000 §9).
                         self.peer_addr = src;
+                        // Its amplification budget starts with this datagram.
+                        if (self.rx.src != null) {
+                            self.bytes_unvalidated_recv = self.rx.len;
+                            self.bytes_unvalidated_sent = 0;
+                        }
                         // Store the DCID for original_destination_connection_id (RFC 9000 §7.3).
                         @memcpy(self.first_initial_dcid[0..raw_dcid_len], raw_dcid);
                         self.first_initial_dcid_len = @intCast(raw_dcid_len);
@@ -2290,6 +2313,7 @@ pub fn Connection(comptime max_streams: usize) type {
                     }
 
                     self.markPnReceived(0, pn);
+                    self.onPacketAccepted(0);
                     self.bytes_recv += result.consumed;
                     self.pkts_recv += 1;
 
@@ -2320,6 +2344,7 @@ pub fn Connection(comptime max_streams: usize) type {
                     };
                     defer std.crypto.secureZero(u8, data[payload_start..][0..pt_len]);
                     self.markPnReceived(1, pn);
+                    self.onPacketAccepted(1);
                     try self.processFrames(data[payload_start..][0..pt_len], 1, io);
                     return result.consumed;
                 },
@@ -2342,6 +2367,7 @@ pub fn Connection(comptime max_streams: usize) type {
                         return result.consumed; // silent drop on decrypt failure
                     };
                     self.markPnReceived(2, pn);
+                    self.onPacketAccepted(2);
                     self.bytes_recv += result.consumed;
                     self.pkts_recv += 1;
                     self.processFramesZeroRtt(data[payload_start..][0..pt_len], io, raw_dcid) catch |err| {
@@ -2607,14 +2633,37 @@ pub fn Connection(comptime max_streams: usize) type {
             }
 
             // Record packet reception AFTER successful decryption AND key rotation
+            const is_highest = !self.hot.rx_pn_valid[2] or pn > self.hot.rx_pn[2];
             self.markPnReceived(2, pn);
+            self.onPacketAccepted(2);
             self.bytes_recv += data.len;
             self.pkts_recv += 1;
+            // Before the frames are processed, so that replies to them count towards
+            // the new address.
+            if (is_highest) self.updatePeerAddr(data[payload_start..][0..pt_len], io);
             // Process frames from in-place decrypted plaintext (zero copy).
             self.processFramesInner(data[payload_start..][0..pt_len], 2, io, false, data[1..][0..our_scid_len]) catch |err| {
                 self.close(frameErrorCode(err), false, "") catch {};
             };
             return data.len;
+        }
+
+        /// A packet was decrypted and is not a duplicate: restart the idle timer
+        /// (RFC 9000 §10.1) and count its ECN codepoint in its own packet number
+        /// space (RFC 9000 §13.4.1).
+        fn onPacketAccepted(self: *Self, epoch: u8) void {
+            if (self.rx.src == null) return;
+            if (self.idle_timeout_i64 > 0) {
+                self.idle_deadline_ns = self.current_time_ns +| self.idle_timeout_i64;
+                // The next ack-eliciting send may extend the deadline once more.
+                self.idle_sent_ae = false;
+            }
+            // 0=not-ECT, 1=ECT(1), 2=ECT(0), 3=CE
+            switch (self.rx.ecn_bits) {
+                2 => self.ecn_ect0_recv[epoch] +|= 1,
+                3 => self.ecn_ce_recv[epoch] +|= 1,
+                else => {},
+            }
         }
 
         fn frameErrorCode(err: anyerror) u62 {
@@ -2813,13 +2862,20 @@ pub fn Connection(comptime max_streams: usize) type {
                         } });
                         self.flushPendingResets() catch {};
                     },
-                    .path_challenge => |pc| try self.queuePathResponse(pc.data),
+                    .path_challenge => |pc| try self.answerPathChallenge(pc.data),
                     .path_response => |pr| {
                         // Validate that the response echoes our outstanding challenge (RFC 9000 §9.2).
                         if (self.pending_path_challenge) |challenge| {
                             if (std.mem.eql(u8, &pr.data, &challenge)) {
                                 self.pending_path_challenge = null; // challenge satisfied
                                 self.path_validated = true;
+                                self.validated_peer_addr = self.peer_addr;
+                                self.path_validation_deadline_ns = null;
+                                // PTOs only resent the challenge until now, so what they
+                                // would have probed for is due.
+                                if (self.loss.pto_count > 0) {
+                                    if (self.pto_deadline_ns) |d| self.pto_deadline_ns = @min(d, self.current_time_ns);
+                                }
                             }
                             // Mismatch: silently ignore (RFC 9000 §8.2.3).
                         }
@@ -3238,6 +3294,7 @@ pub fn Connection(comptime max_streams: usize) type {
             // waits for HANDSHAKE_DONE so it can resend a lost Finished.
             if (self.config.is_server) self.confirmHandshake();
             self.path_validated = true;
+            self.validated_peer_addr = self.peer_addr;
             self.events.push(.connected);
 
             const cipher = self.tls_state.negotiatedCipher();
@@ -3629,7 +3686,10 @@ pub fn Connection(comptime max_streams: usize) type {
                 .challenge => |data| if (self.pending_path_challenge) |pending| {
                     if (std.mem.eql(u8, &pending, &data)) self.queuePathFrame(meta.path_frame) catch return false;
                 },
-                .response => self.queuePathFrame(meta.path_frame) catch return false,
+                .response => {
+                    self.queuePathFrame(meta.path_frame) catch return false;
+                    self.sq_meta[(self.sq_tail -% 1) & (SEND_QUEUE_DEPTH - 1)].dest = meta.dest;
+                },
             }
             var stream_retx_buf: [MAX_SEND_PACKET_SIZE]u8 = undefined;
             for (meta.frame_info.frames[0..meta.frame_info.count]) |fi| {
@@ -5568,8 +5628,103 @@ pub fn Connection(comptime max_streams: usize) type {
         // Path migration (RFC 9000 §9)
         // -----------------------------------------------------------------------
 
-        /// Handle a source address change: reset congestion, request path validation.
-        fn onPathMigration(self: *Self, new_addr: SocketAddr, io: std.Io) !void {
+        /// Follow the peer to the source address of the current datagram (RFC 9000
+        /// §9.2, §9.3). The caller has checked that the packet has the highest packet
+        /// number so far; `payload` is its decrypted content.
+        fn updatePeerAddr(self: *Self, payload: []const u8, io: ?std.Io) void {
+            const src = self.rx.src orelse return;
+            if (self.peer_addr.eql(src)) return;
+            if (self.hot.state != .established or self.peer_disable_migration) return;
+            if (isProbing(payload)) return;
+
+            // Going back to the address validated last needs no new validation (§9.3).
+            if (self.validated_peer_addr) |validated| {
+                if (validated.eql(src)) return self.returnToValidatedAddr(src);
+            }
+
+            // §9.3.1: a port-only change is usually a NAT rebinding. It keeps the
+            // recovery state and path_validated, but the new port is still challenged.
+            const port_only = SocketAddr.isPortOnlyChange(self.peer_addr, src);
+            var challenge: [8]u8 = undefined;
+            (io orelse return).random(&challenge);
+            if (!port_only) {
+                self.resetPathRecovery();
+                self.path_validated = false;
+            }
+            self.prev_peer_addr = self.peer_addr;
+            self.peer_addr = src;
+            // The budget of the new address starts with this datagram (§8.1).
+            self.bytes_unvalidated_recv = self.rx.len;
+            self.bytes_unvalidated_sent = 0;
+            // §8.2.4: give up after three times the larger of the current PTO and
+            // the PTO of a new path.
+            const new_path: loss_recovery_mod.RttEstimator = .{};
+            const pto = @max(self.loss.rtt.ptoBase(self.cached_max_ack_delay_ns), new_path.ptoBase(self.cached_max_ack_delay_ns));
+            self.path_validation_deadline_ns = self.current_time_ns +| @as(i64, @intCast(@min(pto *| 3, std.math.maxInt(i64))));
+            self.sendPathChallenge(challenge) catch {};
+            self.events.push(.path_migrated);
+        }
+
+        /// True unless `payload` has a frame that is not a probing frame (RFC 9000
+        /// §9.1). Malformed content does not count as one.
+        fn isProbing(payload: []const u8) bool {
+            var pos: usize = 0;
+            while (pos < payload.len) {
+                const f = frame.parseFrame(payload[pos..]) catch return true;
+                switch (f.frame) {
+                    .path_challenge, .path_response, .new_connection_id, .padding => {},
+                    else => return false,
+                }
+                pos += f.consumed;
+            }
+            return true;
+        }
+
+        /// The PATH_RESPONSE goes to the address the challenge came from (RFC 9000
+        /// §8.2.2). When that is not the peer address, the replies to one datagram
+        /// stay within three times its size (§8.1).
+        fn answerPathChallenge(self: *Self, data: [8]u8) !void {
+            const src = self.rx.src orelse self.peer_addr;
+            if (src.eql(self.peer_addr)) return self.queuePathResponse(data);
+            const size = 1 + @as(usize, self.peer_scid_len) + 4 + 9 + 16;
+            if (self.rx.replied + size > self.rx.len *| 3) return;
+            // The budget in bytes_unvalidated_sent is that of the peer address.
+            const sent = self.bytes_unvalidated_sent;
+            self.bytes_unvalidated_sent = 0;
+            defer self.bytes_unvalidated_sent = sent;
+            self.queuePathFrame(.{ .response = data }) catch return;
+            self.sq_meta[(self.sq_tail -% 1) & (SEND_QUEUE_DEPTH - 1)].dest = src;
+            self.rx.replied += size;
+        }
+
+        fn returnToValidatedAddr(self: *Self, addr: SocketAddr) void {
+            if (!SocketAddr.isPortOnlyChange(self.peer_addr, addr)) self.resetPathRecovery();
+            self.prev_peer_addr = self.peer_addr;
+            self.peer_addr = addr;
+            self.path_validated = true;
+            self.pending_path_challenge = null;
+            self.path_validation_deadline_ns = null;
+            self.events.push(.path_migrated);
+        }
+
+        /// RFC 9000 §9.3.2: validation of a new peer address failed, so go back to
+        /// the last validated one.
+        fn onPathValidationFailed(self: *Self) void {
+            self.path_validation_deadline_ns = null;
+            if (self.hot.state != .established or self.pending_path_challenge == null) return;
+            const addr = self.validated_peer_addr orelse return;
+            if (!addr.eql(self.peer_addr)) self.returnToValidatedAddr(addr);
+        }
+
+        /// Next time to resend a PATH_CHALLENGE, with the usual PTO backoff.
+        fn challengePto(self: *const Self) i64 {
+            const shift: u6 = @intCast(@min(self.loss.pto_count, 5));
+            const pto = self.loss.rtt.ptoBase(self.cached_max_ack_delay_ns) *| (@as(u64, 1) << shift);
+            return self.current_time_ns +| @as(i64, @intCast(@min(pto, std.math.maxInt(i64))));
+        }
+
+        /// Restart RTT estimation and PTO for a new path.
+        fn resetPathRecovery(self: *Self) void {
             // RFC 9000 §9.4 permits resetting congestion state on migration,
             // but resetting cwnd to INITIAL_CWND kills throughput: the server
             // must re-probe bandwidth from scratch after every address change.
@@ -5591,35 +5746,6 @@ pub fn Connection(comptime max_streams: usize) type {
             self.loss.sent.clearInflight();
             self.time_loss_alarm_ns = null;
             self.pto_deadline_ns = self.current_time_ns +| @as(i64, @intCast(self.loss.rtt.ptoBase(self.cached_max_ack_delay_ns)));
-            // RFC 9000 §9.4: reset amplification limit for the new path (separate from old path tracking).
-            // Each path must independently satisfy the 3x amplification limit until validated.
-            self.bytes_unvalidated_recv = 0;
-            self.bytes_unvalidated_sent = 0;
-            // Immediately adopt new address (RFC 9000 §9.3.1).
-            // Save old address so late-arriving packets don't trigger re-migration.
-            self.prev_peer_addr = self.peer_addr;
-            self.peer_addr = new_addr;
-            // RFC 9000 §9.3: reset path validation on migration — must re-validate new path.
-            self.path_validated = false;
-            // Send PATH_CHALLENGE to validate the new path.
-            var challenge: [8]u8 = undefined;
-            io.random(&challenge);
-            try self.sendPathChallenge(challenge);
-            self.events.push(.path_migrated);
-        }
-
-        /// Handle a port-only source address change (NAT rebinding).
-        /// RFC 9000 §9.3.1: an endpoint MAY skip path validation if only the
-        /// source port changed.  Preserves congestion state for throughput.
-        fn onNatRebind(self: *Self, new_addr: SocketAddr, io: std.Io) !void {
-            // Adopt new address without resetting congestion or path validation.
-            self.prev_peer_addr = self.peer_addr;
-            self.peer_addr = new_addr;
-            // Still send PATH_CHALLENGE to confirm reachability on the new port.
-            var challenge: [8]u8 = undefined;
-            io.random(&challenge);
-            try self.sendPathChallenge(challenge);
-            self.events.push(.path_migrated);
         }
 
         /// Note that the peer has migrated to our advertised preferred_address

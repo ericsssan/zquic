@@ -261,6 +261,7 @@ fn tickAllConnections(slots: *[MAX_CONNS]?*ConnSlot, sock: *const net.Socket, cm
     for (slots) |*s_opt| {
         const slot = s_opt.* orelse continue;
         slot.conn.tick(now_ns);
+        syncPeerAddr(slot);
 
         // Drain events and free slot if connection closed or idle-timed-out.
         var should_free = false;
@@ -301,6 +302,23 @@ fn tickAllConnections(slots: *[MAX_CONNS]?*ConnSlot, sock: *const net.Socket, cm
             }
         }
     }
+}
+
+/// Send to the connection's peer address, which receive() and tick() can change.
+fn syncPeerAddr(slot: *ConnSlot) void {
+    if (slot.conn.hot.state == .idle) return;
+    // An unchanged address is kept as received, with its IPv6 scope.
+    if (slot.peer_addr) |addr| {
+        if (ipToSocketAddr(addr).eql(slot.conn.peer_addr)) return;
+    }
+    slot.peer_addr = socketAddrToIp(slot.conn.peer_addr);
+}
+
+/// Where the datagram conn.send() just returned goes: `dest`, except for a
+/// PATH_RESPONSE to a probe from another address.
+fn sendDest(conn: *const Conn, dest: *const net.IpAddress) net.IpAddress {
+    const addr = conn.sendAddr();
+    return if (addr.eql(conn.peer_addr)) dest.* else socketAddrToIp(addr);
 }
 
 /// Pick the correct socket for sending to a connection: CM socket after migration, main otherwise.
@@ -708,12 +726,12 @@ fn processPacket(
     const s = slot.?;
     const now_ns: i64 = @truncate(std.Io.Clock.awake.now(io).nanoseconds);
     s.conn.tick(now_ns);
+    syncPeerAddr(s);
 
     // Drain queued sends to the old peer address before processing the incoming packet.
     if (s.peer_addr) |old_addr| {
         drainSend(&s.conn, slotSendSock(s, sock, cm_sock_ptr), io, &old_addr, send_bufs);
     }
-    s.peer_addr = from;
 
     const ecn_bits: u2 = 0;
     // Snapshot the authenticated-packet counter so we can tell, after receive(),
@@ -725,6 +743,9 @@ fn processPacket(
         std.debug.print("receive error: {}\n", .{err});
     };
     const authenticated = s.conn.pkts_recv > pkts_before;
+    // Until the connection has accepted a packet, reply to whoever sent this one.
+    if (s.conn.hot.state == .idle or ipToSocketAddr(from).eql(s.conn.peer_addr)) s.peer_addr = from;
+    syncPeerAddr(s);
 
     if (authenticated) {
         // First authenticated packet on the preferred-address (CM) socket from an
@@ -803,11 +824,6 @@ fn processPacket(
                 break;
             },
             .path_migrated => {
-                // Update send destination from the connection's authoritative
-                // peer address.  Without this, late-arriving packets from the
-                // old address (via s.peer_addr = from) route sends to the
-                // stale address.
-                s.peer_addr = socketAddrToIp(s.conn.peer_addr);
                 // Label the event so the oracle can wire-prove each cause
                 // independently. A move to our advertised preferred_address is the
                 // authoritative signal when it happened (s.cm_migrated) — a client
@@ -848,7 +864,7 @@ fn processPacket(
     }
 
     if (!slot_freed) {
-        flushTransfers(s, www_dir, io, active_sock, &from, send_bufs);
+        flushTransfers(s, www_dir, io, active_sock, &s.peer_addr.?, send_bufs);
     }
 }
 
@@ -1381,6 +1397,7 @@ fn drainSend(conn: *Conn, sock: *const net.Socket, io: std.Io, dest: *const net.
         }
     }
     var messages: [SEND_BATCH]net.OutgoingMessage = undefined;
+    var dests: [SEND_BATCH]net.IpAddress = undefined;
     var count: usize = 0;
     const now_ns: i64 = @truncate(std.Io.Clock.awake.now(io).nanoseconds);
 
@@ -1388,8 +1405,9 @@ fn drainSend(conn: *Conn, sock: *const net.Socket, io: std.Io, dest: *const net.
     while (count < SEND_BATCH) {
         const n = conn.send(&bufs.bufs[count], now_ns);
         if (n == 0) break;
+        dests[count] = sendDest(conn, dest);
         messages[count] = .{
-            .address = dest,
+            .address = &dests[count],
             .data_ptr = &bufs.bufs[count],
             .data_len = n,
         };
@@ -1418,7 +1436,8 @@ fn drainSendGso(conn: *Conn, sock: *const net.Socket, io: std.Io, dest: *const n
             // this short packet individually (can't mix segment sizes in one GSO send).
             if (n_full > 0) flushGso(sock, io, dest, bufs, n_full);
             @memcpy(bufs.bufs[0][0..n], bufs.gso[n_full * MAX_DATAGRAM ..][0..n]);
-            var msg = [1]net.OutgoingMessage{.{ .address = dest, .data_ptr = &bufs.bufs[0], .data_len = n }};
+            const to = sendDest(conn, dest);
+            var msg = [1]net.OutgoingMessage{.{ .address = &to, .data_ptr = &bufs.bufs[0], .data_len = n }};
             sock.sendMany(io, &msg, .{}) catch {};
             n_full = 0;
         }

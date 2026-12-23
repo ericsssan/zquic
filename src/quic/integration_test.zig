@@ -720,8 +720,8 @@ test "pair: ECN bits tracked across handshake" {
     if (n > 0) {
         // Deliver with ECT(0) marking
         server.receive(out[0..n], server.peer_addr, sim.now_ns + 25_000_000, 2, io) catch {};
-        // Server should have recorded the ECT(0) mark
-        try std.testing.expect(server.ecn_ect0_recv[0] > 0);
+        // Server should have recorded the ECT(0) mark in the 1-RTT space
+        try std.testing.expectEqual([3]u64{ 0, 0, 1 }, server.ecn_ect0_recv);
     }
 }
 

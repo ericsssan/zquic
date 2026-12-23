@@ -11,7 +11,7 @@
 //!   // On datagram receipt:
 //!   try conn.receive(udp_payload, src_addr, now_ns, io);
 //!   // Drain outgoing datagrams:
-//!   while (conn.send(&out_buf, now_ns)) |n| { socket.send(out_buf[0..n]); }
+//!   while (conn.send(&out_buf, now_ns)) |n| { socket.sendTo(conn.sendAddr(), out_buf[0..n]); }
 //!   // Timer:
 //!   if (conn.nextTimeout()) |deadline_ns| { ... }
 //!   conn.tick(now_ns);
