@@ -1320,8 +1320,9 @@ pub fn Connection(comptime max_streams: usize) type {
             const pacing_tokens = self.congestion.pacing.refill(self.congestion.cwnd, now_ns);
             if (self.needsRebuild(meta)) {
                 // The anti-amplification limit blocks the rebuild. The next datagram
-                // raises it; keep the PTO running so path validation is retried.
-                if ((self.pto_deadline_ns orelse now_ns) <= now_ns) {
+                // raises it; keep a PTO armed so path validation is retried. tick()
+                // fires a deadline that has passed and sets the next one.
+                if (self.pto_deadline_ns == null) {
                     const pto = self.loss.rtt.ptoBase(self.cached_max_ack_delay_ns) *|
                         (@as(u64, 1) << @intCast(@min(self.loss.pto_count, 5)));
                     self.pto_deadline_ns = now_ns +| @as(i64, @intCast(@min(pto, std.math.maxInt(i64))));

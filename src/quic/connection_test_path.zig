@@ -1131,6 +1131,37 @@ test "path: a lost PATH_CHALLENGE is resent after a preferred address migration"
     }
 }
 
+test "path: an expired PTO fires when the address limit blocks the send queue" {
+    const io = testing.io;
+    const p = try Pair.established(.server, io);
+    defer p.destroy();
+    const r = p.rx();
+    try queueData(r, 30, 1000);
+    try r.notePreferredAddressMigration(100, io);
+
+    // Everything sent up to the validation deadline is lost. The peer sends a PING
+    // every 500 ms, and send() runs before tick().
+    const start = p.now;
+    var got: usize = 0;
+    var buf: [4096]u8 = undefined;
+    var i: usize = 0;
+    while (got < 30 * 1000 and p.now < start + 20_000 * MS) : (i += 1) {
+        p.now += 5 * MS;
+        if (i % 100 == 0) try p.tx().queuePing();
+        if (r.path_validation_deadline_ns != null) p.drain();
+        try p.exchange(CLIENT_ADDR, io);
+        r.tick(p.now);
+        p.tx().tick(p.now);
+        while (true) {
+            const n = p.tx().streamRecv(1, &buf);
+            if (n == 0) break;
+            got += n;
+        }
+    }
+    try testing.expect(r.path_validated);
+    try testing.expectEqual(@as(usize, 30 * 1000), got);
+}
+
 test "path: queued long header packets count before they are coalesced" {
     const io = testing.io;
     const p = try Pair.create(.client, .{}, io);
