@@ -416,8 +416,11 @@ pub fn Connection(comptime max_streams: usize) type {
         idle_sent_ae: bool = false,
         pto_deadline_ns: ?i64,
         /// The PTO fired before address validation and was set again from the backoff.
-        /// The next datagram may lift the anti-amplification limit, so it runs then.
+        /// The next packet may lift the anti-amplification limit, so it runs then. A
+        /// waiting PATH_CHALLENGE keeps to the backoff.
         pto_held: bool = false,
+        /// A packet of the current datagram was decrypted.
+        rx_decrypted: bool = false,
         /// Deadline for transitioning out of closing/draining state.
         drain_deadline_ns: ?i64,
         /// RFC 9002 §6.1.2 time-threshold loss detection alarm.
@@ -1200,6 +1203,7 @@ pub fn Connection(comptime max_streams: usize) type {
             }
 
             // Process all coalesced packets in the datagram
+            self.rx_decrypted = false;
             var remaining = data;
             while (remaining.len > 0) {
                 const consumed = try self.processOnePacket(remaining, src, io);
@@ -1209,7 +1213,9 @@ pub fn Connection(comptime max_streams: usize) type {
 
             if (self.isClosed()) return;
 
-            if (self.pto_held) {
+            if (self.pto_held and self.rx_decrypted and
+                (self.path_validated or self.pending_path_challenge == null))
+            {
                 self.pto_held = false;
                 if (self.pto_deadline_ns) |d| self.pto_deadline_ns = @min(d, now_ns);
             }
@@ -1701,7 +1707,7 @@ pub fn Connection(comptime max_streams: usize) type {
             }
 
             // The PTO above may have sent nothing, or only a packet that does not arm
-            // it. Set the next one from now, so nextTimeout() is not in the past.
+            // it. Set the next one from now.
             if (self.pto_deadline_ns) |d| {
                 if (d <= now_ns and !self.isClosed()) {
                     self.pto_deadline_ns = self.nextPtoFromNow();
@@ -1965,11 +1971,21 @@ pub fn Connection(comptime max_streams: usize) type {
             self.accepting_early_data = false;
         }
 
-        /// Reset a stream and queue a RESET_STREAM frame.
+        /// Reset a stream and queue a RESET_STREAM frame. When our FIN was already
+        /// sent, unread data of the peer is dropped, and so is what still arrives.
         pub fn resetStream(self: *Self, stream_id: u62, error_code: u62) !void {
             const st = self.streams.get(stream_id) orelse return error.StreamNotFound;
             if (st.pending_reset == null) self.pending_reset_count +|= 1;
             st.initiateReset(error_code);
+            // Nothing else frees the slot when both sides ended before the reset.
+            defer self.closeIfDone(st);
+            if (st.cut_short) {
+                if (st.inline_recv != null) {
+                    st.flushInline();
+                    self.inline_borrow_stream = null;
+                }
+                st.consumeRecv(st.recv_buf.readable());
+            }
             try self.flushPendingResets();
         }
 
@@ -2426,6 +2442,7 @@ pub fn Connection(comptime max_streams: usize) type {
         /// Updates rx_pn[epoch] / rx_pn_valid[epoch] and the bitmap.
         pub fn markPnReceived(self: *Self, epoch: u8, pn: u64) void {
             self.rx_pn_current = pn;
+            self.rx_decrypted = true;
             if (!self.hot.rx_pn_valid[epoch]) {
                 // First packet in this epoch.
                 self.hot.rx_pn[epoch] = pn;
@@ -3442,7 +3459,7 @@ pub fn Connection(comptime max_streams: usize) type {
             // a direct slice into the recv buffer — zero copies.
             // Falls back to ring buffer for out-of-order or when inline is already active.
             // Only one slice can be outstanding: flushAllInlineBorrows saves just that.
-            if (!f.fin and self.inline_borrow_stream == null and st.canBorrow(f.offset, new_end)) {
+            if (!f.fin and !st.cut_short and self.inline_borrow_stream == null and st.canBorrow(f.offset, new_end)) {
                 // Fast path: borrow the slice, skip receiveData entirely.
                 // The data lives in the caller's recv buffer until next receive().
                 self.chargeReceived(fc_delta);
@@ -3468,7 +3485,10 @@ pub fn Connection(comptime max_streams: usize) type {
                 try st.receiveData(f.offset, f.data, f.fin);
                 self.chargeReceived(fc_delta);
                 if (new_end > old_hwm) st.highest_recv_offset = new_end;
-                if (cut_short) self.closeIfDone(st);
+                if (cut_short) {
+                    st.consumeRecv(st.recv_buf.readable()); // no one reads it
+                    self.closeIfDone(st);
+                }
             }
             self.events.push(.{ .stream_data = .{ .stream_id = f.stream_id } });
         }

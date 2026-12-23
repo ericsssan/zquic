@@ -409,7 +409,8 @@ pub const Stream = struct {
     /// Final size of the peer's data, once a FIN or RESET_STREAM gave it.
     final_size: ?u64 = null,
     /// We reset the stream after our FIN, while the peer was still sending. Its
-    /// data is still received and counted until the final size is reached.
+    /// data is still counted but not kept, and the slot stays in use until the peer
+    /// ends its side, like that of any open stream.
     cut_short: bool = false,
     /// Last recv_max value advertised to the peer via MAX_STREAM_DATA.
     /// When recv_max grows beyond this, a new MAX_STREAM_DATA frame is needed.
@@ -588,13 +589,13 @@ pub const Stream = struct {
     fn checkFinTransition(self: *Stream) void {
         if (self.fin_recv_offset) |fro| {
             if (self.recv_offset >= fro) {
-                if (self.state == .half_closed_local or self.cut_short) {
-                    self.state = .closed;
-                    self.cut_short = false;
-                } else {
-                    self.state = .half_closed_remote;
-                }
                 self.fin_recv_offset = null;
+                self.cut_short = false;
+                switch (self.state) {
+                    .open => self.state = .half_closed_remote,
+                    .half_closed_local => self.state = .closed,
+                    .half_closed_remote, .closed, .reset => {},
+                }
             }
         }
     }
@@ -744,6 +745,7 @@ pub const Stream = struct {
         _ = error_code;
         try self.checkFinalSize(final_size);
         self.final_size = final_size;
+        self.fin_recv_offset = null; // missing data no longer matters
         self.cut_short = false;
         switch (self.state) {
             .open, .half_closed_remote => self.state = .reset,
@@ -770,7 +772,8 @@ pub const Stream = struct {
             .open, .half_closed_remote => self.state = .reset,
             .half_closed_local => {
                 self.state = .closed;
-                self.cut_short = true;
+                // The peer sends nothing on a unidirectional stream we opened.
+                self.cut_short = self.id & 2 == 0;
             },
             .closed, .reset => {},
         }
@@ -839,6 +842,7 @@ pub fn StreamTable(comptime capacity: usize) type {
         /// Returns null only when all capacity slots are simultaneously active.
         /// Returns error.OutOfMemory if the send buffer allocation fails.
         pub fn getOrCreate(self: *Self, id: u62) !?*Stream {
+            if (self.get(id)) |st| return st;
             if (self.count >= capacity) return null;
             const mask = capacity - 1;
             const start: usize = @as(usize, @intCast(id)) & mask;
@@ -993,6 +997,38 @@ test "stream_table: capacity limit" {
     const overflow = try table.getOrCreate(@intCast(capacity * 4));
     const testing = std.testing;
     try testing.expectEqual(@as(?*Stream, null), overflow);
+}
+
+test "stream_table: a stream in a full table is found" {
+    const testing = std.testing;
+    var table: StreamTable(4) = .{};
+    defer table.deinit();
+    for (0..4) |i| _ = try table.getOrCreate(@intCast(i * 4));
+    for (0..4) |i| try testing.expectEqual(table.get(@intCast(i * 4)).?, (try table.getOrCreate(@intCast(i * 4))) orelse return error.NotFound);
+    try testing.expectEqual(@as(?*Stream, null), try table.getOrCreate(16));
+}
+
+test "stream: data that arrives after both sides ended keeps the state" {
+    const testing = std.testing;
+    for ([_]bool{ false, true }) |own_reset| {
+        var s = try Stream.init(0, SEND_BUF_SIZE);
+        defer s.deinit();
+        s.sendFin();
+        if (own_reset) s.initiateReset(1);
+        try s.receiveData(3, "def", true);
+        try s.onResetReceived(1, 6);
+        try testing.expectEqual(StreamState.closed, s.state);
+        try testing.expectEqual(@as(?u64, null), s.fin_recv_offset);
+        try s.receiveData(0, "abc", false);
+        try testing.expectEqual(StreamState.closed, s.state);
+        try testing.expect(!s.cut_short);
+    }
+    // A stream we reset before the FIN of the peer stays reset.
+    var s = try Stream.init(0, SEND_BUF_SIZE);
+    defer s.deinit();
+    s.initiateReset(1);
+    try s.receiveData(0, "abc", true);
+    try testing.expectEqual(StreamState.reset, s.state);
 }
 
 test "stream: streamDir and streamKind decode ID bits" {

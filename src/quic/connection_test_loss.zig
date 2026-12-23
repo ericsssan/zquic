@@ -135,9 +135,21 @@ const Receiver = struct {
     now: i64 = 1_000_000_000,
 
     fn create(io: std.Io) !*Receiver {
+        return createAs(.server, io);
+    }
+
+    fn createAs(role: enum { server, client }, io: std.Io) !*Receiver {
         const r = try testing.allocator.create(Receiver);
         errdefer testing.allocator.destroy(r);
-        r.* = .{ .conn = try Conn.accept(.{}, io) };
+        r.* = .{ .conn = switch (role) {
+            .server => try Conn.accept(.{}, io),
+            .client => try Conn.connect(.{ .insecure_skip_server_verification = true }, io),
+        } };
+        if (role == .client) {
+            r.conn.sq_head = r.conn.sq_tail; // no handshake
+            r.conn.bytes_queued = 0;
+            r.conn.handshake_confirmed = true;
+        }
         r.conn.hot.state = .established;
         r.conn.app_keys = .{ .client = keys, .server = keys };
         r.conn.path_validated = true;
@@ -564,7 +576,7 @@ fn wakeUps(r: *Receiver) !usize {
     return count;
 }
 
-test "timer: a connection that cannot send is woken a few times, not all the time" {
+test "timer: a connection that cannot send sets its next deadline from the backoff" {
     for (std.enums.values(Blocked)) |case| {
         const r = try blockedServer(testing.io, case);
         defer r.destroy();
@@ -783,4 +795,348 @@ test "loss: data is sent again in whole multiples of the frames sent before" {
             c.bytes_queued = 0;
         }
     };
+}
+
+/// Send what is queued and let the peer acknowledge everything from `first` on.
+fn ackAll(r: *Receiver, first: u64) !void {
+    const c = &r.conn;
+    var out: [1500]u8 = undefined;
+    while (c.sq_head != c.sq_tail) {
+        if (c.send(&out, r.now) == 0) r.now += 1_000_000;
+    }
+    for (first..c.hot.tx_pn[2]) |n| try ackPacket(c, n);
+}
+
+test "stream table: a full table still serves the streams in it" {
+    const io = testing.io;
+    const r = try Receiver.create(io);
+    defer r.destroy();
+    const c = &r.conn;
+    for (0..16) |s| try r.deliver(@intCast(s), &.{streamFrame(@intCast(4 * s), 0, "abc", false)}, io);
+    try testing.expectEqual(@as(usize, 16), c.streams.count);
+    const first = c.hot.tx_pn[2];
+    try r.deliver(16, &.{streamFrame(0, 3, "def", false)}, io);
+    try r.deliver(17, &.{streamFrame(0, 6, "g", true)}, io);
+    try r.deliver(18, &.{resetFrame(4, 10)}, io);
+    try c.streamSend(0, "answer", true);
+    var out: [16]u8 = undefined;
+    try testing.expectEqualStrings("abcdefg", out[0..c.streamRecv(0, &out)]);
+    try testing.expect(c.streamFinished(0));
+    // The ended stream makes room for a new one.
+    try ackAll(r, first);
+    try testing.expectEqual(@as(usize, 15), c.streams.count);
+    try r.deliver(19, &.{streamFrame(64, 0, "new", false)}, io);
+    try testing.expectEqualStrings("new", out[0..c.streamRecv(64, &out)]);
+}
+
+test "stream reset: unread data is dropped until the peer has ended its side" {
+    const io = testing.io;
+    const total = 100_000;
+    // Unread bytes at the time of the reset: none, one borrowed packet, some behind
+    // a gap, the whole window.
+    for ([_]usize{ 0, 1000, 3000, stream_mod.STREAM_BUF_SIZE }) |unread| for ([_]bool{ false, true }) |repeat| {
+        errdefer std.debug.print("{d} bytes unread, repeat {}\n", .{ unread, repeat });
+        const r = try Receiver.create(io);
+        defer r.destroy();
+        const c = &r.conn;
+        c.pmtud_next_probe_ns = std.math.maxInt(i64);
+        const chunk: [1000]u8 = @splat(1);
+        var pn: u32 = 0;
+        var offset: usize = 0;
+        const gap = unread == 3000;
+        while (offset < @max(unread, 1)) : (pn += 1) {
+            const n = @min(chunk.len, @max(unread, 1) - offset);
+            if (!gap or offset != 1000) try r.deliver(pn, &.{streamFrame(0, offset, chunk[0..n], false)}, io);
+            offset += n;
+        }
+        if (unread == 0) {
+            var one: [1]u8 = undefined;
+            try testing.expectEqual(@as(usize, 1), c.streamRecv(0, &one));
+        }
+        const first = c.hot.tx_pn[2];
+        try c.streamSend(0, "x", true);
+        try c.resetStream(0, 5);
+        try testing.expect(!c.streamReadable(0));
+        try ackAll(r, first);
+        if (gap) {
+            try r.deliver(pn, &.{streamFrame(0, 1000, &chunk, false)}, io);
+            pn += 1;
+        }
+        while (offset < total) {
+            // The peer stays within the limits it was given.
+            const st = c.streams.get(0).?;
+            if (offset == st.last_sent_max_stream_data) {
+                try r.deliver(pn, &.{.ping}, io);
+                pn += 1;
+            }
+            const n = @min(chunk.len, total - offset, st.last_sent_max_stream_data - offset);
+            try testing.expect(n > 0);
+            try testing.expect(offset + n <= c.conn_flow.recv_max);
+            const f = streamFrame(0, offset, chunk[0..n], offset + n == total);
+            offset += n;
+            try r.deliver(pn, &.{f}, io);
+            try testing.expectEqual(@as(u64, offset), c.conn_flow.recv_total);
+            try testing.expect(!c.streamReadable(0));
+            if (repeat) try r.deliver(pn + 1, &.{f}, io);
+            pn += 2;
+            c.sq_head = c.sq_tail;
+        }
+        try testing.expectEqual(@as(u64, total), c.conn_flow.recv_total);
+        try testing.expectEqual(@as(usize, 0), c.streams.count);
+    };
+}
+
+test "stream reset: a send-only stream is freed once its data is acknowledged" {
+    const io = testing.io;
+    for ([_]bool{ false, true }) |acked_first| {
+        errdefer std.debug.print("acknowledged first: {}\n", .{acked_first});
+        const r = try Receiver.create(io);
+        defer r.destroy();
+        const c = &r.conn;
+        const first = c.hot.tx_pn[2];
+        try c.streamSend(3, "data", true);
+        if (acked_first) try ackAll(r, first);
+        try c.resetStream(3, 5);
+        if (!acked_first) try ackAll(r, first);
+        try testing.expectEqual(@as(usize, 0), c.streams.count);
+    }
+}
+
+/// What can happen to a stream on which the peer sends 3000 bytes. The first 1000
+/// arrive at the start.
+const Step = enum { fin, fin_acked, reset, middle, peer_fin, peer_reset };
+
+const Orders = struct {
+    r: *Receiver,
+    io: std.Io,
+    /// Low bits of the stream ID.
+    kind: u62,
+    /// Every frame of the peer arrives twice, and once more at the end.
+    repeat: bool,
+    number: u62 = 0,
+    pn: u32 = 0,
+
+    const chunk: [1000]u8 = @splat(1);
+
+    fn peerFrame(id: u62, step: Step) ?frame.Frame {
+        return switch (step) {
+            .middle => streamFrame(id, 1000, &chunk, false),
+            .peer_fin => streamFrame(id, 2000, &chunk, true),
+            .peer_reset => resetFrame(id, 3000),
+            else => null,
+        };
+    }
+
+    fn arrive(o: *Orders, f: frame.Frame) !void {
+        for (0..@as(usize, if (o.repeat) 2 else 1)) |_| {
+            try o.r.deliver(o.pn, &.{f}, o.io);
+            o.pn += 1;
+        }
+    }
+
+    fn run(o: *Orders, steps: []const Step) !void {
+        errdefer std.debug.print("stream type {d}, repeat {}: {any}\n", .{ o.kind, o.repeat, steps });
+        const c = &o.r.conn;
+        const id = o.number * 4 + o.kind;
+        o.number += 1;
+        c.local_max_streams_bidi = std.math.maxInt(u32);
+        const ours = (o.kind & 1 == 0) != c.config.is_server;
+        const charged = c.conn_flow.recv_total;
+        const first = c.hot.tx_pn[2];
+        const start = streamFrame(id, 0, &chunk, false);
+        if (!ours) try o.arrive(start);
+        for (steps) |step| switch (step) {
+            .fin => {
+                try c.streamSend(id, "x", true);
+                if (ours) try o.arrive(start);
+            },
+            .fin_acked => try ackAll(o.r, first),
+            .reset => c.resetStream(id, 5) catch |err| {
+                if (err != error.StreamNotFound) return err;
+            },
+            else => try o.arrive(peerFrame(id, step).?),
+        };
+        // Without a reset the application may still want to read, so a stream that
+        // was acknowledged before the peer ended it waits for the application.
+        const waits = std.mem.indexOfScalar(Step, steps, .reset) == null and steps[steps.len - 1] != .fin_acked;
+        if (waits) {
+            if (c.streams.get(id)) |st| {
+                try testing.expectEqual(stream_mod.StreamState.closed, st.state);
+                try c.resetStream(id, 5);
+            }
+        }
+        try testing.expect(c.streams.get(id) == null);
+        try testing.expectEqual(@as(usize, 0), c.streams.count);
+        if (o.repeat) for (steps) |step| {
+            if (peerFrame(id, step)) |f| try o.arrive(f);
+        };
+        try testing.expectEqual(charged + 3000, c.conn_flow.recv_total);
+        try testing.expectEqual(@as(usize, 0), c.streams.count);
+    }
+
+    /// Run every order of `steps[done..]`. The ACK and the reset follow our FIN, and
+    /// so does the reset of the peer, after which no FIN can be sent.
+    fn permute(o: *Orders, steps: []Step, done: usize) !void {
+        if (done == steps.len) return o.run(steps);
+        const ours = (o.kind & 1 == 0) != o.r.conn.config.is_server;
+        const fin_sent = std.mem.indexOfScalar(Step, steps[0..done], .fin) != null;
+        for (done..steps.len) |i| {
+            const step = steps[i];
+            if (!fin_sent and (step == .fin_acked or step == .reset or step == .peer_reset or (ours and step != .fin))) continue;
+            std.mem.swap(Step, &steps[done], &steps[i]);
+            defer std.mem.swap(Step, &steps[done], &steps[i]);
+            try o.permute(steps, done + 1);
+        }
+    }
+};
+
+test "stream reset: the slot is freed and the data charged once in every order" {
+    const io = testing.io;
+    const sets = [_][]const Step{
+        &.{ .fin, .fin_acked, .middle, .peer_fin },
+        &.{ .fin, .fin_acked, .middle, .peer_reset },
+        &.{ .fin, .fin_acked, .middle, .peer_fin, .peer_reset },
+        &.{ .fin, .fin_acked, .reset, .middle, .peer_fin },
+        &.{ .fin, .fin_acked, .reset, .middle, .peer_reset },
+        &.{ .fin, .fin_acked, .reset, .middle, .peer_fin, .peer_reset },
+    };
+    // Streams opened by the client, seen from both ends, and by the server.
+    const Case = struct { client: bool, kind: u62 };
+    for ([_]Case{
+        .{ .client = false, .kind = 0 },
+        .{ .client = true, .kind = 0 },
+        .{ .client = true, .kind = 1 },
+    }) |case| for ([_]bool{ false, true }) |repeat| {
+        const r = try Receiver.createAs(if (case.client) .client else .server, io);
+        defer r.destroy();
+        r.conn.pmtud_next_probe_ns = std.math.maxInt(i64);
+        var o: Orders = .{ .r = r, .io = io, .kind = case.kind, .repeat = repeat };
+        for (sets) |set| {
+            var steps: [6]Step = undefined;
+            @memcpy(steps[0..set.len], set);
+            try o.permute(steps[0..set.len], 0);
+        }
+    };
+}
+
+/// Both ends send on three streams, end them, and reset some of them at random
+/// times. Some streams are never read.
+fn resetTransfer(io: std.Io, seed: u64, loss_pct: u8) !void {
+    const p = try Pair.create(io, seed);
+    defer p.destroy();
+    p.sim.config.loss_pct = loss_pct;
+    p.sim.config.reorder_pct = 10;
+    var prng = std.Random.DefaultPrng.init(seed ^ 0x5eed);
+    const rnd = prng.random();
+    const deadline = p.sim.now_ns + 120_000_000_000;
+    const Side = struct { total: usize, reads: bool, resets: bool, opened: bool = false, reset: bool = false };
+    var sides: [2][Pair.STREAMS]Side = undefined;
+    for (&sides) |*end| for (end) |*side| {
+        const reads = rnd.boolean();
+        side.* = .{ .total = rnd.intRangeAtMost(usize, 1, 100_000), .reads = reads, .resets = !reads or rnd.boolean() };
+    };
+    while (true) {
+        var done = true;
+        for (0..2) |i| for (0..Pair.STREAMS) |s| {
+            const id: u62 = @intCast(4 * s);
+            const c = &p.ends[i];
+            const side = &sides[i][s];
+            const flow = &p.flows[i][s];
+            if (i == 0 or c.streams.get(id) != null) side.opened = true;
+            if (!side.opened) {
+                done = false;
+                continue;
+            }
+            const refused = if (c.streams.get(id)) |st| st.state == .reset else false;
+            while (flow.queued < side.total and !refused and !side.reset) {
+                if (!p.queue(i, s, rnd.intRangeAtMost(usize, 20, 1000), side.total)) break;
+            }
+            const ended = flow.queued == side.total;
+            const in = &p.flows[1 - i][s];
+            if (side.reads and !side.reset) {
+                var buf: [2048]u8 = undefined;
+                while (true) {
+                    const n = c.streamRecv(id, &buf);
+                    if (n == 0) break;
+                    for (buf[0..n], in.read..) |b, at| try testing.expectEqual(patternByte(1 - i, id, at), b);
+                    in.read += n;
+                }
+            }
+            // A stream the application is done with is reset too. One that the peer
+            // reset before our FIN can only be answered with a reset.
+            // With nothing on its way, no later step may come to decide in.
+            const now = rnd.uintLessThan(u8, 20) == 0 or p.sim.nextDeliveryTime() == null;
+            const finished = ended and ((side.resets and now) or c.streamFinished(id));
+            if (!side.reset and c.streams.get(id) != null and (refused or finished)) {
+                side.reset = true;
+                c.resetStream(id, 5) catch {};
+            }
+            if (ended and c.streams.get(id) != null) done = false;
+        };
+        for (0..2) |i| {
+            var sent: u64 = 0;
+            for (p.flows[i]) |flow| sent += flow.queued;
+            try testing.expect(p.ends[1 - i].conn_flow.recv_total <= sent);
+            if (p.ends[1 - i].conn_flow.recv_total < sent) done = false;
+        }
+        if (done) return;
+        p.flush();
+        try p.step(io);
+        try testing.expect(p.sim.now_ns < deadline);
+    }
+}
+
+test "stream reset: random transfers with resets free every ended stream" {
+    for ([_]u8{ 0, 10, 20 }, 0..) |loss_pct, i| {
+        for (0..5) |n| {
+            const seed = 9000 + 1000 * i + n;
+            resetTransfer(testing.io, seed, loss_pct) catch |err| {
+                std.debug.print("loss {d}%, seed {d}: {t}\n", .{ loss_pct, seed, err });
+                return err;
+            };
+        }
+    }
+}
+
+test "timer: a packet that cannot be decrypted does not run the timer early" {
+    const io = testing.io;
+    const r = try blockedServer(io, .nothing_in_flight);
+    defer r.destroy();
+    const c = &r.conn;
+    _ = try wakeUps(r);
+    try testing.expect(c.pto_held);
+    const due = c.pto_deadline_ns.?;
+    try testing.expect(due > r.now);
+    var junk: [100]u8 = @splat(0x5a);
+    junk[1..][0..cid_mod.len].* = c.local_cid.bytes;
+    try c.receive(&junk, CLIENT_ADDR, r.now, 0, io);
+    try testing.expectEqual(due, c.pto_deadline_ns.?);
+    // The next packet from the peer still does.
+    try r.deliver(1, &.{.ping}, io);
+    try testing.expect(c.pto_deadline_ns.? <= r.now);
+}
+
+test "timer: a waiting PATH_CHALLENGE is repeated by the backoff only" {
+    const io = testing.io;
+    const r = try blockedServer(io, .path_challenge);
+    defer r.destroy();
+    const c = &r.conn;
+    c.path_validated = false;
+    const mask = conn_mod.SEND_QUEUE_DEPTH - 1;
+    var out: [1500]u8 = undefined;
+    var challenges: usize = 0;
+    for (1..201) |pn| {
+        r.now += 10_000_000;
+        try r.deliver(@intCast(pn), &.{.ping}, io);
+        if (c.nextTimeout().? <= r.now) c.tick(r.now);
+        while (c.sq_head != c.sq_tail) {
+            const is_challenge = c.sq_meta[c.sq_head & mask].path_frame == .challenge;
+            if (c.send(&out, r.now) == 0) break;
+            if (is_challenge) challenges += 1;
+        }
+    }
+    errdefer std.debug.print("{d} challenges, pto_count {d}\n", .{ challenges, c.loss.pto_count });
+    // 2 s of doubling intervals.
+    try testing.expect(challenges >= 3 and challenges <= 12);
+    try testing.expect(c.loss.pto_count <= 12);
 }
