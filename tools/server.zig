@@ -75,6 +75,9 @@ const ConnSlot = struct {
     peer_addr: ?net.IpAddress = null,
     /// True when the most recent packet arrived on the CM socket.
     use_cm_sock: bool = false,
+    /// Socket the latest accepted datagram arrived on: a PATH_RESPONSE leaves
+    /// through it, also when the connection still sends on the other one.
+    reply_sock: ?*const net.Socket = null,
     /// True once we have logged the client's migration to the preferred address.
     cm_migrated: bool = false,
     /// Investigation: last wall-clock (ns) we dumped transfer state (TRANSFER_DEBUG).
@@ -314,11 +317,16 @@ fn syncPeerAddr(slot: *ConnSlot) void {
     slot.peer_addr = socketAddrToIp(slot.conn.peer_addr);
 }
 
-/// Where the datagram conn.send() just returned goes: `dest`, except for a
-/// PATH_RESPONSE to a probe from another address.
-fn sendDest(conn: *const Conn, dest: *const net.IpAddress) net.IpAddress {
-    const addr = conn.sendAddr();
-    return if (addr.eql(conn.peer_addr)) dest.* else socketAddrToIp(addr);
+/// Send the datagram conn.send() just returned when it answers one particular
+/// datagram (PATH_RESPONSE, Retry, Version Negotiation) and not the peer in
+/// general: from the socket that one arrived on, to `sendAddr()`.
+fn sendReply(slot: *const ConnSlot, sock: *const net.Socket, io: std.Io, dest: *const net.IpAddress, data: []u8) bool {
+    const addr = slot.conn.last_send_addr orelse return false;
+    // The address as received has the IPv6 scope.
+    const to = if (addr.eql(ipToSocketAddr(dest.*))) dest.* else socketAddrToIp(addr);
+    var msg = [1]net.OutgoingMessage{.{ .address = &to, .data_ptr = data.ptr, .data_len = data.len }};
+    (slot.reply_sock orelse sock).sendMany(io, &msg, .{}) catch {};
+    return true;
 }
 
 /// Pick the correct socket for sending to a connection: CM socket after migration, main otherwise.
@@ -730,7 +738,7 @@ fn processPacket(
 
     // Drain queued sends to the old peer address before processing the incoming packet.
     if (s.peer_addr) |old_addr| {
-        drainSend(&s.conn, slotSendSock(s, sock, cm_sock_ptr), io, &old_addr, send_bufs);
+        drainSend(s, slotSendSock(s, sock, cm_sock_ptr), io, &old_addr, send_bufs);
     }
 
     const ecn_bits: u2 = 0;
@@ -739,6 +747,7 @@ fn processPacket(
     // act only on authenticated packets (RFC 9000 §9.3), never on a spoofed or
     // garbage datagram that merely carried a matching cleartext DCID.
     const pkts_before = s.conn.pkts_recv;
+    const nonprobing_before = s.conn.largest_nonprobing_pn;
     s.conn.receive(data, ipToSocketAddr(from), now_ns, ecn_bits, io) catch |err| {
         std.debug.print("receive error: {}\n", .{err});
     };
@@ -746,9 +755,13 @@ fn processPacket(
     // Until the connection has accepted a packet, reply to whoever sent this one.
     if (s.conn.hot.state == .idle or ipToSocketAddr(from).eql(s.conn.peer_addr)) s.peer_addr = from;
     syncPeerAddr(s);
+    if (authenticated or s.conn.hot.state == .idle) s.reply_sock = if (is_cm_socket) cm_sock_ptr else sock;
 
-    if (authenticated) {
-        // First authenticated packet on the preferred-address (CM) socket from an
+    // A probing packet does not move the connection (RFC 9000 §9.1, §9.3).
+    const moves = s.conn.hot.state != .established or
+        !std.meta.eql(s.conn.largest_nonprobing_pn, nonprobing_before);
+    if (authenticated and moves) {
+        // First non-probing packet on the preferred-address (CM) socket from an
         // established connection ⇒ the client has migrated to our preferred_address
         // (RFC 9000 §9.6). The connection only detects source-address migration; a
         // preferred-address move keeps the client's source and changes the server
@@ -756,15 +769,14 @@ fn processPacket(
         if (is_cm_socket and !s.cm_migrated and s.conn.hot.state == .established) {
             s.cm_migrated = true;
             // If the peer ALSO changed source (some clients do), the connection's
-            // source-based onPathMigration already re-armed validation and emitted
+            // source-based updatePeerAddr already re-armed validation and emitted
             // path_migrated (path_validated is now false) — don't double-trigger.
             if (s.conn.path_validated) {
                 s.conn.notePreferredAddressMigration(data.len, io) catch {};
             }
         }
-        // Follow the socket of the most recent AUTHENTICATED packet so the server's
-        // sends track the client's current path (and so a spoofed datagram cannot
-        // redirect them). Computed before active_sock below.
+        // Follow the socket of the highest non-probing packet so the server's sends
+        // track the client's current path. Computed before active_sock below.
         if (s.use_cm_sock != is_cm_socket) s.use_cm_sock = is_cm_socket;
     }
 
@@ -797,7 +809,7 @@ fn processPacket(
                 }
             },
             .retry_sent => {
-                drainSend(&s.conn, active_sock, io, &from, send_bufs);
+                drainSend(s, active_sock, io, &from, send_bufs);
                 for (0..conn_slots.len) |i| {
                     if (conn_slots[i] == s) {
                         freeSlot(&conn_slots[i], io);
@@ -830,7 +842,7 @@ fn processPacket(
                 // reaching the preferred_address commonly ALSO changes its source
                 // port, so the address shape alone can't tell the two apart. Absent
                 // a preferred_address move, a port-only source change is a NAT rebind
-                // (RFC 9000 §9.3.1); anything else is a full path migration. The
+                // (RFC 9000 §9.4); anything else is a full path migration. The
                 // "[CM] path_migrated" substring is preserved for both non-rebind
                 // cases (the connectionmigration case greps it).
                 // Known limitation: cm_migrated is a lifetime latch, so a genuine NAT
@@ -1017,13 +1029,13 @@ fn flushTransfers(slot: *ConnSlot, www: []const u8, io: std.Io, send_sock: *cons
         if (!sent_any) break;
         // Drain pacing-gated packets after each round-robin pass so
         // bytes_in_flight stays current for the next pass's cwnd check.
-        drainSend(conn, send_sock, io, dest, send_bufs);
+        drainSend(slot, send_sock, io, dest, send_bufs);
     }
     // Always drain: tick() and receive() may have enqueued PATH_CHALLENGE,
     // ACKs, or retransmissions independent of transfer progress.  Without
     // this, those packets are stranded when all transfers are blocked
     // (buffer full, amplification limit), causing path validation to stall.
-    drainSend(conn, send_sock, io, dest, send_bufs);
+    drainSend(slot, send_sock, io, dest, send_bufs);
 }
 
 /// Send exactly one chunk from the transfer. Returns true if progress was made.
@@ -1389,15 +1401,15 @@ fn ipFromStorage(s: *const std.os.linux.sockaddr.storage) net.IpAddress {
     };
 }
 
-fn drainSend(conn: *Conn, sock: *const net.Socket, io: std.Io, dest: *const net.IpAddress, bufs: *SendBufs) void {
+fn drainSend(slot: *ConnSlot, sock: *const net.Socket, io: std.Io, dest: *const net.IpAddress, bufs: *SendBufs) void {
     if (comptime builtin.os.tag == .linux) {
         if (g_gso_supported) {
-            drainSendGso(conn, sock, io, dest, bufs);
+            drainSendGso(slot, sock, io, dest, bufs);
             return;
         }
     }
+    const conn = &slot.conn;
     var messages: [SEND_BATCH]net.OutgoingMessage = undefined;
-    var dests: [SEND_BATCH]net.IpAddress = undefined;
     var count: usize = 0;
     const now_ns: i64 = @truncate(std.Io.Clock.awake.now(io).nanoseconds);
 
@@ -1405,9 +1417,9 @@ fn drainSend(conn: *Conn, sock: *const net.Socket, io: std.Io, dest: *const net.
     while (count < SEND_BATCH) {
         const n = conn.send(&bufs.bufs[count], now_ns);
         if (n == 0) break;
-        dests[count] = sendDest(conn, dest);
+        if (sendReply(slot, sock, io, dest, bufs.bufs[count][0..n])) continue;
         messages[count] = .{
-            .address = &dests[count],
+            .address = dest,
             .data_ptr = &bufs.bufs[count],
             .data_len = n,
         };
@@ -1423,7 +1435,8 @@ fn drainSend(conn: *Conn, sock: *const net.Socket, io: std.Io, dest: *const net.
 // Pack MAX_DATAGRAM-sized packets into a single compound buffer and flush with
 // UDP_SEGMENT so the kernel/NIC segments them.  Partial packets (ACKs, handshake
 // packets shorter than MAX_DATAGRAM) fall through to plain sendMany individually.
-fn drainSendGso(conn: *Conn, sock: *const net.Socket, io: std.Io, dest: *const net.IpAddress, bufs: *SendBufs) void {
+fn drainSendGso(slot: *ConnSlot, sock: *const net.Socket, io: std.Io, dest: *const net.IpAddress, bufs: *SendBufs) void {
+    const conn = &slot.conn;
     const now_ns: i64 = @truncate(std.Io.Clock.awake.now(io).nanoseconds);
     var n_full: usize = 0;
     while (n_full < GSO_MAX_SEGS) {
@@ -1436,10 +1449,10 @@ fn drainSendGso(conn: *Conn, sock: *const net.Socket, io: std.Io, dest: *const n
             // this short packet individually (can't mix segment sizes in one GSO send).
             if (n_full > 0) flushGso(sock, io, dest, bufs, n_full);
             @memcpy(bufs.bufs[0][0..n], bufs.gso[n_full * MAX_DATAGRAM ..][0..n]);
-            const to = sendDest(conn, dest);
-            var msg = [1]net.OutgoingMessage{.{ .address = &to, .data_ptr = &bufs.bufs[0], .data_len = n }};
-            sock.sendMany(io, &msg, .{}) catch {};
             n_full = 0;
+            if (sendReply(slot, sock, io, dest, bufs.bufs[0][0..n])) continue;
+            var msg = [1]net.OutgoingMessage{.{ .address = dest, .data_ptr = &bufs.bufs[0], .data_len = n }};
+            sock.sendMany(io, &msg, .{}) catch {};
         }
     }
     if (n_full > 0) flushGso(sock, io, dest, bufs, n_full);
@@ -1582,6 +1595,31 @@ fn socketAddrToIp(addr: quic.SocketAddr) net.IpAddress {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+test "server: the example in root.zig compiles" {
+    const io = std.testing.io;
+    const config: quic.Config = .{};
+    const now_ns: i64 = 1;
+    const ecn_bits: u2 = 0;
+    const src_addr: quic.SocketAddr = .{ .v4 = .{ .addr = .{ 127, 0, 0, 1 }, .port = 4433 } };
+    var received: [60]u8 = @splat(0);
+    const udp_payload: []u8 = &received;
+    var out_buf: [1500]u8 = undefined;
+    const socket: struct {
+        fn sendTo(_: @This(), _: quic.SocketAddr, _: []const u8) void {}
+    } = .{};
+
+    var conn = try quic.Connection(64).accept(config, io);
+    defer conn.deinit();
+    try conn.receive(udp_payload, src_addr, now_ns, ecn_bits, io);
+    while (true) {
+        const n = conn.send(&out_buf, now_ns);
+        if (n == 0) break;
+        socket.sendTo(conn.sendAddr(), out_buf[0..n]);
+    }
+    if (conn.nextTimeout()) |deadline_ns| try std.testing.expect(deadline_ns > now_ns);
+    conn.tick(now_ns);
+}
 
 test "server: retired CID no longer maps to the connection slot" {
     var slots: [MAX_CONNS]?*ConnSlot = @splat(null);
