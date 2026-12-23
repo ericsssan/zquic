@@ -1100,7 +1100,38 @@ test "path: queued packets count after a preferred address migration" {
     try testing.expect(sent <= 300);
 }
 
-test "path: queued long header packets are not coalesced past the limit" {
+test "path: a lost PATH_CHALLENGE is resent after a preferred address migration" {
+    const io = testing.io;
+    for ([_]bool{ true, false }) |send_first| {
+        const p = try Pair.established(.server, io);
+        defer p.destroy();
+        const r = p.rx();
+        try queueData(r, 30, 1000);
+        try r.notePreferredAddressMigration(100, io);
+        p.drain(); // the first challenge is lost
+
+        // The peer sends only in answer, and the endpoint wakes on its timers.
+        const end = p.now + 20_000 * MS;
+        var got: usize = 0;
+        var buf: [4096]u8 = undefined;
+        while (got < 30 * 1000 and p.now < end) {
+            p.now = @max(p.now + MS, r.nextTimeout() orelse end);
+            if (send_first) try p.exchange(CLIENT_ADDR, io);
+            r.tick(p.now);
+            if (!send_first) try p.exchange(CLIENT_ADDR, io);
+            p.tx().tick(p.now);
+            while (true) {
+                const n = p.tx().streamRecv(1, &buf);
+                if (n == 0) break;
+                got += n;
+            }
+        }
+        try testing.expect(r.path_validated);
+        try testing.expectEqual(@as(usize, 30 * 1000), got);
+    }
+}
+
+test "path: queued long header packets count before they are coalesced" {
     const io = testing.io;
     const p = try Pair.create(.client, .{}, io);
     defer p.destroy();

@@ -5889,15 +5889,21 @@ pub fn Connection(comptime max_streams: usize) type {
             self.peer_addr = src;
             // The budget of the new address starts with this datagram (§8, §9.3.1).
             self.startAddressBudget(self.rx.len);
-            // §8.2.4: give up after three times the larger of the current PTO and
+            self.startValidationTimers(old_pto);
+            self.sendPathChallenge(challenge) catch {};
+            self.events.push(.path_migrated);
+        }
+
+        /// Set the validation deadline and the PATH_CHALLENGE resend timer. `old_pto`
+        /// is the PTO from before the path changed.
+        fn startValidationTimers(self: *Self, old_pto: u64) void {
+            // RFC 9000 §8.2.4: give up after three times the larger of that PTO and
             // the PTO of a new path, which starts at an RTT of 333 ms (RFC 9002 §6.2.2).
             const new_path: loss_recovery_mod.RttEstimator = .{ .smoothed_rtt = 333_000_000, .rtt_var = 166_500_000 };
             const pto = @max(old_pto, new_path.ptoBase(self.cached_max_ack_delay_ns));
             self.path_validation_deadline_ns = self.current_time_ns +| @as(i64, @intCast(@min(pto *| 3, std.math.maxInt(i64))));
             self.path_challenge_interval_ns = @intCast(@min(old_pto, 1_000_000_000));
             self.path_challenge_resend_ns = self.current_time_ns +| self.path_challenge_interval_ns;
-            self.sendPathChallenge(challenge) catch {};
-            self.events.push(.path_migrated);
         }
 
         /// Start the anti-amplification limit of the peer address (RFC 9000 §8.1,
@@ -6011,6 +6017,7 @@ pub fn Connection(comptime max_streams: usize) type {
             if (self.hot.state != .established) return;
             self.path_validated = false;
             self.startAddressBudget(recv_bytes);
+            self.startValidationTimers(self.loss.rtt.ptoBase(self.cached_max_ack_delay_ns));
             var challenge: [8]u8 = undefined;
             io.random(&challenge);
             try self.sendPathChallenge(challenge);
