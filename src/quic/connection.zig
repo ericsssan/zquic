@@ -1256,7 +1256,7 @@ pub fn Connection(comptime max_streams: usize) type {
         /// Called immediately after enqueueSend() succeeds (sq_tail already
         /// advanced), so the metadata is written to the slot that was just filled.
         fn storeSendMeta(self: *Self, pn: u64, epoch: u8, size: usize, ack_eliciting: bool, fi: loss_recovery_mod.SentFrameInfo) void {
-            const idx = (self.sq_tail - 1) & (SEND_QUEUE_DEPTH - 1);
+            const idx = (self.sq_tail -% 1) & (SEND_QUEUE_DEPTH - 1);
             const sz: u16 = @intCast(@min(size, 0xffff));
             self.sq_meta[idx] = .{
                 .pn = pn,
@@ -1326,7 +1326,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 self.pto_deadline_ns = self.loss.ptoDeadline(self.cached_max_ack_delay_ns);
                 self.pto_held = false;
             }
-            self.sq_head += 1;
+            self.sq_head +%= 1;
             if (meta.rest) |rest| self.queueUnbuilt(rest);
 
             // Coalesce: append consecutive long-header packets (epoch 0/1) into
@@ -1335,7 +1335,7 @@ pub fn Connection(comptime max_streams: usize) type {
             // that breaks connection migration (Handshake ACK + 1-RTT data in one
             // datagram confuses path validation).
             if (meta.epoch < 2) {
-                while (self.sq_head < self.sq_tail) {
+                while (self.sq_head != self.sq_tail) {
                     const next_meta = self.sq_meta[self.sq_head & mask];
                     if (next_meta.epoch >= 2 or self.needsRebuild(next_meta)) break;
                     const next_slot = &self.sq[self.sq_head & mask];
@@ -1347,7 +1347,7 @@ pub fn Connection(comptime max_streams: usize) type {
                         self.pto_deadline_ns = self.loss.ptoDeadline(self.cached_max_ack_delay_ns);
                     }
                     total += next_slot.len;
-                    self.sq_head += 1;
+                    self.sq_head +%= 1;
                 }
             }
 
@@ -1387,12 +1387,12 @@ pub fn Connection(comptime max_streams: usize) type {
             while (self.sq_head != self.sq_tail) {
                 const meta = self.sq_meta[self.sq_head & mask];
                 if (!self.needsRebuild(meta)) break;
-                self.sq_head += 1;
+                self.sq_head +%= 1;
                 if (meta.ack_eliciting) self.bytes_queued -|= meta.size;
                 // Older epochs have no keys any more (see recordSent).
                 if (self.isClosed() or meta.epoch < self.firstLossEpoch()) continue;
                 if (!self.recoverUnsentPacket(meta, &acks)) {
-                    self.sq_head -= 1;
+                    self.sq_head -%= 1;
                     if (meta.ack_eliciting) self.bytes_queued += meta.size;
                     self.promoteCurrentPacket();
                     break;
@@ -1423,8 +1423,8 @@ pub fn Connection(comptime max_streams: usize) type {
         fn promoteCurrentPacket(self: *Self) void {
             const mask = SEND_QUEUE_DEPTH - 1;
             const head = self.sq_head & mask;
-            var next = self.sq_head + 1;
-            while (next < self.sq_tail) : (next += 1) {
+            var next = self.sq_head +% 1;
+            while (next != self.sq_tail) : (next +%= 1) {
                 const index = next & mask;
                 if (self.needsRebuild(self.sq_meta[index])) continue;
                 std.mem.swap(SendSlot, &self.sq[head], &self.sq[index]);
@@ -1436,9 +1436,9 @@ pub fn Connection(comptime max_streams: usize) type {
         /// Queue a STREAM frame that send() turns into a packet later. The caller
         /// has just freed a slot, so this cannot fail.
         fn queueUnbuilt(self: *Self, fi: loss_recovery_mod.FrameInfo) void {
-            std.debug.assert(self.sq_tail - self.sq_head < SEND_QUEUE_DEPTH);
+            std.debug.assert(self.sendQueueLen() < SEND_QUEUE_DEPTH);
             self.commitSendSlot(0);
-            const meta = &self.sq_meta[(self.sq_tail - 1) & (SEND_QUEUE_DEPTH - 1)];
+            const meta = &self.sq_meta[(self.sq_tail -% 1) & (SEND_QUEUE_DEPTH - 1)];
             meta.* = .{ .epoch = 2, .size = fi.stream.len, .ack_eliciting = true, .unbuilt = true };
             meta.frame_info.frames[0] = fi;
             meta.frame_info.count = 1;
@@ -4132,13 +4132,22 @@ pub fn Connection(comptime max_streams: usize) type {
             self.commitSendSlot(n);
         }
 
+        /// Number of packets in the send queue. sq_head and sq_tail are positions
+        /// modulo 2^@bitSizeOf(usize) and either can wrap: moveLastToFront() lowers
+        /// sq_head. Only their wrapping difference, at most SEND_QUEUE_DEPTH, and
+        /// equality are meaningful, so never order them with `<`. Slot indexes stay
+        /// continuous across the wrap because the depth is a power of two.
+        pub fn sendQueueLen(self: *const Self) usize {
+            return self.sq_tail -% self.sq_head;
+        }
+
         /// Reserve the next send queue slot for zero-copy writes.
         /// Returns a pointer to the slot's buffer.  The caller writes
         /// directly into it (e.g. header encoding + AEAD encryption),
         /// then calls commitSendSlot() with the actual length.
         /// Checks queue capacity, idle timer, and amplification limit.
         fn reserveSendSlot(self: *Self, size: usize) ![]u8 {
-            if (self.sq_tail - self.sq_head >= SEND_QUEUE_DEPTH) return error.SendQueueFull;
+            if (self.sendQueueLen() >= SEND_QUEUE_DEPTH) return error.SendQueueFull;
 
             // RFC 9000 §10.1: only reset the idle deadline on the FIRST ack-eliciting
             // send since the last receive.  Subsequent sends (PTO probes, retransmits,
@@ -4161,7 +4170,7 @@ pub fn Connection(comptime max_streams: usize) type {
         /// Commit a previously reserved send slot with the actual packet length.
         fn commitSendSlot(self: *Self, len: usize) void {
             self.sq[self.sq_tail & (SEND_QUEUE_DEPTH - 1)].len = len;
-            self.sq_tail += 1;
+            self.sq_tail +%= 1;
         }
 
         /// Send an encrypted ACK frame for the given epoch.
@@ -5092,7 +5101,7 @@ pub fn Connection(comptime max_streams: usize) type {
             const budget = MAX_SEND_PACKET_SIZE - (1 + @as(usize, self.peer_scid_len) + 4 + 16);
             const n = data.len - (streamFrameLen(id, offset, data.len) -| budget);
             try self.encryptAndEnqueueStreamFrame(id, offset, data[0..n], fin and n == data.len);
-            if (n < data.len) self.sq_meta[(self.sq_tail - 1) & (SEND_QUEUE_DEPTH - 1)].rest = .{ .stream = .{
+            if (n < data.len) self.sq_meta[(self.sq_tail -% 1) & (SEND_QUEUE_DEPTH - 1)].rest = .{ .stream = .{
                 .stream_id = id,
                 .offset = offset + @as(u62, @intCast(n)),
                 .len = @intCast(data.len - n),
@@ -5326,15 +5335,15 @@ pub fn Connection(comptime max_streams: usize) type {
             };
             const fpos = frame.encodeFrame(&self.pkt_scratch, f);
             _ = try self.sendShortHeaderPacket(fpos, null, false);
-            self.sq_meta[(self.sq_tail - 1) & (SEND_QUEUE_DEPTH - 1)].path_frame = path_frame;
+            self.sq_meta[(self.sq_tail -% 1) & (SEND_QUEUE_DEPTH - 1)].path_frame = path_frame;
             if (path_frame == .challenge) self.moveLastToFront();
         }
 
         /// Move the last enqueued packet to the front of the send queue.
         /// Used for PATH_CHALLENGE so it is the first packet sent on a new
         /// path, bypassing any pacing-blocked data without reordering the FIFO.
-        fn moveLastToFront(self: *Self) void {
-            if (self.sq_tail -% self.sq_head < 2) return; // only 0-1 items, nothing to move
+        pub fn moveLastToFront(self: *Self) void {
+            if (self.sendQueueLen() < 2) return; // only 0-1 items, nothing to move
             const mask = SEND_QUEUE_DEPTH - 1;
             const tail_idx = (self.sq_tail -% 1) & mask;
             self.sq_head -%= 1;

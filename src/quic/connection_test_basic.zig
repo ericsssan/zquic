@@ -209,6 +209,51 @@ test "connection: send queue full returns SendQueueFull error" {
     try conn.enqueueSend(&data); // must succeed now
 }
 
+test "connection: packets moved to the front of the send queue" {
+    const testing = std.testing;
+    const io = std.testing.io;
+    const mask = SEND_QUEUE_DEPTH - 1;
+    // The positions may be anywhere, also just before or after they wrap.
+    for ([_]usize{ 0, 1, 5, 1000, std.math.maxInt(usize) - 3, std.math.maxInt(usize) }) |start| {
+        var conn = try Connection(16).accept(.{}, io);
+        conn.sq_head = start;
+        conn.sq_tail = start;
+        var model: [SEND_QUEUE_DEPTH]u32 = undefined;
+        var len: usize = 0;
+        var next: u32 = 0;
+        var out: [8]u8 = undefined;
+        for (0..4) |_| {
+            // Two of three packets go to the front until the queue is full.
+            while (len < SEND_QUEUE_DEPTH) : (next += 1) {
+                try conn.enqueueSend(std.mem.asBytes(&next));
+                conn.sq_meta[(conn.sq_tail -% 1) & mask] = .{ .epoch = 2 };
+                if (next % 3 != 0) {
+                    conn.moveLastToFront();
+                    std.mem.copyBackwards(u32, model[1 .. len + 1], model[0..len]);
+                    model[0] = next;
+                } else model[len] = next;
+                len += 1;
+                try testing.expectEqual(len, conn.sq_tail -% conn.sq_head);
+            }
+            try testing.expectError(error.SendQueueFull, conn.enqueueSend(&out));
+
+            // A full queue can still be reordered.
+            conn.moveLastToFront();
+            std.mem.rotate(u32, &model, SEND_QUEUE_DEPTH - 1);
+            try testing.expectError(error.SendQueueFull, conn.enqueueSend(&out));
+
+            // Send all but a few, so the next round starts with a part-filled queue.
+            const keep = @min(3, SEND_QUEUE_DEPTH - 1);
+            for (model[0 .. len - keep]) |want| {
+                try testing.expectEqual(@as(usize, 4), conn.send(&out, 0));
+                try testing.expectEqualSlices(u8, std.mem.asBytes(&want), out[0..4]);
+            }
+            std.mem.copyForwards(u32, model[0..keep], model[len - keep ..][0..keep]);
+            len = keep;
+        }
+    }
+}
+
 test "connection: processAck uses packet epoch not connection epoch" {
     const testing = std.testing;
     const io = std.testing.io;
