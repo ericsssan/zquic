@@ -550,3 +550,84 @@ test "close: a bad 0-RTT packet stops the datagram before a coalesced Finished" 
     try p.server.receive(wire[0 .. at + finished], CLIENT_ADDR, p.now, 0, io);
     try testing.expect(p.server.isClosed());
 }
+
+/// Deliver one PING from each of `count` new client ports, with nothing sent in
+/// between. `challenges` receives the server's PATH_CHALLENGE data per port.
+fn changePorts(p: *Pair, challenges: [][8]u8, io: std.Io) !void {
+    var buf: [1500]u8 = undefined;
+    for (challenges, 0..) |*challenge, i| {
+        try p.client.queuePing();
+        const n = p.client.send(&buf, p.now);
+        try testing.expect(n > 0);
+        var src = CLIENT_ADDR;
+        src.v4.port = @intCast(20_000 + i);
+        try p.server.receive(buf[0..n], src, p.now, 0, io);
+        try testing.expect(p.server.peer_addr.eql(src));
+        challenge.* = p.server.pending_path_challenge.?;
+    }
+}
+
+test "path validation: several port changes before the next send" {
+    const io = testing.io;
+    const p = try Pair.established(io);
+    defer p.destroy();
+    var challenges: [40][8]u8 = undefined;
+    // More moves to the front than packets sent so far.
+    try testing.expect(p.server.sq_tail < challenges.len);
+    p.client.congestion.cwnd = 1 << 20;
+    p.client.congestion.pacing.rate = 0;
+    try p.serverStream(1, 2_000, 100);
+    try changePorts(p, &challenges, io);
+
+    // One PATH_CHALLENGE per path, newest first, then the rest in queue order.
+    var buf: [1500]u8 = undefined;
+    for (0..challenges.len) |i| {
+        const meta = p.server.sq_meta[p.server.sq_head & (conn_mod.SEND_QUEUE_DEPTH - 1)];
+        try testing.expectEqualSlices(u8, &challenges[challenges.len - 1 - i], &meta.path_frame.challenge);
+        const n = p.server.send(&buf, p.now);
+        try testing.expect(try p.read(buf[0..n]));
+        try p.client.receive(buf[0..n], SERVER_ADDR, p.now, 0, io);
+    }
+    var last_pn: ?u64 = null;
+    var pos = p.server.sq_head;
+    while (pos != p.server.sq_tail) : (pos +%= 1) {
+        const meta = p.server.sq_meta[pos & (conn_mod.SEND_QUEUE_DEPTH - 1)];
+        try testing.expect(meta.path_frame == .none);
+        if (last_pn) |pn| try testing.expect(meta.pn > pn);
+        last_pn = meta.pn;
+    }
+    try testing.expect(last_pn != null);
+    try p.drain();
+    try p.expectStream(1, 2_000);
+
+    var src = CLIENT_ADDR;
+    src.v4.port = 20_000 + challenges.len - 1;
+    try p.clientToServer(src, io);
+    try testing.expectEqual(@as(?[8]u8, null), p.server.pending_path_challenge);
+}
+
+test "CID rotation: only the newest queued PATH_CHALLENGE is sent to the new ID" {
+    const io = testing.io;
+    const p = try Pair.established(io);
+    defer p.destroy();
+    p.client.congestion.cwnd = 1 << 20;
+    p.client.congestion.pacing.rate = 0;
+    var challenges: [40][8]u8 = undefined;
+    try changePorts(p, &challenges, io);
+    var src = CLIENT_ADDR;
+    src.v4.port = 20_000 + challenges.len - 1;
+    try p.rotate(1, 8, src, io);
+
+    var buf: [1500]u8 = undefined;
+    var sent: usize = 0;
+    while (true) {
+        const n = p.server.send(&buf, p.now);
+        if (n == 0) break;
+        if (!try p.read(buf[0..n])) continue;
+        sent += 1;
+        try p.client.receive(buf[0..n], SERVER_ADDR, p.now, 0, io);
+    }
+    try testing.expectEqual(@as(usize, 1), sent);
+    try p.clientToServer(src, io);
+    try testing.expectEqual(@as(?[8]u8, null), p.server.pending_path_challenge);
+}
