@@ -1253,56 +1253,176 @@ test "address limit: one Initial is answered with at most three times its size" 
     }
 }
 
+/// leaf.der and one certificate_list entry of `len` bytes.
+fn filledChain(buf: []u8, len: usize) conn_mod.Config {
+    var n: usize = 0;
+    for ([_]usize{ leaf_der.len, len }, 0..) |size, i| {
+        std.mem.writeInt(u24, buf[n..][0..3], @intCast(size), .big);
+        if (i == 0) @memcpy(buf[n + 3 ..][0..size], leaf_der) else @memset(buf[n + 3 ..][0..size], 0x5a);
+        @memset(buf[n + 3 + size ..][0..2], 0);
+        n += 5 + size;
+    }
+    return longChainConfig(buf[0..n]);
+}
+
+/// Runs a handshake over a path with a one-way `delay`. `drop` has the bit of
+/// each datagram of an endpoint that is lost, in the order it is sent. Returns
+/// when both sides are done, or null if that takes 30 seconds or longer.
+fn lossyHandshake(config: conn_mod.Config, delay: i64, drop: [2]u64, within: *bool, io: std.Io) !?i64 {
+    const Datagram = struct { at: i64, from: Role, len: usize, data: [1500]u8 };
+    const p = try Pair.create(.server, config, io);
+    defer p.destroy();
+    const wire = try testing.allocator.create([128]Datagram);
+    defer testing.allocator.destroy(wire);
+    var head: usize = 0;
+    var tail: usize = 0;
+    var now: i64 = 0;
+    var count = [2]u6{ 0, 0 };
+    var received: usize = 0;
+    var sent: usize = 0;
+    within.* = true;
+    while (now < 30_000 * MS) {
+        for (ROLES) |from| {
+            const c = if (from == .server) &p.server else &p.client;
+            while (true) {
+                const d = &wire[tail % wire.len];
+                d.len = c.send(&d.data, now);
+                if (d.len == 0) break;
+                if (from == .server and !p.server.path_validated) {
+                    sent += d.len;
+                    if (sent > 3 * received) within.* = false;
+                }
+                const index = count[@backingInt(from)];
+                count[@backingInt(from)] +|= 1;
+                if (index < 63 and drop[@backingInt(from)] >> index & 1 == 1) continue;
+                d.at = now + delay;
+                d.from = from;
+                tail += 1;
+                try testing.expect(tail - head < wire.len);
+            }
+        }
+        if (p.client.handshake_confirmed and p.server.hot.state == .established) return now;
+        var next: i64 = if (head != tail) wire[head % wire.len].at else std.math.maxInt(i64);
+        if (p.client.nextTimeout()) |t| next = @min(next, t);
+        if (p.server.nextTimeout()) |t| next = @min(next, t);
+        if (next == std.math.maxInt(i64) or p.client.isClosed() or p.server.isClosed()) break;
+        now = @max(now + MS / 10, next);
+        while (head != tail and wire[head % wire.len].at <= now) : (head += 1) {
+            const d = &wire[head % wire.len];
+            if (d.from == .server) {
+                try p.client.receive(d.data[0..d.len], SERVER_ADDR, now, 0, io);
+            } else {
+                received += d.len;
+                try p.server.receive(d.data[0..d.len], CLIENT_ADDR, now, 0, io);
+            }
+        }
+        for ([_]*Conn{ &p.client, &p.server }) |c| {
+            if (c.nextTimeout()) |t| if (t <= now) c.tick(now);
+        }
+    }
+    return null;
+}
+
+fn expectHandshake(config: conn_mod.Config, delay: i64, drop: [2]u64, limit: i64, io: std.Io) !void {
+    var within = true;
+    const done = try lossyHandshake(config, delay, drop, &within, io);
+    try testing.expect(within);
+    try testing.expect(done != null and done.? < limit);
+}
+
 test "address limit: the handshake completes when datagrams are lost" {
     const io = testing.io;
     var chain: [8192]u8 = undefined;
-    const configs = [_]conn_mod.Config{ .{}, longChainConfig(longChain(&chain)) };
-    // The long chain is delivered without loss.
-    for (configs, [_]usize{ 6, 0 }) |config, losses| for (ROLES) |lossy| for (0..losses + 1) |lost| {
-        const p = try Pair.create(.server, config, io);
-        defer p.destroy();
-        var buf: [1500]u8 = undefined;
-        var now: i64 = 0;
-        var count = [2]usize{ 0, 0 };
-        var received: usize = 0;
-        var sent: usize = 0;
-        for (0..200) |_| {
-            var idle = true;
-            for (ROLES) |from| {
-                const c = if (from == .server) &p.server else &p.client;
-                while (true) {
-                    const n = c.send(&buf, now);
-                    if (n == 0) break;
-                    idle = false;
-                    if (from == .server and !p.server.path_validated) {
-                        sent += n;
-                        try testing.expect(sent <= 3 * received);
-                    }
-                    const index = count[@backingInt(from)];
-                    count[@backingInt(from)] += 1;
-                    if (from == lossy and index == lost and lost < losses) continue;
-                    now += MS;
-                    if (from == .server) {
-                        try p.client.receive(buf[0..n], SERVER_ADDR, now, 0, io);
-                    } else {
-                        received += n;
-                        try p.server.receive(buf[0..n], CLIENT_ADDR, now, 0, io);
-                    }
-                }
-            }
-            if (p.client.handshake_confirmed and p.server.hot.state == .established) break;
-            if (idle) {
-                const a = p.client.nextTimeout() orelse now + 1000 * MS;
-                const b = p.server.nextTimeout() orelse now + 1000 * MS;
-                now = @max(now + MS, @min(a, b));
-                p.client.tick(now);
-                p.server.tick(now);
+    for (0..7) |lost| {
+        const bit = @as(u64, 1) << @intCast(lost);
+        try expectHandshake(.{}, MS, .{ bit, 0 }, 30_000 * MS, io);
+        try expectHandshake(.{}, MS, .{ 0, bit }, 30_000 * MS, io);
+    }
+    try expectHandshake(longChainConfig(longChain(&chain)), MS, .{ 0, 0 }, 1000 * MS, io);
+}
+
+test "address limit: the second and third datagrams of the server are lost" {
+    var chain: [8192]u8 = undefined;
+    for ([_]usize{ 1200, 1300, 1400, 1500, 1600 }) |len| {
+        try expectHandshake(filledChain(&chain, len), 10 * MS, .{ 0b110, 0 }, 200 * MS, testing.io);
+    }
+}
+
+test "address limit: a long certificate chain with losses on both sides" {
+    const io = testing.io;
+    var chain: [8192]u8 = undefined;
+    const config = longChainConfig(longChain(&chain));
+    // Each needs a probe of the client while its ClientHello is in flight.
+    for ([_][2]u64{ .{ 0, 0b101 }, .{ 0, 0b1010 }, .{ 0, 0b10010 }, .{ 0b10000, 0b10 } }) |drop| {
+        try expectHandshake(config, 10 * MS, drop, 5000 * MS, io);
+    }
+    // The server is validated while part of its flight waits to be sent again.
+    try expectHandshake(filledChain(&chain, 4000), MS, .{ 0b11, 0b100100 }, 5000 * MS, io);
+}
+
+test "address limit: a Handshake packet that decrypts lifts it" {
+    const io = testing.io;
+    var chain: [8192]u8 = undefined;
+    const p = try Pair.create(.server, longChainConfig(longChain(&chain)), io);
+    defer p.destroy();
+    var buf: [1500]u8 = undefined;
+    var n = p.client.send(&buf, 0);
+    try p.server.receive(buf[0..n], CLIENT_ADDR, 0, 0, io);
+    while (true) {
+        n = p.server.send(&buf, 0);
+        if (n == 0) break;
+        try p.client.receive(buf[0..n], SERVER_ADDR, 0, 0, io);
+    }
+    try testing.expect(p.server.tls_pending_hs_len > 0);
+    n = p.client.send(&buf, 0);
+    const initial = longPacketLen(&buf);
+    try testing.expectEqual(@as(u8, 0xe0), buf[initial] & 0xf0);
+    // Up to the first Handshake packet, then with its tag damaged.
+    const end = initial + longPacketLen(buf[initial..n]);
+    var damaged = buf;
+    damaged[end - 1] ^= 1;
+    p.server.receive(damaged[0..end], CLIENT_ADDR, 0, 0, io) catch {};
+    try testing.expect(!p.server.path_validated);
+    try p.server.receive(buf[0..end], CLIENT_ADDR, 0, 0, io);
+    try testing.expect(p.server.path_validated);
+    try testing.expect(p.server.hot.state == .handshake);
+    try testing.expectEqual(@as(usize, 0), p.server.tls_pending_hs_len);
+}
+
+test "address limit: the client probes until the handshake is confirmed" {
+    const io = testing.io;
+    var chain: [8192]u8 = undefined;
+    const p = try Pair.create(.server, longChainConfig(longChain(&chain)), io);
+    defer p.destroy();
+    var buf: [1500]u8 = undefined;
+    var n = p.client.send(&buf, 0);
+    try p.server.receive(buf[0..n], CLIENT_ADDR, 0, 0, io);
+    n = p.server.send(&buf, 0);
+    // Only the Handshake packet behind the Initial arrives: the ClientHello
+    // stays in flight.
+    const initial = longPacketLen(&buf);
+    const c = &p.client;
+    try c.receive(buf[0..initial], SERVER_ADDR, 0, 0, io);
+    while (c.send(&buf, 0) > 0) {}
+    // With nothing in flight the PTO is armed too.
+    for ([_]bool{ false, true }) |empty| {
+        if (empty) {
+            c.loss.bytes_in_flight = 0;
+            c.pto_deadline_ns = null;
+            c.tick(c.current_time_ns);
+        }
+        c.tick(c.pto_deadline_ns.?);
+        var handshake = false;
+        while (true) {
+            n = c.send(&buf, c.current_time_ns);
+            if (n == 0) break;
+            var at: usize = 0;
+            while (at < n and buf[at] & 0x80 != 0) : (at += longPacketLen(buf[at..n])) {
+                if (buf[at] & 0xf0 == 0xe0) handshake = true;
             }
         }
-        try testing.expect(p.client.hot.state == .established);
-        try testing.expect(p.server.hot.state == .established);
-        try testing.expect(p.client.handshake_confirmed);
-    };
+        try testing.expect(handshake);
+    }
 }
 
 test "address limit: a ServerHello without room is sent when there is room" {

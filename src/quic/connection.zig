@@ -1761,6 +1761,10 @@ pub fn Connection(comptime max_streams: usize) type {
                                 self.retransmitCryptoSaved(0);
                             }
                             self.retransmitCryptoSaved(1);
+                            // RFC 9002 §6.2.2.1: with Handshake keys the client probes
+                            // in the Handshake space, also while its ClientHello is in
+                            // flight. Without them the ClientHello above is the probe.
+                            if (!self.config.is_server) self.queueHandshakePing() catch {};
                             // Schedule next PTO from current time with exponential backoff.
                             // We can't use ptoDeadline() here because last_ack_eliciting_ns
                             // hasn't been updated yet (the retransmit is queued but not yet
@@ -2472,6 +2476,7 @@ pub fn Connection(comptime max_streams: usize) type {
                     defer std.crypto.secureZero(u8, data[payload_start..][0..pt_len]);
                     self.markPnReceived(1, pn);
                     self.onPacketAccepted(1);
+                    self.validateOnHandshakePacket();
                     try self.processFrames(data[payload_start..][0..pt_len], 1, io);
                     return result.consumed;
                 },
@@ -2504,6 +2509,16 @@ pub fn Connection(comptime max_streams: usize) type {
                 },
                 else => return result.consumed, // ignore retry
             }
+        }
+
+        /// RFC 9000 §8.1: a Handshake packet that decrypts shows that the client
+        /// received our Initial, so its address is validated. What the limit held
+        /// back is queued now.
+        fn validateOnHandshakePacket(self: *Self) void {
+            if (!self.config.is_server or self.path_validated or self.hot.state != .handshake) return;
+            self.path_validated = true;
+            self.drainPendingCryptoRetx();
+            self.flushPendingHsCrypto();
         }
 
         /// Returns the bytes we send as our SCID in long-header packets.
@@ -3767,7 +3782,16 @@ pub fn Connection(comptime max_streams: usize) type {
         /// is not acknowledged. Otherwise it is disarmed.
         fn armPto(self: *Self) void {
             self.pto_deadline_ns = self.loss.ptoDeadline(self.cached_max_ack_delay_ns);
-            if (self.pto_deadline_ns == null and self.isOwed()) self.pto_deadline_ns = self.nextPtoFromNow();
+            if (self.pto_deadline_ns == null and (self.isOwed() or self.probesForConfirmation())) {
+                self.pto_deadline_ns = self.nextPtoFromNow();
+            }
+        }
+
+        /// RFC 9002 §6.2.2.1: the client keeps a PTO until the handshake is
+        /// confirmed, also with nothing in flight: the server may be at its limit.
+        fn probesForConfirmation(self: *const Self) bool {
+            if (self.config.is_server or self.handshake_confirmed) return false;
+            return self.hot.state == .handshake or self.hot.state == .established;
         }
 
         fn isOwed(self: *Self) bool {
@@ -4559,6 +4583,34 @@ pub fn Connection(comptime max_streams: usize) type {
             _ = try self.sendShortHeaderPacket(pos, fi, true);
         }
 
+        /// Queue a PING in a Handshake packet. Nothing is queued without Handshake
+        /// keys.
+        fn queueHandshakePing(self: *Self) !void {
+            const hk = self.txHsKeys() orelse return;
+            const fpos = frame.encodeFrame(self.pkt_scratch[0..], .ping);
+            const pn = self.hot.tx_pn[1];
+            const ct_len = fpos + 16;
+            const slot_buf = try self.reserveHandshakeSlot(ct_len + 100);
+            self.hot.tx_pn[1] += 1;
+            const hdr_len = packet.encodeLongHeader(
+                slot_buf,
+                .handshake,
+                self.quic_version,
+                self.peer_scid[0..self.peer_scid_len],
+                self.ourScidBytes(),
+                &.{},
+                @intCast(pn),
+                ct_len,
+            );
+            crypto.encryptPayload(hk, pn, slot_buf[0..hdr_len], self.pkt_scratch[0..fpos], slot_buf[hdr_len..][0..ct_len]);
+            crypto.applyHeaderProtection(hk, &slot_buf[0], slot_buf[hdr_len - 4 ..][0..4], slot_buf[hdr_len..][0..16]);
+            self.commitSendSlot(hdr_len + ct_len);
+            var fi = loss_recovery_mod.SentFrameInfo{};
+            fi.frames[0] = .ping;
+            fi.count = 1;
+            self.storeSendMeta(pn, 1, hdr_len + ct_len, true, fi);
+        }
+
         /// Queue a PMTUD probe: a PING frame padded to target_size.
         /// Only works in 1-RTT (post-handshake); pre-handshake probes are not supported.
         /// Determine the next MTU size to probe. Probes: 1200 → 1500 → 2048 → 4096 → MAX_PACKET_SIZE.
@@ -4897,10 +4949,9 @@ pub fn Connection(comptime max_streams: usize) type {
             // each cycle must advance through the data to eventually deliver it all.
             var sent: usize = self.crypto_retx_pos[epoch];
             if (sent >= data.len) sent = 0; // wrap around
-            const start_pos = sent;
-            var wrapped = false;
-            while (true) {
-                if (wrapped and sent >= start_pos) break; // full cycle done
+            // One pass over the data: chunks need not end where the pass began.
+            var cycled: usize = 0;
+            while (cycled < data.len) {
                 // Budget-aware chunk sizing: cap to remaining amplification budget
                 // so partial CRYPTO can be sent even when budget is tight.
                 // Without this, a 754-byte cert chain retransmit silently fails when
@@ -4983,11 +5034,9 @@ pub fn Connection(comptime max_streams: usize) type {
                     self.storeSendMeta(pn, 1, hdr_len + ct_len, true, fi);
                 }
 
+                cycled += chunk.len;
                 sent += chunk.len;
-                if (sent >= data.len) {
-                    sent = 0;
-                    wrapped = true;
-                }
+                if (sent >= data.len) sent = 0;
             }
             self.crypto_retx_pos[epoch] = sent; // save for next PTO
         }
