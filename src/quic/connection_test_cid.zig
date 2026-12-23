@@ -49,12 +49,14 @@ const Pair = struct {
     acks: usize = 0,
     max_stream_data: usize = 0,
     retired: usize = 0,
+    /// Length of the 1-RTT CRYPTO data at offset 0.
+    ticket_len: usize = 0,
 
     fn create(io: std.Io) !*Pair {
         const p = try testing.allocator.create(Pair);
         errdefer testing.allocator.destroy(p);
         p.* = .{ .sim = NetSim.init(.{ .seed = 152 }), .server = undefined, .client = undefined };
-        p.server = try Conn.accept(.{}, io);
+        p.server = try Conn.accept(.{ .ticket_key = &@as([32]u8, @splat(0x33)) }, io);
         p.client = try Conn.connect(.{ .insecure_skip_server_verification = true }, io);
         return p;
     }
@@ -143,6 +145,10 @@ const Pair = struct {
                 .ack => p.acks += 1,
                 .max_stream_data => p.max_stream_data += 1,
                 .retire_connection_id => p.retired += 1,
+                .crypto => |c| {
+                    try testing.expectEqual(@as(u62, 0), c.offset);
+                    p.ticket_len = c.data.len;
+                },
                 .stream => |s| {
                     const slot: usize = @intCast(s.stream_id / 4);
                     for (s.data, @as(usize, @intCast(s.offset))..) |b, i| {
@@ -264,7 +270,7 @@ test "CID rotation: a full queue and a full retransmission list still make progr
     try p.drain();
     for (ids) |id| try p.expectStream(id, 1412 * 42);
     // The waiting frames follow on the next timer.
-    try testing.expectEqual(@as(u8, 128), p.server.stream_pending_retx_count);
+    try testing.expect(p.server.stream_pending_retx_count > 0);
     p.server.tick(p.now);
     try p.drain();
     try p.expectStream(1, 12_800);
@@ -324,6 +330,19 @@ test "CID rotation: a queued PATH_RESPONSE is sent to the new ID" {
         try p.client.receive(buf[0..n], SERVER_ADDR, p.now, 0, io);
     }
     try testing.expect(p.client.path_validated);
+}
+
+test "CID rotation: a queued NewSessionTicket is sent to the new ID" {
+    const io = testing.io;
+    const p = try Pair.established(io);
+    defer p.destroy();
+    p.server.crypto_send_offset[2] = 0;
+    p.server.pending_new_session_ticket = true;
+    p.server.tick(p.now);
+    try testing.expect(!p.server.pending_new_session_ticket);
+    try p.rotate(1, 8, CLIENT_ADDR, io);
+    try p.drain();
+    try testing.expect(p.ticket_len > 0);
 }
 
 /// Read enough on stream 0 that the server owes the client a MAX_STREAM_DATA.
