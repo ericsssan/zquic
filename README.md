@@ -67,28 +67,28 @@ unset also disables output.
 <!-- INTEROP_START -->
 | Test | quic-go | ngtcp2 | mvfst | quiche | kwik | picoquic | aioquic | neqo | msquic | chrome | xquic | lsquic | quinn | s2n-quic | go-x-net | rama |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| amplificationlimit | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ | ✅ | ❌ | — | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ |
-| blackhole | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| chacha20 | ✅ | ✅ | — | — | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | — | — | ✅ |
+| amplificationlimit | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ | ❌ | — | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ |
+| blackhole | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| chacha20 | ✅ | ✅ | — | — | ✅ | ✅ | ❌ | ✅ | ✅ | — | ✅ | ✅ | ✅ | — | — | ✅ |
 | connectionmigration | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | — | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| ecn | — | ✅ | — | — | — | ✅ | — | ✅ | — | — | — | ❌ | ✅ | ✅ | — | ✅ |
-| handshake | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| handshakecorruption | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ✅ | ❌ | ✅ | — | ✅ | ❌ | ✅ | ❌ | — | ❌ |
-| handshakeloss | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ✅ | ❌ | ✅ | — | ✅ | ❌ | ✅ | ❌ | — | ❌ |
+| ecn | — | ✅ | — | — | — | ✅ | ❌ | ✅ | — | — | — | ❌ | ✅ | ✅ | — | ✅ |
+| handshake | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| handshakecorruption | ❌ | ✅ | ❌ | ❌ | ✅ | ✅ | ❌ | ❌ | ✅ | — | ✅ | ❌ | ✅ | ❌ | — | ❌ |
+| handshakeloss | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ❌ | ❌ | ✅ | — | ✅ | ❌ | ✅ | ❌ | — | ❌ |
 | http3 | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ |
-| ipv6 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| keyupdate | ✅ | ✅ | — | — | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | — | ✅ | — | ✅ | ✅ |
-| longrtt | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| multiplexing | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ | ✅ | ❌ | ✅ | — | ✅ | ❌ | ✅ | ❌ | ✅ | ✅ |
-| rebind-addr | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| rebind-port | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| ipv6 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| keyupdate | ✅ | ✅ | — | — | ✅ | ✅ | ❌ | ✅ | ✅ | — | ✅ | — | ✅ | — | ✅ | ✅ |
+| longrtt | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| multiplexing | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ | ❌ | ❌ | ✅ | — | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ |
+| rebind-addr | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| rebind-port | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | ❌ | ✅ | ❌ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | resumption | ✅ | ✅ | — | ❌ | ✅ | ❌ | ❌ | ❌ | ✅ | — | ✅ | ❌ | ✅ | ❌ | — | ✅ |
 | retry | ✅ | ✅ | — | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | — | ❌ | ❌ | ❌ | ❌ | — | ❌ |
-| transfer | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| transfercorruption | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| transferloss | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| v2 | — | ✅ | — | — | ✅ | ✅ | ✅ | ✅ | ✅ | — | — | ✅ | ❌ | — | — | ✅ |
-| zerortt | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | — | ✅ | ❌ | ❌ | — | — | ❌ |
+| transfer | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| transfercorruption | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| transferloss | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| v2 | — | ✅ | — | — | ✅ | ✅ | ❌ | ✅ | ✅ | — | — | ✅ | ❌ | — | — | ✅ |
+| zerortt | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | — | ✅ | ❌ | ❌ | — | — | ❌ |
 <!-- INTEROP_END -->
 
 Open a run under [Actions → Interop](https://github.com/ericsssan/zquic/actions/workflows/interop.yml) and download the `interop-logs-<client>` artifact from its **Artifacts** section. Newly uploaded log artifacts are kept for 30 days from upload. The log artifacts from the December 20 run linked above keep their original seven-day expiration.
