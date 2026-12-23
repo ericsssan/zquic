@@ -1820,6 +1820,8 @@ pub fn Connection(comptime max_streams: usize) type {
 
         /// Buffer stream data for sending and queue a packet.
         pub fn streamSend(self: *Self, stream_id: u62, data: []const u8, fin: bool) !void {
+            // A stream whose slot was freed is not opened again.
+            if (self.streams.get(stream_id) == null and self.streams.wasClosed(stream_id)) return error.StreamNotWritable;
             const st = (try self.streams.getOrCreate(stream_id)) orelse return error.TooManyStreams;
             if (!st.canSend(@intCast(data.len))) {
                 // RFC 9000 §19.13 SHOULD: signal peer to increase the flow control
@@ -1874,10 +1876,11 @@ pub fn Connection(comptime max_streams: usize) type {
             return st.isReadable();
         }
 
-        /// Returns true if the stream has received FIN and all data has been delivered.
+        /// Returns true if the stream has received FIN and all data before it, some of
+        /// which may still be unread. False once the slot of the stream is freed.
         pub fn streamFinished(self: *Self, stream_id: u62) bool {
             const st = self.streams.get(stream_id) orelse return false;
-            return st.state == .half_closed_remote or st.state == .closed;
+            return st.isFinished();
         }
 
         /// Diagnostic (investigation): dump loss-recovery + flow-control state for a
@@ -1973,13 +1976,15 @@ pub fn Connection(comptime max_streams: usize) type {
 
         /// Reset a stream and queue a RESET_STREAM frame. When our FIN was already
         /// sent, unread data of the peer is dropped, and so is what still arrives.
+        /// The call can free the stream: do not use a pointer from `streams.get()`
+        /// afterwards. streamFinished() is false for a freed stream.
         pub fn resetStream(self: *Self, stream_id: u62, error_code: u62) !void {
             const st = self.streams.get(stream_id) orelse return error.StreamNotFound;
             if (st.pending_reset == null) self.pending_reset_count +|= 1;
             st.initiateReset(error_code);
             // Nothing else frees the slot when both sides ended before the reset.
             defer self.closeIfDone(st);
-            if (st.cut_short) {
+            if (st.drop_unread) {
                 if (st.inline_recv != null) {
                     st.flushInline();
                     self.inline_borrow_stream = null;
@@ -2871,7 +2876,6 @@ pub fn Connection(comptime max_streams: usize) type {
                             // processStreamFrame via highest_recv_offset; only charge the delta
                             // from the highest offset we've seen to the stream's final_size.
                             const prev_hwm = st.highest_recv_offset;
-                            const cut_short = st.cut_short;
                             try st.onResetReceived(rs.error_code, rs.final_size);
                             const final: u64 = rs.final_size;
                             if (final > prev_hwm) {
@@ -2879,7 +2883,7 @@ pub fn Connection(comptime max_streams: usize) type {
                                 self.chargeReceived(final - prev_hwm);
                                 st.highest_recv_offset = final; // charge a repeated frame once
                             }
-                            if (cut_short) self.closeIfDone(st);
+                            if (st.drop_unread) self.closeIfDone(st);
                         }
                         self.events.push(.{ .stream_reset = .{
                             .stream_id = rs.stream_id,
@@ -3459,7 +3463,7 @@ pub fn Connection(comptime max_streams: usize) type {
             // a direct slice into the recv buffer — zero copies.
             // Falls back to ring buffer for out-of-order or when inline is already active.
             // Only one slice can be outstanding: flushAllInlineBorrows saves just that.
-            if (!f.fin and !st.cut_short and self.inline_borrow_stream == null and st.canBorrow(f.offset, new_end)) {
+            if (!f.fin and !st.drop_unread and self.inline_borrow_stream == null and st.canBorrow(f.offset, new_end)) {
                 // Fast path: borrow the slice, skip receiveData entirely.
                 // The data lives in the caller's recv buffer until next receive().
                 self.chargeReceived(fc_delta);
@@ -3481,13 +3485,13 @@ pub fn Connection(comptime max_streams: usize) type {
                         if (ibs == f.stream_id) self.inline_borrow_stream = null;
                     }
                 }
-                const cut_short = st.cut_short;
                 try st.receiveData(f.offset, f.data, f.fin);
                 self.chargeReceived(fc_delta);
                 if (new_end > old_hwm) st.highest_recv_offset = new_end;
-                if (cut_short) {
-                    st.consumeRecv(st.recv_buf.readable()); // no one reads it
+                if (st.drop_unread) {
+                    st.consumeRecv(st.recv_buf.readable());
                     self.closeIfDone(st);
+                    return; // nothing to read, so no event
                 }
             }
             self.events.push(.{ .stream_data = .{ .stream_id = f.stream_id } });

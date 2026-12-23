@@ -902,6 +902,173 @@ test "stream reset: a send-only stream is freed once its data is acknowledged" {
     }
 }
 
+fn expectUnread(c: *Conn, id: u62, expected: []const u8) !void {
+    var out: [64]u8 = undefined;
+    try testing.expectEqual(expected.len > 0, c.streamReadable(id));
+    try testing.expectEqualStrings(expected, out[0..c.streamRecv(id, &out)]);
+}
+
+test "stream reset: a stream we reset before our FIN is finished when the peer has sent all of it" {
+    const io = testing.io;
+    const End = enum { fin, fin_after_gap, reset, reset_then_fin, fin_then_reset };
+    for (std.enums.values(End)) |end| for ([_]bool{ false, true }) |read_first| {
+        errdefer std.debug.print("{t}, read first: {}\n", .{ end, read_first });
+        const r = try Receiver.create(io);
+        defer r.destroy();
+        const c = &r.conn;
+        try r.deliver(0, &.{streamFrame(0, 0, "abc", false)}, io);
+        try c.resetStream(0, 5);
+        if (read_first) try expectUnread(c, 0, "abc");
+        try testing.expect(!c.streamFinished(0));
+        const last = streamFrame(0, 3, "def", true);
+        switch (end) {
+            .fin => try r.deliver(1, &.{last}, io),
+            .fin_after_gap => {
+                try r.deliver(1, &.{streamFrame(0, 5, "f", true)}, io);
+                try testing.expect(!c.streamFinished(0));
+                try r.deliver(2, &.{streamFrame(0, 3, "de", false)}, io);
+            },
+            .reset => {
+                // A reset does not say that the application has all data.
+                try r.deliver(1, &.{resetFrame(0, 3)}, io);
+                try testing.expect(!c.streamFinished(0));
+                try expectUnread(c, 0, if (read_first) "" else "abc");
+                try testing.expect(!c.streamFinished(0));
+                continue;
+            },
+            .reset_then_fin => {
+                try r.deliver(1, &.{resetFrame(0, 6)}, io);
+                try testing.expect(!c.streamFinished(0));
+                try r.deliver(2, &.{last}, io);
+            },
+            .fin_then_reset => {
+                try r.deliver(1, &.{last}, io);
+                try r.deliver(2, &.{resetFrame(0, 6)}, io);
+            },
+        }
+        try testing.expect(c.streamFinished(0));
+        try expectUnread(c, 0, if (read_first) "def" else "abcdef");
+        try testing.expect(c.streamFinished(0));
+        try testing.expectEqual(@as(u64, 6), c.conn_flow.recv_total);
+    };
+}
+
+test "stream table: a freed stream is not opened again by sending on it" {
+    const io = testing.io;
+    const FreedBy = enum { our_reset, peer_fin, ack };
+    for (std.enums.values(FreedBy)) |freed_by| {
+        errdefer std.debug.print("freed by {t}\n", .{freed_by});
+        const r = try Receiver.create(io);
+        defer r.destroy();
+        const c = &r.conn;
+        const first = c.hot.tx_pn[2];
+        try r.deliver(0, &.{streamFrame(0, 0, "abc", freed_by == .ack)}, io);
+        try c.streamSend(0, "answer", true);
+        switch (freed_by) {
+            .our_reset => {
+                try ackAll(r, first);
+                try r.deliver(1, &.{streamFrame(0, 3, "def", true)}, io);
+                try testing.expectEqual(@as(usize, 1), c.streams.count);
+                try c.resetStream(0, 5);
+            },
+            .peer_fin => {
+                try c.resetStream(0, 5);
+                try ackAll(r, first);
+                try testing.expectEqual(@as(usize, 1), c.streams.count);
+                try r.deliver(1, &.{streamFrame(0, 3, "def", true)}, io);
+            },
+            .ack => try ackAll(r, first),
+        }
+        try testing.expectEqual(@as(usize, 0), c.streams.count);
+        const sent = c.hot.tx_pn[2];
+        try testing.expectError(error.StreamNotWritable, c.streamSend(0, "more", false));
+        try testing.expectError(error.StreamNotWritable, c.streamSend(0, "", true));
+        try testing.expectError(error.StreamNotFound, c.resetStream(0, 5));
+        try testing.expectEqual(@as(usize, 0), c.streamRecv(0, &@as([0]u8, .{})));
+        try testing.expect(!c.streamReadable(0) and !c.streamFinished(0));
+        try testing.expectEqual(@as(usize, 0), c.streams.count);
+        try testing.expectEqual(sent, c.hot.tx_pn[2]);
+        // The next stream is not affected.
+        try r.deliver(2, &.{streamFrame(4, 0, "new", false)}, io);
+        try c.streamSend(4, "more", false);
+    }
+}
+
+fn dataEvents(c: *Conn) usize {
+    var n: usize = 0;
+    while (c.pollEvent()) |ev| {
+        if (ev == .stream_data) n += 1;
+    }
+    return n;
+}
+
+test "stream reset: dropped data gives no stream_data event" {
+    const io = testing.io;
+    const r = try Receiver.create(io);
+    defer r.destroy();
+    const c = &r.conn;
+    try r.deliver(0, &.{streamFrame(0, 0, "abc", false)}, io);
+    try testing.expectEqual(@as(usize, 1), dataEvents(c));
+    try c.streamSend(0, "x", true);
+    try c.resetStream(0, 5);
+    try r.deliver(1, &.{streamFrame(0, 3, "def", false)}, io);
+    try r.deliver(2, &.{streamFrame(0, 7, "h", true)}, io);
+    try r.deliver(3, &.{streamFrame(0, 6, "g", false)}, io);
+    try testing.expectEqual(@as(usize, 0), dataEvents(c));
+    try testing.expectEqual(@as(u64, 8), c.conn_flow.recv_total);
+    // Another stream still reports its data.
+    try r.deliver(4, &.{streamFrame(4, 0, "abc", false)}, io);
+    try testing.expectEqual(@as(usize, 1), dataEvents(c));
+}
+
+test "stream reset: data after a reset from both sides is not read" {
+    const io = testing.io;
+    for ([_]bool{ false, true }) |acked| {
+        errdefer std.debug.print("acknowledged: {}\n", .{acked});
+        const r = try Receiver.create(io);
+        defer r.destroy();
+        const c = &r.conn;
+        const first = c.hot.tx_pn[2];
+        try r.deliver(0, &.{streamFrame(0, 0, "abc", false)}, io);
+        try c.streamSend(0, "x", true);
+        try c.resetStream(0, 5);
+        if (acked) try ackAll(r, first);
+        try r.deliver(1, &.{streamFrame(0, 6, "ghi", false)}, io);
+        try r.deliver(2, &.{resetFrame(0, 9)}, io);
+        try testing.expectEqual(@as(usize, if (acked) 0 else 1), c.streams.count);
+        _ = dataEvents(c);
+        try r.deliver(3, &.{streamFrame(0, 3, "d", false)}, io);
+        try expectUnread(c, 0, "");
+        try r.deliver(4, &.{streamFrame(0, 4, "ef", false)}, io);
+        try expectUnread(c, 0, "");
+        try testing.expectEqual(@as(usize, 0), dataEvents(c));
+        try testing.expectEqual(@as(u64, 9), c.conn_flow.recv_total);
+        try ackAll(r, first);
+        try testing.expectEqual(@as(usize, 0), c.streams.count);
+    }
+}
+
+test "stream reset: unread data of an ended stream is dropped before and after the ACK of our FIN" {
+    const io = testing.io;
+    for ([_]bool{ false, true }) |acked| for ([_]bool{ false, true }) |by_reset| {
+        errdefer std.debug.print("acknowledged: {}, ended by a reset: {}\n", .{ acked, by_reset });
+        const r = try Receiver.create(io);
+        defer r.destroy();
+        const c = &r.conn;
+        const first = c.hot.tx_pn[2];
+        try r.deliver(0, &.{streamFrame(0, 0, "abc", false)}, io);
+        try c.streamSend(0, "x", true);
+        if (acked) try ackAll(r, first);
+        try r.deliver(1, &.{if (by_reset) resetFrame(0, 6) else streamFrame(0, 3, "def", true)}, io);
+        try testing.expect(c.streamReadable(0));
+        try c.resetStream(0, 5);
+        try expectUnread(c, 0, "");
+        try testing.expectEqual(@as(u64, 6), c.conn_flow.recv_total);
+        try ackAll(r, first);
+        try testing.expectEqual(@as(usize, 0), c.streams.count);
+    };
+}
+
 /// What can happen to a stream on which the peer sends 3000 bytes. The first 1000
 /// arrive at the start.
 const Step = enum { fin, fin_acked, reset, middle, peer_fin, peer_reset };

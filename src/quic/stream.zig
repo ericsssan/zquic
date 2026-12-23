@@ -408,10 +408,14 @@ pub const Stream = struct {
     fin_recv_offset: ?u64,
     /// Final size of the peer's data, once a FIN or RESET_STREAM gave it.
     final_size: ?u64 = null,
-    /// We reset the stream after our FIN, while the peer was still sending. Its
-    /// data is still counted but not kept, and the slot stays in use until the peer
-    /// ends its side, like that of any open stream.
+    /// A FIN of the peer was received; data before it may still be missing.
+    fin_received: bool = false,
+    /// We reset the stream after our FIN, while the peer was still sending. The slot
+    /// stays in use until the peer ends its side, like that of any open stream.
     cut_short: bool = false,
+    /// We reset the stream after our FIN: unread data is dropped from here on, but
+    /// still counted. Never cleared.
+    drop_unread: bool = false,
     /// Last recv_max value advertised to the peer via MAX_STREAM_DATA.
     /// When recv_max grows beyond this, a new MAX_STREAM_DATA frame is needed.
     last_sent_max_stream_data: u64,
@@ -563,6 +567,7 @@ pub const Stream = struct {
 
         // Pure duplicate: all data already received.
         if (end <= self.recv_offset) {
+            if (fin) self.fin_received = true;
             if (sets_final_size) self.setFinalSize(end);
             self.checkFinTransition();
             return;
@@ -579,10 +584,21 @@ pub const Stream = struct {
         if (effective_data.len > STREAM_BUF_SIZE -| rel or
             !self.gap_list.canFill(effective_offset, effective_data.len)) return error.BufferFull;
 
+        if (fin) self.fin_received = true;
         if (sets_final_size) self.setFinalSize(end);
         _ = self.recv_buf.writeAt(rel, effective_data);
         self.gap_list.fill(effective_offset, effective_data.len);
         self.advanceFrontier();
+    }
+
+    /// Whether the peer's FIN and all data before it were received, or both sides
+    /// have ended. A RESET_STREAM of the peer alone does not count.
+    pub fn isFinished(self: *const Stream) bool {
+        return switch (self.state) {
+            .half_closed_remote, .closed => true,
+            .reset => self.fin_received and self.recv_offset >= self.final_size.?,
+            .open, .half_closed_local => false,
+        };
     }
 
     /// Attempt to transition state when all bytes up to the FIN offset have arrived.
@@ -764,6 +780,7 @@ pub const Stream = struct {
 
     /// Initiate a local reset of this stream.
     pub fn initiateReset(self: *Stream, error_code: u62) void {
+        if (self.send_fin) self.drop_unread = true;
         self.pending_reset = .{
             .error_code = error_code,
             .final_size = @intCast(self.send_offset),
