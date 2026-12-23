@@ -967,3 +967,171 @@ test "path: a lost PATH_CHALLENGE is resent while data flows" {
         }
     }
 }
+
+/// Queue `count` STREAM packets of `size` bytes on the server.
+fn queueData(c: *Conn, count: usize, size: usize) !void {
+    c.congestion.cwnd = 1 << 24;
+    var data: [1000]u8 = @splat(0x61);
+    for (0..count) |_| try c.streamSend(1, data[0..size], false);
+}
+
+/// Call send() for a second and add up what goes to `addr`. The datagrams are lost.
+fn sentTo(p: *Pair, addr: SocketAddr) usize {
+    var buf: [1500]u8 = undefined;
+    var total: usize = 0;
+    for (0..1000) |_| {
+        p.now += MS;
+        const n = p.rx().send(&buf, p.now);
+        if (n > 0 and p.rx().sendAddr().eql(addr)) total += n;
+    }
+    return total;
+}
+
+/// Run both ends, the client at `addr`, until it has read `total` bytes of stream 1.
+fn deliverAll(p: *Pair, addr: SocketAddr, total: usize, io: std.Io) !void {
+    var got: usize = 0;
+    var buf: [4096]u8 = undefined;
+    for (0..4000) |i| {
+        p.now += 5 * MS;
+        // Keep-alive: what the client sends is what the address limit grows with.
+        if (i % 10 == 0) try p.tx().queuePing();
+        try p.exchange(addr, io);
+        for ([_]*Conn{ p.rx(), p.tx() }) |c| {
+            if ((c.nextTimeout() orelse continue) <= p.now) c.tick(p.now);
+            try testing.expect(!c.isClosed());
+        }
+        while (true) {
+            const n = p.tx().streamRecv(1, &buf);
+            if (n == 0) break;
+            got += n;
+        }
+        if (got == total and p.rx().sendQueueLen() == 0) return;
+    }
+    return error.TransferStalled;
+}
+
+test "path: queued packets count against the limit of a new address" {
+    const io = testing.io;
+    const p = try Pair.established(.server, io);
+    defer p.destroy();
+    try queueData(p.rx(), 30, 1000);
+    const len = try p.sendFrames(&.{.ping}, NEW_ADDR, 0, io);
+    const sent = sentTo(p, NEW_ADDR);
+    try testing.expect(sent > 0);
+    try testing.expect(sent <= 3 * len);
+}
+
+test "path: the PATH_CHALLENGE goes out when the send queue is full" {
+    const io = testing.io;
+    const p = try Pair.established(.server, io);
+    defer p.destroy();
+    const r = p.rx();
+    try queueData(r, conn_mod.SEND_QUEUE_DEPTH, 100);
+    try testing.expectEqual(conn_mod.SEND_QUEUE_DEPTH, r.sendQueueLen());
+    _ = try p.sendFrames(&.{.ping}, NEW_ADDR, 0, io);
+    // No timer runs: the challenge queued with the change is the one answered.
+    try p.exchange(NEW_ADDR, io);
+    try testing.expect(r.path_validated);
+    // The packet it displaced is sent as well.
+    try deliverAll(p, NEW_ADDR, conn_mod.SEND_QUEUE_DEPTH * 100, io);
+}
+
+test "path: queued data is delivered once the new address is validated" {
+    const io = testing.io;
+    const p = try Pair.established(.server, io);
+    defer p.destroy();
+    const r = p.rx();
+    try queueData(r, conn_mod.SEND_QUEUE_DEPTH, 100);
+    const len = try p.sendFrames(&.{.ping}, NEW_ADDR, 0, io);
+    try testing.expect(sentTo(p, NEW_ADDR) <= 3 * len);
+    try testing.expect(!r.path_validated);
+    try testing.expect(r.nextTimeout() != null);
+    try deliverAll(p, NEW_ADDR, conn_mod.SEND_QUEUE_DEPTH * 100, io);
+    try testing.expect(r.path_validated);
+}
+
+test "path: a return to the old address releases the queued packets" {
+    const io = testing.io;
+    const p = try Pair.established(.server, io);
+    defer p.destroy();
+    const r = p.rx();
+    try queueData(r, 30, 1000);
+    const len = try p.sendFrames(&.{.ping}, NEW_ADDR, 0, io);
+    try testing.expect(sentTo(p, NEW_ADDR) <= 3 * len);
+    _ = try p.sendFrames(&.{.ping}, CLIENT_ADDR, 0, io);
+    try testing.expect(r.path_validated);
+    try deliverAll(p, CLIENT_ADDR, 30 * 1000, io);
+}
+
+test "path: a second address change counts the queued packets again" {
+    const io = testing.io;
+    const p = try Pair.established(.server, io);
+    defer p.destroy();
+    const r = p.rx();
+    _ = try p.sendFrames(&.{.ping}, NEW_ADDR, 0, io);
+    p.drain();
+    // Room for the data at the first new address, where it is then queued.
+    _ = try p.sendFrames(&.{ .ping, .{ .padding = 1100 } }, NEW_ADDR, 0, io);
+    try queueData(r, 3, 1000);
+    const len = try p.sendFrames(&.{.ping}, OTHER_ADDR, 0, io);
+    try testing.expect(sentTo(p, OTHER_ADDR) <= 3 * len);
+    try testing.expect(!r.path_validated);
+    try deliverAll(p, OTHER_ADDR, 3 * 1000, io);
+}
+
+test "path: a queued PATH_RESPONSE counts after the peer moves to its destination" {
+    const io = testing.io;
+    const p = try Pair.established(.server, io);
+    defer p.destroy();
+    for (0..10) |_| _ = try p.sendFrames(&.{CHALLENGE}, NEW_ADDR, 0, io);
+    const len = try p.sendFrames(&.{.ping}, NEW_ADDR, 0, io);
+    try testing.expect(sentTo(p, NEW_ADDR) <= 3 * len);
+}
+
+test "path: queued packets count after a preferred address migration" {
+    const io = testing.io;
+    const p = try Pair.established(.server, io);
+    defer p.destroy();
+    const r = p.rx();
+    try queueData(r, 30, 1000);
+    try r.notePreferredAddressMigration(100, io);
+    const sent = sentTo(p, CLIENT_ADDR);
+    try testing.expect(sent > 0);
+    try testing.expect(sent <= 300);
+}
+
+test "path: queued long header packets are not coalesced past the limit" {
+    const io = testing.io;
+    const p = try Pair.create(.client, .{}, io);
+    defer p.destroy();
+    const c = &p.client;
+    const s = &p.server;
+    var up: [1500]u8 = undefined;
+    var down: [1500]u8 = undefined;
+    for (0..10) |_| {
+        while (true) {
+            const n = c.send(&up, p.now);
+            if (n == 0) break;
+            try s.receive(up[0..n], CLIENT_ADDR, p.now, 0, io);
+        }
+        if (c.isEstablished()) break;
+        while (true) {
+            const n = s.send(&down, p.now);
+            if (n == 0) break;
+            try c.receive(down[0..n], SERVER_ADDR, p.now, 0, io);
+        }
+        p.now += MS;
+    }
+    // The server's HANDSHAKE_DONE is lost, so the client keeps its Handshake keys.
+    while (s.send(&down, p.now) > 0) {}
+    try testing.expect(c.isEstablished() and s.isEstablished());
+    try testing.expect(!c.handshake_confirmed);
+    try testing.expectEqual(@as(usize, 0), c.sendQueueLen());
+    for (0..20) |_| try c.sendEncryptedAck(1);
+
+    const len = try p.sendFrames(&.{ .ping, .{ .padding = 100 } }, OTHER_ADDR, 0, io);
+    try testing.expect(!c.handshake_confirmed);
+    const sent = sentTo(p, OTHER_ADDR);
+    try testing.expect(sent > 0);
+    try testing.expect(sent <= 3 * len);
+}

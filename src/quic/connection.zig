@@ -213,6 +213,9 @@ const SendMeta = struct {
     rest: ?loss_recovery_mod.FrameInfo = null,
     /// The slot holds frame_info only; send() has to build the packet.
     unbuilt: bool = false,
+    /// Not yet counted against the limit of its destination: send() has to build
+    /// the packet again, which counts it.
+    uncounted: bool = false,
     /// Destination that does not follow the peer address: a PATH_RESPONSE goes to
     /// the address its PATH_CHALLENGE came from (RFC 9000 §8.2.2). Retry and Version
     /// Negotiation go to the sender of the Initial, as there is no peer yet.
@@ -1306,7 +1309,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 return 0;
             }
             const mask = SEND_QUEUE_DEPTH - 1;
-            self.rebuildRetiredPackets();
+            self.rebuildStalePackets();
             if (self.sq_head == self.sq_tail) return 0;
             const meta = self.sq_meta[self.sq_head & mask];
             // Pacing gate: refill tokens and check if we can send.
@@ -1394,9 +1397,10 @@ pub fn Connection(comptime max_streams: usize) type {
         }
 
         /// True when a queued packet cannot be sent as it is: it is addressed to a
-        /// retired peer ID, or its slot only describes the frame to send.
+        /// retired peer ID, it is not counted against the address limit, or its slot
+        /// only describes the frame to send.
         fn needsRebuild(self: *const Self, meta: SendMeta) bool {
-            if (meta.unbuilt) return true;
+            if (meta.unbuilt or meta.uncounted) return true;
             return (meta.dcid_sequence orelse return false) < self.peer_cid_retire_prior;
         }
 
@@ -1405,7 +1409,7 @@ pub fn Connection(comptime max_streams: usize) type {
         /// replacement uses, so only the anti-amplification limit or a full list of
         /// pending CRYPTO retransmissions can stop this; the packet then stays queued,
         /// and current packets behind it go first.
-        fn rebuildRetiredPackets(self: *Self) void {
+        fn rebuildStalePackets(self: *Self) void {
             const mask = SEND_QUEUE_DEPTH - 1;
             var acks: [3]bool = @splat(false);
             var rebuilt = false;
@@ -4271,6 +4275,7 @@ pub fn Connection(comptime max_streams: usize) type {
         /// Commit a previously reserved send slot with the actual packet length.
         fn commitSendSlot(self: *Self, len: usize) void {
             self.sq[self.sq_tail & (SEND_QUEUE_DEPTH - 1)].len = len;
+            self.sq_meta[self.sq_tail & (SEND_QUEUE_DEPTH - 1)].uncounted = false;
             self.sq_tail +%= 1;
         }
 
@@ -5440,6 +5445,7 @@ pub fn Connection(comptime max_streams: usize) type {
         /// Queue a path validation frame and note it in the packet's metadata, so
         /// it is sent again if the packet is discarded with a retired peer ID.
         fn queuePathFrame(self: *Self, path_frame: PathFrame) !void {
+            if (path_frame == .challenge and self.sendQueueLen() == SEND_QUEUE_DEPTH) self.freeSendSlot();
             const f: frame.Frame = switch (path_frame) {
                 .none => return,
                 .challenge => |data| .{ .path_challenge = .{ .data = data } },
@@ -5449,6 +5455,38 @@ pub fn Connection(comptime max_streams: usize) type {
             _ = try self.sendShortHeaderPacket(fpos, null, false);
             self.sq_meta[(self.sq_tail -% 1) & (SEND_QUEUE_DEPTH - 1)].path_frame = path_frame;
             if (path_frame == .challenge) self.moveLastToFront();
+        }
+
+        /// Take one packet out of the full send queue to make room for a
+        /// PATH_CHALLENGE. Only a packet whose content cannot get lost this way is
+        /// taken: stream data is queued again later, and an ACK is built again.
+        fn freeSendSlot(self: *Self) void {
+            const mask = SEND_QUEUE_DEPTH - 1;
+            var i = self.sq_tail;
+            search: while (i != self.sq_head) {
+                i -%= 1;
+                const meta = self.sq_meta[i & mask];
+                if (meta.path_frame != .none) continue;
+                const frames = meta.frame_info.frames[0..meta.frame_info.count];
+                for (frames) |fi| if (fi != .stream) continue :search;
+                if (meta.ack_eliciting and frames.len == 0) continue;
+
+                if (meta.ack_eliciting) self.bytes_queued -|= meta.size else self.pending_ack[meta.epoch] = true;
+                for (frames) |fi| {
+                    var whole = fi.stream;
+                    if (meta.rest) |rest| {
+                        whole.len += rest.stream.len;
+                        whole.fin = rest.stream.fin;
+                    }
+                    self.deferStreamRetx(whole.stream_id, whole.offset, whole.len, whole.fin);
+                }
+                while (i +% 1 != self.sq_tail) : (i +%= 1) {
+                    self.sq[i & mask] = self.sq[(i +% 1) & mask];
+                    self.sq_meta[i & mask] = self.sq_meta[(i +% 1) & mask];
+                }
+                self.sq_tail -%= 1;
+                return;
+            }
         }
 
         /// Move the last enqueued packet to the front of the send queue.
@@ -5850,8 +5888,7 @@ pub fn Connection(comptime max_streams: usize) type {
             self.prev_peer_addr = self.peer_addr;
             self.peer_addr = src;
             // The budget of the new address starts with this datagram (§8, §9.3.1).
-            self.bytes_unvalidated_recv = self.rx.len;
-            self.bytes_unvalidated_sent = 0;
+            self.startAddressBudget(self.rx.len);
             // §8.2.4: give up after three times the larger of the current PTO and
             // the PTO of a new path, which starts at an RTT of 333 ms (RFC 9002 §6.2.2).
             const new_path: loss_recovery_mod.RttEstimator = .{ .smoothed_rtt = 333_000_000, .rtt_var = 166_500_000 };
@@ -5861,6 +5898,21 @@ pub fn Connection(comptime max_streams: usize) type {
             self.path_challenge_resend_ns = self.current_time_ns +| self.path_challenge_interval_ns;
             self.sendPathChallenge(challenge) catch {};
             self.events.push(.path_migrated);
+        }
+
+        /// Start the anti-amplification limit of the peer address (RFC 9000 §8.1,
+        /// §9.3.1) with `received` bytes. Queued packets count against the limit of
+        /// the address they are sent to: until it is validated, send() builds those
+        /// for this one again, and keeps the ones that do not fit yet.
+        fn startAddressBudget(self: *Self, received: usize) void {
+            self.bytes_unvalidated_recv = received;
+            self.bytes_unvalidated_sent = 0;
+            if (self.path_validated) return;
+            var i = self.sq_head;
+            while (i != self.sq_tail) : (i +%= 1) {
+                const meta = &self.sq_meta[i & (SEND_QUEUE_DEPTH - 1)];
+                meta.uncounted = if (meta.dest) |dest| dest.eql(self.peer_addr) else true;
+            }
         }
 
         /// True unless `payload` has a frame that is not a probing frame (RFC 9000
@@ -5958,8 +6010,7 @@ pub fn Connection(comptime max_streams: usize) type {
         pub fn notePreferredAddressMigration(self: *Self, recv_bytes: usize, io: std.Io) !void {
             if (self.hot.state != .established) return;
             self.path_validated = false;
-            self.bytes_unvalidated_recv = recv_bytes;
-            self.bytes_unvalidated_sent = 0;
+            self.startAddressBudget(recv_bytes);
             var challenge: [8]u8 = undefined;
             io.random(&challenge);
             try self.sendPathChallenge(challenge);
