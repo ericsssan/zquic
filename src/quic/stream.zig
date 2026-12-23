@@ -253,7 +253,12 @@ pub fn RingBuf(comptime cap: usize) type {
 // Out-of-order reassembly: gap tracking (RFC 9000 §2.2)
 // ---------------------------------------------------------------------------
 
-pub const MAX_GAPS: usize = 8;
+/// Missing ranges tracked per stream. Data that would need one more is not
+/// recorded and its packet not acknowledged, so this bounds memory, not
+/// correctness. In simulated transfers with frames of 20 to 180 bytes and losses
+/// up to 24 % at most 53 were open at once. 64 take 1 KiB, next to the 32 KiB
+/// receive buffer.
+pub const MAX_GAPS: usize = 64;
 
 const Gap = struct {
     start: u64,
@@ -281,23 +286,29 @@ pub const GapList = struct {
         return gl;
     }
 
-    /// Mark `[offset, offset+len)` as received.
+    /// Whether fill() can record `[offset, offset+len)`. A range needs a free slot
+    /// when it lies strictly inside one gap or past the current window end.
+    /// A range that starts at the first gap never does, so in-order data always fits.
+    pub fn canFill(self: *const GapList, offset: u64, len: usize) bool {
+        if (len == 0 or self.count < MAX_GAPS) return true;
+        if (offset > self.window_end) return false;
+        for (self.gaps[0..self.count]) |g| {
+            if (g.start < offset and offset + len < g.end) return false;
+        }
+        return true;
+    }
+
+    /// Mark `[offset, offset+len)` as received. Does nothing unless canFill().
     /// If `offset` is past the current window end, a gap for the hole is added.
     pub fn fill(self: *GapList, offset: u64, len: usize) void {
-        if (len == 0) return;
+        if (len == 0 or !self.canFill(offset, len)) return;
         const fstart = offset;
         const fend = offset + @as(u64, len);
 
         // If the new data starts beyond our tracked window, create a gap for the hole.
         if (fstart > self.window_end) {
-            if (self.count < MAX_GAPS) {
-                self.gaps[self.count] = .{ .start = self.window_end, .end = fstart };
-                self.count += 1;
-            } else {
-                // Too many gaps to track the hole.  Don't advance window_end;
-                // the peer will retransmit to fill it.
-                return;
-            }
+            self.gaps[self.count] = .{ .start = self.window_end, .end = fstart };
+            self.count += 1;
         }
 
         if (fend > self.window_end) self.window_end = fend;
@@ -329,24 +340,15 @@ pub const GapList = struct {
                 i += 1;
             } else {
                 // fstart > g.start and fend < g.end → split gap into two.
-                if (self.count < MAX_GAPS) {
-                    // Shift gaps right to make room for the trailing fragment.
-                    var j: usize = self.count;
-                    while (j > i + 1) : (j -= 1) {
-                        self.gaps[j] = self.gaps[j - 1];
-                    }
-                    self.gaps[i + 1] = .{ .start = fend, .end = g.end };
-                    g.end = fstart;
-                    self.count += 1;
-                    i += 2;
-                } else {
-                    // Can't split: keep the whole gap, so none of this fill counts
-                    // as received (the peer retransmits it). Trimming the gap to
-                    // [g.start, fstart) instead would mark [fend, g.end) received
-                    // although those bytes never arrived, and the reader would be
-                    // handed stale ring-buffer bytes as stream data (#131).
-                    i += 1;
+                // Shift gaps right to make room for the trailing fragment.
+                var j: usize = self.count;
+                while (j > i + 1) : (j -= 1) {
+                    self.gaps[j] = self.gaps[j - 1];
                 }
+                self.gaps[i + 1] = .{ .start = fend, .end = g.end };
+                g.end = fstart;
+                self.count += 1;
+                i += 2;
             }
         }
     }
@@ -365,6 +367,9 @@ pub const GapList = struct {
     }
 };
 
+/// Stream bytes `[offset, end)`.
+pub const ByteRange = struct { offset: u64, end: u64 };
+
 pub const Stream = struct {
     id: u62,
     state: StreamState,
@@ -381,11 +386,15 @@ pub const Stream = struct {
     send_buf: SendBufDyn,
     /// Cumulative bytes acknowledged on the send side.
     send_acked: u64,
-    /// Out-of-order (SACK) acknowledged ranges waiting for the gap to be filled.
-    /// Adjacent/overlapping entries are merged on insertion; when full, the two
-    /// closest ranges are coalesced so no ACK info is ever silently dropped.
-    sack_ranges: [128]struct { offset: u64, end: u64 },
+    /// Acknowledged ranges above send_acked. No two of them touch. When the list
+    /// is full the highest range is forgotten, so its bytes are sent again.
+    sack_ranges: [128]ByteRange,
     sack_count: u8,
+    /// Bytes to send again that no list has room for: one range that covers all
+    /// of them. An empty range stands for a lost FIN.
+    lost: ?ByteRange = null,
+    /// Longest frame sent so far; retransmissions need not be shorter.
+    max_frame_len: u16 = 0,
     /// FIN has been queued for sending.
     send_fin: bool,
     /// FIN has been acknowledged by the remote.
@@ -467,9 +476,11 @@ pub const Stream = struct {
     /// Consume inline-borrowed data and update flow control.
     pub fn consumeInline(self: *Stream) void {
         if (self.inline_recv) |data| {
-            const new_max = self.recv_buf.rp + data.len + STREAM_BUF_SIZE;
-            if (new_max > self.recv_max) self.recv_max = new_max;
+            // The bytes never entered the ring buffer; move past their place in it.
+            self.recv_buf.wp += data.len;
             self.inline_recv = null;
+            self.advanceFrontier();
+            self.consumeRecv(data.len);
         }
     }
 
@@ -479,19 +490,30 @@ pub const Stream = struct {
     /// that is now contiguous after the inline range was filled.
     pub fn flushInline(self: *Stream) void {
         if (self.inline_recv) |data| {
-            _ = self.recv_buf.write(data);
+            const written = self.recv_buf.write(data);
+            std.debug.assert(written == data.len); // canBorrow checked the window
             self.inline_recv = null;
-            // The inline fast path advanced recv_offset and filled the gap list,
-            // but didn't advance recv_buf.wp for previously writeAt'd data that
-            // is now contiguous.  Sync wp to the contiguous frontier.
-            const new_frontier = self.gap_list.contiguousFrom(self.recv_offset);
-            if (new_frontier > self.recv_offset) {
-                const advance: usize = @intCast(new_frontier - self.recv_offset);
-                self.recv_buf.wp += advance;
-                self.recv_offset = new_frontier;
-            }
-            self.checkFinTransition();
+            self.advanceFrontier();
         }
+    }
+
+    /// Whether in-order data can be handed out as a slice of the packet: it is
+    /// next in line, nothing older is unread, and it is within all limits.
+    pub fn canBorrow(self: *const Stream, offset: u64, end: u64) bool {
+        return offset == self.recv_offset and end > offset and end <= self.recv_max and
+            self.inline_recv == null and self.recv_buf.readable() == 0 and
+            self.fin_recv_offset == null and
+            self.state != .half_closed_remote and self.state != .closed;
+    }
+
+    /// Expose the bytes that became contiguous to the reader.
+    fn advanceFrontier(self: *Stream) void {
+        const frontier = self.gap_list.contiguousFrom(self.recv_offset);
+        if (frontier > self.recv_offset) {
+            self.recv_buf.wp += @intCast(frontier - self.recv_offset);
+            self.recv_offset = frontier;
+        }
+        self.checkFinTransition();
     }
 
     pub fn canSend(self: *const Stream, bytes: u64) bool {
@@ -504,8 +526,9 @@ pub const Stream = struct {
     }
 
     /// Buffer incoming data. Supports out-of-order reassembly via the gap list.
-    /// Returns error if exceeds receive window, write overflows the ring buffer,
-    /// or offset + len overflows u64.
+    /// Returns an error if it exceeds the receive window or offset + len overflows
+    /// u64. error.BufferFull means that nothing was recorded, for lack of space in
+    /// the ring buffer or the gap list: the packet must not be acknowledged.
     pub fn receiveData(self: *Stream, offset: u64, data: []const u8, fin: bool) !void {
         const end = std.math.add(u64, offset, data.len) catch return error.OffsetOverflow;
         if (end > self.recv_max) return error.FlowControlViolation;
@@ -523,6 +546,7 @@ pub const Stream = struct {
 
         // Record the final byte offset when FIN is received; defer state transition
         // until recv_offset catches up (handles out-of-order FIN).
+        var sets_final_size = false;
         if (fin) {
             if (self.fin_recv_offset) |existing| {
                 // RFC 9000 §3.3: final size must not change once established.
@@ -534,12 +558,13 @@ pub const Stream = struct {
             } else {
                 // If bytes we already received are beyond this FIN, that's also an error.
                 if (self.recv_offset > end) return error.FinalSizeError;
-                self.fin_recv_offset = end;
+                sets_final_size = true;
             }
         }
 
         // Pure duplicate: all data already received.
         if (end <= self.recv_offset) {
+            if (sets_final_size) self.fin_recv_offset = end;
             self.checkFinTransition();
             return;
         }
@@ -549,34 +574,16 @@ pub const Stream = struct {
         const trim: usize = @intCast(effective_offset - offset);
         const effective_data = data[trim..];
 
-        // Guard: if fill() would bail early (gap list full + data beyond known
-        // window), the bytes would be written to the ring buffer but never
-        // tracked — permanently unreachable.  Reject up-front instead.
-        if (effective_offset > self.gap_list.window_end and
-            self.gap_list.count >= MAX_GAPS)
-        {
-            return error.BufferFull;
-        }
-
-        // Write data at the correct position in the ring buffer.
+        // Check both limits before anything is changed.
         // rel = offset from rp (bytes the app has already consumed).
         const rel: usize = @intCast(effective_offset - @as(u64, self.recv_buf.rp));
-        const written = self.recv_buf.writeAt(rel, effective_data);
-        if (written < effective_data.len) return error.BufferFull;
+        if (effective_data.len > STREAM_BUF_SIZE -| rel or
+            !self.gap_list.canFill(effective_offset, effective_data.len)) return error.BufferFull;
 
-        // Update the gap list to reflect the newly received range.
+        if (sets_final_size) self.fin_recv_offset = end;
+        _ = self.recv_buf.writeAt(rel, effective_data);
         self.gap_list.fill(effective_offset, effective_data.len);
-
-        // Advance recv_offset to the new contiguous frontier and expose the
-        // newly contiguous bytes to the reader by advancing recv_buf.wp.
-        const new_recv_offset = self.gap_list.contiguousFrom(self.recv_offset);
-        if (new_recv_offset > self.recv_offset) {
-            const advance: usize = @intCast(new_recv_offset - self.recv_offset);
-            self.recv_buf.wp += advance;
-            self.recv_offset = new_recv_offset;
-        }
-
-        self.checkFinTransition();
+        self.advanceFrontier();
     }
 
     /// Attempt to transition state when all bytes up to the FIN offset have arrived.
@@ -630,6 +637,7 @@ pub const Stream = struct {
     /// Record that we sent `bytes` (advances send_offset).
     pub fn onSent(self: *Stream, bytes: usize) void {
         self.send_offset += bytes;
+        self.max_frame_len = @max(self.max_frame_len, @as(u16, @intCast(@min(bytes, 0xffff))));
     }
 
     /// Mark local side as done sending.
@@ -658,112 +666,66 @@ pub const Stream = struct {
 
     /// Called when the remote acknowledges bytes [offset, offset+len).
     /// Advances send_acked and frees the corresponding space in send_buf.
-    /// Out-of-order ACKs (gaps due to packet loss + reordering) are stored and
-    /// applied when the gap is filled, preventing the ring buffer from stalling.
+    /// Acknowledged ranges above a hole are kept until the hole is filled.
     pub fn onAcked(self: *Stream, offset: u64, len: u16) void {
-        if (len == 0) return;
-        const end = offset + len;
-        if (end <= self.send_acked) return; // fully before send_acked: already freed
-        if (offset == self.send_acked) {
-            // Contiguous: advance immediately.
-            const advance: usize = @intCast(end - self.send_acked);
-            _ = self.send_buf.discard(advance);
-            self.send_acked = end;
-            // Drain any SACK ranges that are now contiguous.
-            self.flushSackRanges();
-        } else {
-            // Out-of-order: merge with existing range or insert new entry.
-            var merged = false;
-            for (self.sack_ranges[0..self.sack_count]) |*r| {
-                // Merge if adjacent or overlapping.
-                if (offset <= r.end and end >= r.offset) {
-                    r.offset = @min(r.offset, offset);
-                    r.end = @max(r.end, end);
-                    merged = true;
-                    break;
-                }
-            }
-            if (!merged) {
-                if (self.sack_count < self.sack_ranges.len) {
-                    self.sack_ranges[self.sack_count] = .{ .offset = offset, .end = end };
-                    self.sack_count += 1;
-                } else {
-                    // Array full — coalesce the two closest ranges to make room.
-                    // This guarantees no ACK information is ever silently dropped.
-                    self.coalesceClosest();
-                    self.sack_ranges[self.sack_count] = .{ .offset = offset, .end = end };
-                    self.sack_count += 1;
-                }
-            }
+        var new: ByteRange = .{ .offset = offset, .end = offset + len };
+        if (len == 0 or new.end <= self.send_acked) return;
+
+        // Take in every range the new one touches.
+        var i: usize = 0;
+        while (i < self.sack_count) {
+            const r = self.sack_ranges[i];
+            if (new.offset <= r.end and new.end >= r.offset) {
+                new = .{ .offset = @min(new.offset, r.offset), .end = @max(new.end, r.end) };
+                self.sack_count -= 1;
+                self.sack_ranges[i] = self.sack_ranges[self.sack_count];
+            } else i += 1;
         }
+
+        if (new.offset <= self.send_acked) {
+            _ = self.send_buf.discard(@intCast(new.end - self.send_acked));
+            self.send_acked = new.end;
+            return;
+        }
+        if (self.sack_count == self.sack_ranges.len) {
+            // Keep the lowest ranges and send the highest one again.
+            for (&self.sack_ranges) |*r| {
+                if (r.offset > new.offset) std.mem.swap(ByteRange, r, &new);
+            }
+            self.addLost(new);
+            return;
+        }
+        self.sack_ranges[self.sack_count] = new;
+        self.sack_count += 1;
     }
 
-    /// When the SACK array is full, merge the two closest (smallest gap)
-    /// ranges into one, freeing a slot.  The merged range covers both
-    /// original ranges plus the gap between them — those gap bytes are
-    /// "optimistically" marked as acked.  This is safe: the gap bytes were
-    /// either already acked (contiguous ACK we missed) or lost and will be
-    /// retransmitted (the retransmit ACK will be a no-op since the range
-    /// already covers them).  The key guarantee: no ACK information is ever
-    /// silently dropped, so send_acked always advances and the send buffer
-    /// never permanently stalls.
-    fn coalesceClosest(self: *Stream) void {
-        if (self.sack_count < 2) return;
-        var best_gap: u64 = std.math.maxInt(u64);
-        var best_i: usize = 0;
-        var best_j: usize = 1;
-        for (0..self.sack_count) |i| {
-            for (i + 1..self.sack_count) |j| {
-                const a = self.sack_ranges[i];
-                const b = self.sack_ranges[j];
-                // Gap between two non-overlapping ranges.
-                const gap = if (a.end <= b.offset)
-                    b.offset - a.end
-                else if (b.end <= a.offset)
-                    a.offset - b.end
-                else
-                    0; // overlapping — merge for free
-                if (gap < best_gap) {
-                    best_gap = gap;
-                    best_i = i;
-                    best_j = j;
-                }
-            }
-        }
-        // Merge j into i, remove j.
-        self.sack_ranges[best_i] = .{
-            .offset = @min(self.sack_ranges[best_i].offset, self.sack_ranges[best_j].offset),
-            .end = @max(self.sack_ranges[best_i].end, self.sack_ranges[best_j].end),
-        };
-        self.sack_count -= 1;
-        self.sack_ranges[best_j] = self.sack_ranges[self.sack_count];
+    /// Remember that `range` has to be sent again.
+    pub fn addLost(self: *Stream, range: ByteRange) void {
+        const old = self.lost orelse range;
+        self.lost = .{ .offset = @min(old.offset, range.offset), .end = @max(old.end, range.end) };
     }
 
-    /// Apply buffered SACK ranges that are now contiguous with send_acked.
-    fn flushSackRanges(self: *Stream) void {
-        var progress = true;
-        while (progress) {
-            progress = false;
-            var i: usize = 0;
-            while (i < self.sack_count) {
-                const r = self.sack_ranges[i];
-                if (r.end <= self.send_acked) {
-                    // Stale: already covered by send_acked — remove.
-                    self.sack_count -= 1;
-                    self.sack_ranges[i] = self.sack_ranges[self.sack_count];
-                } else if (r.offset <= self.send_acked) {
-                    // Overlaps with send_acked: extend past the acked region.
-                    const advance: usize = @intCast(r.end - self.send_acked);
-                    _ = self.send_buf.discard(advance);
-                    self.send_acked = r.end;
-                    self.sack_count -= 1;
-                    self.sack_ranges[i] = self.sack_ranges[self.sack_count];
-                    progress = true; // restart: new send_acked might unlock another range
-                } else {
-                    i += 1;
-                }
+    /// The first part of `range` that the peer has not acknowledged. It starts at
+    /// `range.end` when there is none.
+    pub fn firstUnacked(self: *const Stream, range: ByteRange) ByteRange {
+        const acked = self.sack_ranges[0..self.sack_count];
+        var part: ByteRange = .{ .offset = @max(range.offset, self.send_acked), .end = range.end };
+        for (acked) |r| {
+            if (r.offset <= part.offset and part.offset < r.end) {
+                part.offset = r.end; // ranges never touch, so no other one starts here
+                break;
             }
         }
+        if (part.offset >= range.end) return .{ .offset = range.end, .end = range.end };
+        for (acked) |r| {
+            if (r.offset > part.offset) part.end = @min(part.end, r.offset);
+        }
+        return part;
+    }
+
+    /// Whether data or a FIN that was sent is not acknowledged yet.
+    pub fn hasUnacked(self: *const Stream) bool {
+        return self.send_acked < self.send_offset or (self.send_fin and !self.fin_acked);
     }
 
     /// Return a peek of buffered send data starting at `offset`.
@@ -823,6 +785,31 @@ pub const Stream = struct {
 
 const SlotState = enum(u8) { empty, occupied, tombstone };
 
+/// Which of the newest `SIZE` streams of one type are closed.
+const ClosedStreams = struct {
+    const SIZE = 1024;
+    /// One past the highest closed stream number.
+    end: u64 = 0,
+    /// Bit `number % SIZE`, for the numbers in [end - SIZE, end).
+    bits: std.StaticBitSet(SIZE) = .empty,
+
+    fn add(self: *ClosedStreams, number: u64) void {
+        if (number + SIZE < self.end) return;
+        if (number >= self.end) {
+            if (number - self.end >= SIZE) self.bits = .empty else {
+                var n = self.end;
+                while (n < number) : (n += 1) self.bits.unset(@intCast(n % SIZE));
+            }
+            self.end = number + 1;
+        }
+        self.bits.set(@intCast(number % SIZE));
+    }
+
+    fn contains(self: *const ClosedStreams, number: u64) bool {
+        return number < self.end and number + SIZE >= self.end and self.bits.isSet(@intCast(number % SIZE));
+    }
+};
+
 /// Pre-allocated hash table for concurrent streams on a single connection.
 /// Uses linear probing with tombstone deletion; capacity is the comptime parameter.
 /// Hash: id & (capacity - 1) — works well because QUIC stream IDs increment
@@ -837,6 +824,13 @@ pub fn StreamTable(comptime capacity: usize) type {
         states: [capacity]SlotState = @as([capacity]SlotState, @splat(.empty)),
         count: usize = 0,
         buf_cap: usize = SEND_BUF_SIZE,
+        /// Per stream type (the two low ID bits).
+        closed: [4]ClosedStreams = @splat(.{}),
+
+        /// Whether the stream was closed. Its late frames are duplicates.
+        pub fn wasClosed(self: *const Self, id: u62) bool {
+            return self.closed[@intCast(id & 3)].contains(id >> 2);
+        }
 
         /// Return true if slot i holds a live stream.
         pub fn occupied(self: *const Self, i: usize) bool {
@@ -930,6 +924,7 @@ pub fn StreamTable(comptime capacity: usize) type {
                             self.streams[i].deinit();
                             self.states[i] = .tombstone;
                             self.count -= 1;
+                            self.closed[@intCast(id & 3)].add(id >> 2);
                             return;
                         }
                     },
@@ -1391,6 +1386,22 @@ test "stream_table: getOrCreate after close still finds correct stream" {
     try testing.expect(table.get(20) == null);
 }
 
+test "stream_table: closed streams are remembered within a fixed window" {
+    const testing = std.testing;
+    var t: ClosedStreams = .{};
+    t.add(5);
+    t.add(2);
+    for (0..8) |n| try testing.expectEqual(n == 5 or n == 2, t.contains(n));
+    t.add(5 + ClosedStreams.SIZE - 1);
+    try testing.expect(t.contains(5));
+    try testing.expect(!t.contains(2));
+    try testing.expect(!t.contains(2 + ClosedStreams.SIZE));
+    t.add(10_000);
+    try testing.expect(!t.contains(5) and t.contains(10_000) and !t.contains(9_999));
+    t.add(3); // older than the window
+    try testing.expect(!t.contains(3));
+}
+
 test "stream_table: tombstone slot is recycled on insert" {
     // Tombstone recycling: inserting an id that hashes to the same bucket as a
     // tombstone should reuse that tombstone slot rather than a later empty slot.
@@ -1664,75 +1675,104 @@ test "gap_list: contiguousFrom advances past filled gaps" {
     try testing.expectEqual(@as(u64, 100), gl.contiguousFrom(0));
 }
 
-test "gap_list: MAX_GAPS overflow keeps the whole gap instead of splitting" {
+test "gap_list: a fill that needs more than MAX_GAPS gaps is refused whole" {
     const testing = std.testing;
-    var gl = GapList.init(0, 1000);
-    gl.fill(0, 50);
-    gl.fill(100, 50);
-    gl.fill(200, 50);
-    gl.fill(300, 50);
-    gl.fill(400, 50);
-    gl.fill(500, 50);
-    gl.fill(600, 50);
-    gl.fill(700, 50);
+    var gl = GapList.init(0, 100 * MAX_GAPS + 200);
+    // [0, 50), [100, 150), ...: each one leaves a gap behind it.
+    for (0..MAX_GAPS) |i| gl.fill(100 * i, 50);
     try testing.expectEqual(MAX_GAPS, gl.count);
-    // A fill inside the last gap [750, 1000) would split it into nine gaps. It
-    // cannot, so the gap stays whole: [850, 1000) was never received (#131).
-    gl.fill(800, 50);
+    // A fill inside the last gap would split it.
+    const last = gl.gaps[MAX_GAPS - 1];
+    try testing.expect(!gl.canFill(last.start + 50, 50));
+    try testing.expect(!gl.canFill(last.end + 1, 50));
+    gl.fill(last.start + 50, 50);
     try testing.expectEqual(MAX_GAPS, gl.count);
-    try testing.expectEqual(@as(u64, 750), gl.gaps[MAX_GAPS - 1].start);
-    try testing.expectEqual(@as(u64, 1000), gl.gaps[MAX_GAPS - 1].end);
-    // Everything before 850 arrives: the frontier must stop at the missing bytes.
-    gl.fill(50, 50);
-    gl.fill(150, 50);
-    gl.fill(250, 50);
-    gl.fill(350, 50);
-    gl.fill(450, 50);
-    gl.fill(550, 50);
-    gl.fill(650, 50);
-    gl.fill(750, 100);
-    try testing.expectEqual(@as(u64, 850), gl.contiguousFrom(0));
+    try testing.expectEqual(last, gl.gaps[MAX_GAPS - 1]);
+    // Fills that need no new gap still count.
+    try testing.expect(gl.canFill(last.start, 50));
+    try testing.expect(gl.canFill(50, 50));
+    for (0..MAX_GAPS) |i| gl.fill(100 * i + 50, 50);
+    // The frontier stops at bytes that never arrived (#131).
+    try testing.expectEqual(@as(u64, 100 * MAX_GAPS), gl.contiguousFrom(0));
 }
 
-test "stream: reassembly past MAX_GAPS never delivers bytes that did not arrive (#131)" {
-    // Regression for the oracle multiplexing hash mismatch: with MAX_GAPS holes
-    // open, a segment landing inside a hole used to mark the rest of that hole
-    // as received, and read() returned stale ring-buffer bytes as stream data.
+test "stream: data past MAX_GAPS is refused and accepted when sent again (#131)" {
     const testing = std.testing;
     var s = try Stream.init(0, SEND_BUF_SIZE);
-    var src: [2000]u8 = undefined;
+    defer s.deinit();
+    const step = 200;
+    var src: [step * (MAX_GAPS + 2)]u8 = undefined;
     for (&src, 0..) |*b, i| b.* = @truncate(i *% 31 +% 7);
 
-    // Odd 100-byte segments arrive first: holes at 0, 200, ..., 1400 (8 gaps).
-    var off: usize = 100;
-    while (off < 1600) : (off += 200) try s.receiveData(off, src[off..][0..100], false);
-    // A segment inside the last hole [1500, 2000) beyond the 8 tracked gaps.
-    try s.receiveData(1700, src[1700..1800], false);
-    // Every even hole is filled, plus [1500, 1700): [1800, 2000) is still missing.
-    off = 0;
-    while (off < 1600) : (off += 200) try s.receiveData(off, src[off..][0..100], false);
-    try s.receiveData(1500, src[1500..1700], false);
+    // Odd 100-byte segments arrive first: holes at 0, 200, ... until no gap is left.
+    for (0..MAX_GAPS - 1) |i| try s.receiveData(step * i + 100, src[step * i + 100 ..][0..100], false);
+    try testing.expectEqual(MAX_GAPS, s.gap_list.count);
+    const late = step * MAX_GAPS + 100;
+    try testing.expectError(error.BufferFull, s.receiveData(late, src[late..], true));
+    try testing.expectEqual(@as(?u64, null), s.fin_recv_offset);
+    // Then every hole up to `late` is filled.
+    for (0..MAX_GAPS + 1) |i| try s.receiveData(step * i, src[step * i ..][0..100], false);
+    try s.receiveData(late - step, src[late - step ..][0..100], false);
 
-    var out: [2000]u8 = undefined;
-    var n: usize = 0;
-    while (true) {
-        const r = s.read(out[n..]);
-        if (r == 0) break;
-        n += r;
-    }
-    // Only bytes that arrived, in order: never past the missing [1800, 2000).
-    try testing.expect(n <= 1800);
-    try testing.expectEqualSlices(u8, src[0..n], out[0..n]);
-
-    // The peer retransmits the rest; the full stream then reads back intact.
-    try s.receiveData(1700, src[1700..2000], true);
-    while (true) {
-        const r = s.read(out[n..]);
-        if (r == 0) break;
-        n += r;
-    }
-    try testing.expectEqual(@as(usize, 2000), n);
+    var out: [src.len]u8 = undefined;
+    try testing.expectEqual(@as(usize, late), s.read(&out));
+    try testing.expectEqualSlices(u8, src[0..late], out[0..late]);
+    try s.receiveData(late, src[late..], true);
+    try testing.expectEqual(src.len - late, s.read(out[late..]));
     try testing.expectEqualSlices(u8, &src, &out);
+    try testing.expectEqual(StreamState.half_closed_remote, s.state);
+}
+
+test "stream_send: only acknowledged bytes count as acknowledged when the range list is full" {
+    const testing = std.testing;
+    var s = try Stream.init(0, SEND_BUF_SIZE);
+    defer s.deinit();
+    const n = s.sack_ranges.len + 4;
+    const data: [20]u8 = @splat(1);
+    for (0..n) |_| {
+        try testing.expectEqual(data.len, s.bufferSendData(&data));
+        s.onSent(data.len);
+    }
+    // Bytes [20 i + 10, 20 i + 20) are acknowledged, [20 i, 20 i + 10) never are.
+    for (0..n) |i| s.onAcked(20 * i + 10, 10);
+    for (0..s.sack_ranges.len) |i| {
+        try testing.expectEqual(@as(u64, 20 * i), s.send_acked);
+        s.onAcked(20 * i, 10);
+    }
+    try testing.expectEqual(@as(u64, 20 * s.sack_ranges.len), s.send_acked);
+    // The ranges that did not fit are sent again.
+    try testing.expectEqual(ByteRange{ .offset = 20 * s.sack_ranges.len + 10, .end = 20 * n }, s.lost.?);
+}
+
+test "stream_send: an ACK that starts below send_acked advances it" {
+    const testing = std.testing;
+    var s = try Stream.init(0, SEND_BUF_SIZE);
+    defer s.deinit();
+    _ = s.bufferSendData(&@as([100]u8, @splat(1)));
+    s.onSent(100);
+    s.onAcked(0, 50);
+    s.onAcked(60, 10);
+    try testing.expectEqual(ByteRange{ .offset = 50, .end = 60 }, s.firstUnacked(.{ .offset = 0, .end = 100 }));
+    try testing.expectEqual(ByteRange{ .offset = 70, .end = 100 }, s.firstUnacked(.{ .offset = 60, .end = 100 }));
+    try testing.expectEqual(ByteRange{ .offset = 70, .end = 70 }, s.firstUnacked(.{ .offset = 60, .end = 70 }));
+    s.onAcked(20, 45);
+    try testing.expectEqual(@as(u64, 70), s.send_acked);
+    try testing.expectEqual(@as(usize, 30), s.send_buf.readable());
+}
+
+test "stream: a consumed inline slice keeps later data in place" {
+    const testing = std.testing;
+    var s = try Stream.init(0, SEND_BUF_SIZE);
+    defer s.deinit();
+    try testing.expect(s.canBorrow(0, 3));
+    s.inline_recv = "abc";
+    s.recv_offset = 3;
+    s.gap_list.fill(0, 3);
+    s.consumeInline();
+    try testing.expectEqual(@as(u64, 3 + STREAM_BUF_SIZE), s.recv_max);
+    try s.receiveData(3, "def", true);
+    var out: [8]u8 = undefined;
+    try testing.expectEqualStrings("def", out[0..s.read(&out)]);
 }
 
 test "stream: overlapping segments are harmless" {

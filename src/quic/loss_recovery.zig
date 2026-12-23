@@ -271,31 +271,6 @@ pub const SentPacketTable = struct {
         }
     }
 
-    /// Remove epoch-2 CRYPTO frame entries from bytes_in_flight.
-    /// Called when HANDSHAKE_DONE is ACKed: the NewSessionTicket (NST) can never
-    /// be retransmitted (drainPendingCryptoRetx skips epoch >= 2), so keeping it
-    /// in bif would permanently inflate PTO and block idle convergence.
-    pub fn discardEpochCryptoInflight(self: *SentPacketTable, epoch: u8, bif: *u64) void {
-        for (&self.slots, 0..) |*slot, idx| {
-            if (!slot.valid or slot.epoch != epoch) continue;
-            const fi = self.frame_info[idx];
-            var has_crypto = false;
-            for (fi.frames[0..fi.count]) |f| {
-                if (f == .crypto_frame) {
-                    has_crypto = true;
-                    break;
-                }
-            }
-            if (!has_crypto) continue;
-            if (slot.in_flight) {
-                bif.* = if (bif.* >= slot.size) bif.* - slot.size else 0;
-            }
-            slot.valid = false;
-            slot.in_flight = false;
-            if (epoch < 3) self.valid_per_epoch[epoch] -|= 1;
-        }
-    }
-
     /// O(1) lookup. Returns null if slot is empty or belongs to a different pn/epoch.
     pub fn get(self: *const SentPacketTable, pn: u64, epoch: u8) ?SentPacket {
         const idx = slotIndex(pn, epoch);

@@ -345,10 +345,10 @@ test "sendShortHeaderPacket reverts tx_pn when app_keys is null" {
 }
 
 // ---------------------------------------------------------------------------
-// drainPendingCryptoRetx skips epoch >= 2 (regression: index out of bounds panic)
+// drainPendingCryptoRetx with epoch 2 (regression: index out of bounds panic)
 // ---------------------------------------------------------------------------
 
-test "drainPendingCryptoRetx skips epoch 2 without panic" {
+test "drainPendingCryptoRetx drops epoch 2 when no ticket is saved" {
     const io = std.testing.io;
     var conn = try Connection(16).accept(.{}, io);
     defer conn.deinit();
@@ -362,7 +362,7 @@ test "drainPendingCryptoRetx skips epoch 2 without panic" {
     // Must not panic (previously caused index out of bounds on crypto_send_saved_len[2])
     conn.drainPendingCryptoRetx();
 
-    // The entry should be skipped (not retransmitted), count cleared
+    // There is nothing to send again, so the entry goes.
     try testing.expectEqual(@as(u8, 0), conn.crypto_pending_retx_count);
 }
 

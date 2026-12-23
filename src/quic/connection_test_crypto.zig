@@ -1626,7 +1626,7 @@ test "security: NEW_CONNECTION_ID out-of-order frames accepted (RFC 9000 §19.15
     try testing.expectEqual(@as(u62, 9), conn.peer_cid_table[1].seq);
 }
 
-test "connection: large CID sequence gaps do not create retirement work" {
+test "connection: a large CID sequence gap is accepted and retires one ID" {
     const testing = std.testing;
     var conn = try Connection(16).accept(.{}, testing.io);
     defer conn.deinit();

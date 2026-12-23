@@ -160,14 +160,20 @@ comptime {
 const CRYPTO_STAGE_DEPTH = 16;
 /// Maximum bytes in a single staged CRYPTO fragment (conservatively > max QUIC payload).
 pub const CRYPTO_STAGE_FRAG = 1400;
-/// Maximum number of pending stream retransmits when send queue is full.
-/// 128 covers realistic worst-case burst losses (one stream frame per in-flight packet).
+/// Maximum number of separate lost ranges waiting to be sent again. Ranges that
+/// touch are merged; when the list is full, the stream itself remembers what to
+/// send again (Stream.lost), so nothing is forgotten.
 /// Counters are u8 — changing this above 255 requires updating counter types too.
 const MAX_PENDING_RETX = 128;
 comptime {
     if (MAX_PENDING_RETX > std.math.maxInt(u8))
         @compileError("MAX_PENDING_RETX exceeds u8 range; update stream_pending_retx_count and crypto_pending_retx_count to u16");
 }
+
+/// Shortest limit for the data in a retransmitted STREAM frame. The packet stays
+/// within the 1200 bytes every QUIC path carries (RFC 9000 §14.1): header 1 + 20 +
+/// 4, tag 16, STREAM frame header at most 1 + 8 + 8 + 2.
+const MIN_RETX_DATA = 1200 - 60;
 
 /// A single buffered out-of-order CRYPTO fragment.
 const CryptoStagedFrag = struct {
@@ -563,6 +569,11 @@ pub fn Connection(comptime max_streams: usize) type {
         /// Window covers the most recent 64 packet numbers; older PNs are treated as
         /// duplicates (safe: RFC 9000 §13.2.3 only requires tracking a recent window).
         rx_pn_bitmap: [3]u64,
+        /// Same layout: received packets with a frame that was not recorded. They
+        /// are left out of ACK frames, so the peer sends their content again.
+        rx_pn_unrecorded: [3]u64 = @splat(0),
+        /// Packet number whose frames are being processed.
+        rx_pn_current: u64 = 0,
 
         // Retry token state (RFC 9000 §8.1) ------------------------------------------
 
@@ -663,14 +674,17 @@ pub fn Connection(comptime max_streams: usize) type {
         tls_pending_hs_len: usize,
         /// Read offset in tls_pending_hs (bytes already sent from this buffer).
         tls_pending_hs_offset: usize,
-        /// Stream frames that failed to retransmit (send queue full). Drained in tick().
+        /// Lost stream ranges that are not queued again yet. No two ranges of one
+        /// stream touch. Drained on ACKs and in tick() as the limits allow.
         stream_pending_retx: [MAX_PENDING_RETX]struct {
             stream_id: u62,
             offset: u62,
-            len: u16,
+            len: u32,
             fin: bool,
         },
         stream_pending_retx_count: u8,
+        /// Some stream has a range in Stream.lost.
+        stream_lost_pending: bool = false,
         /// CRYPTO frames that failed to retransmit (send queue full). Drained in tick().
         crypto_pending_retx: [MAX_PENDING_RETX]struct {
             epoch: u8,
@@ -678,6 +692,9 @@ pub fn Connection(comptime max_streams: usize) type {
             len: u16,
         },
         crypto_pending_retx_count: u8,
+        /// The NewSessionTicket message, sent at CRYPTO offset 0 of the 1-RTT space.
+        nst_saved: [512]u8 = undefined,
+        nst_saved_len: u16 = 0,
         /// Per-epoch expected CRYPTO receive offset (RFC 9000 §19.6).
         /// Out-of-order/duplicate CRYPTO frames are rejected or trimmed against this.
         crypto_recv_offset: [3]u64,
@@ -686,7 +703,7 @@ pub fn Connection(comptime max_streams: usize) type {
         crypto_staged: [3][CRYPTO_STAGE_DEPTH]CryptoStagedFrag,
         crypto_staged_count: [3]u8,
         /// Total bytes currently staged per epoch (DoS defense: prevents unbounded memory pinning).
-        /// Limit: 16KB per epoch. Frames exceeding this are silently dropped.
+        /// Limit: 16KB per epoch. Packets with frames exceeding this are not acknowledged.
         crypto_staged_bytes: [3]u32 = [_]u32{ 0, 0, 0 },
 
         /// Deferred ACK flags: set when an ack-eliciting frame is received in an epoch.
@@ -1345,8 +1362,9 @@ pub fn Connection(comptime max_streams: usize) type {
 
         /// Take the packets at the head of the queue that need a rebuild and queue
         /// their frames again for the current peer ID. Each one frees the slot its
-        /// replacement uses, so only the anti-amplification limit can stop this; the
-        /// packet then stays queued, and current packets behind it go first.
+        /// replacement uses, so only the anti-amplification limit or a full list of
+        /// pending CRYPTO retransmissions can stop this; the packet then stays queued,
+        /// and current packets behind it go first.
         fn rebuildRetiredPackets(self: *Self) void {
             const mask = SEND_QUEUE_DEPTH - 1;
             var acks: [3]bool = @splat(false);
@@ -1451,6 +1469,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 }
             }
             if (meta.epoch < self.firstLossEpoch()) return;
+            if (meta.ack_eliciting) self.recoverEvicted(meta.pn, meta.epoch);
             self.loss.onPacketSent(meta.pn, meta.epoch, meta.size, meta.ack_eliciting, now_ns, meta.queued_ns, meta.frame_info);
             for (meta.frame_info.frames[0..meta.frame_info.count]) |fi| {
                 if (fi == .retire_connection_id) {
@@ -1458,6 +1477,20 @@ pub fn Connection(comptime max_streams: usize) type {
                         if (slot.*.?.packet_number == meta.pn) slot.*.?.state = .in_flight;
                     }
                 }
+            }
+        }
+
+        /// The sent table reuses the slot of an older packet for `pn`. When that
+        /// packet is still unacknowledged, its ACK can no longer be matched, so its
+        /// frames are treated as lost.
+        fn recoverEvicted(self: *Self, pn: u64, epoch: u8) void {
+            const sent = &self.loss.sent;
+            const idx = loss_recovery_mod.SentPacketTable.slotIndex(pn, epoch);
+            if (!sent.slots[idx].valid) return;
+            const fi = sent.frame_info[idx];
+            var unused: [0]u8 = .{};
+            for (fi.frames[0..fi.count]) |f| {
+                if (f != .ping) _ = self.recoverLostFrame(f, epoch, &unused, false);
             }
         }
 
@@ -1521,18 +1554,14 @@ pub fn Connection(comptime max_streams: usize) type {
 
             // Drain any deferred CRYPTO and stream retransmits before generating new traffic
             self.drainPendingCryptoRetx();
-            self.drainPendingStreamRetx(false);
+            self.drainPendingStreamRetx();
 
             // Re-arm PTO if drain sent packets but PTO was null (e.g., processAck set
             // pto_deadline_ns to null when bytes_in_flight dropped to 0, then loss
             // detection queued CRYPTO retransmits that drainPendingCryptoRetx just sent).
             // Not while closing/draining: PTO is suppressed there (see below and
             // disarmLossTimers), so a re-armed deadline would only go stale.
-            if (self.pto_deadline_ns == null and self.loss.bytes_in_flight > 0 and
-                self.hot.state != .closing and self.hot.state != .draining and self.hot.state != .closed)
-            {
-                self.pto_deadline_ns = self.loss.ptoDeadline(self.cached_max_ack_delay_ns);
-            }
+            if (self.pto_deadline_ns == null and !self.isClosed()) self.armPto();
 
             // PTO: suppress in closing/draining/closed states.
             if (self.hot.state != .closing and
@@ -1582,16 +1611,14 @@ pub fn Connection(comptime max_streams: usize) type {
                             if (self.pending_path_challenge) |challenge| {
                                 self.sendPathChallenge(challenge) catch {};
                             } else {
-                                if (self.stream_pending_retx_count > 0) {
-                                    self.drainPendingStreamRetx(false);
-                                }
+                                self.drainPendingStreamRetx();
                                 // After draining, if nothing remains queued, probe with the
                                 // oldest unacked in-flight 1-RTT stream data. This handles
                                 // RACK time-threshold declaring old packets lost and adding
                                 // them to pending_retx with offsets already below send_acked:
                                 // drain discards all of them, then we must still probe the
                                 // actually-missing in-flight packet (RFC 9002 §6.2).
-                                if (self.stream_pending_retx_count == 0) {
+                                if (!self.streamRetxPending()) {
                                     if (!self.probeUnackedStreamData()) {
                                         // No in-flight stream packet to probe. Before falling to
                                         // idle PINGs, re-drive a stalled tail whose sent-table entry
@@ -2378,11 +2405,13 @@ pub fn Connection(comptime max_streams: usize) type {
         /// Record that `pn` in `epoch` was successfully decrypted and processed.
         /// Updates rx_pn[epoch] / rx_pn_valid[epoch] and the bitmap.
         pub fn markPnReceived(self: *Self, epoch: u8, pn: u64) void {
+            self.rx_pn_current = pn;
             if (!self.hot.rx_pn_valid[epoch]) {
                 // First packet in this epoch.
                 self.hot.rx_pn[epoch] = pn;
                 self.hot.rx_pn_valid[epoch] = true;
                 self.rx_pn_bitmap[epoch] = 1; // bit 0 = the largest (only) received PN
+                self.rx_pn_unrecorded[epoch] = 0;
                 return;
             }
             const largest = self.hot.rx_pn[epoch];
@@ -2393,6 +2422,7 @@ pub fn Connection(comptime max_streams: usize) type {
                     1
                 else
                     (self.rx_pn_bitmap[epoch] << @as(u6, @intCast(shift))) | 1;
+                self.rx_pn_unrecorded[epoch] = if (shift >= 64) 0 else self.rx_pn_unrecorded[epoch] << @as(u6, @intCast(shift));
                 self.hot.rx_pn[epoch] = pn;
             } else {
                 // Out-of-order fill: mark the specific bit without changing largest.
@@ -2402,6 +2432,15 @@ pub fn Connection(comptime max_streams: usize) type {
                 }
                 // delta >= 64: too old to track; isPnDuplicate already gates this path.
             }
+        }
+
+        /// A frame of the current packet was not recorded: do not acknowledge the
+        /// packet, so the peer sends the content again (RFC 9000 §13.2.1). The packet
+        /// number still counts as received, so a duplicate is not processed.
+        fn noteUnrecorded(self: *Self, epoch: u8) void {
+            if (!self.hot.rx_pn_valid[epoch]) return;
+            const delta = self.hot.rx_pn[epoch] -| self.rx_pn_current;
+            if (delta < 64) self.rx_pn_unrecorded[epoch] |= @as(u64, 1) << @intCast(delta);
         }
 
         /// Build ACK ranges from a received-packet sliding-window bitmap.
@@ -2744,9 +2783,12 @@ pub fn Connection(comptime max_streams: usize) type {
                     .crypto => |c| {
                         if (io) |real_io| {
                             try self.processCryptoFrame(c, epoch, real_io);
-                        }
+                        } else self.noteUnrecorded(epoch);
                     },
-                    .stream => |s| try self.processStreamFrame(s),
+                    .stream => |s| self.processStreamFrame(s) catch |err| switch (err) {
+                        error.BufferFull => self.noteUnrecorded(epoch),
+                        else => return err,
+                    },
                     .max_data => |v| self.conn_flow.updateSendMax(v),
                     .max_stream_data => |f| {
                         if (self.streams.get(f.stream_id)) |st| {
@@ -2795,6 +2837,7 @@ pub fn Connection(comptime max_streams: usize) type {
                             const final: u64 = rs.final_size;
                             if (final > prev_hwm) {
                                 self.conn_flow.onReceived(final - prev_hwm);
+                                st.highest_recv_offset = final; // charge a repeated frame once
                             }
                         }
                         self.events.push(.{ .stream_reset = .{
@@ -2871,21 +2914,20 @@ pub fn Connection(comptime max_streams: usize) type {
             try self.drainStagedCrypto(epoch, io);
         }
 
-        /// Buffer a CRYPTO fragment that arrived out of order.
-        /// DoS defense: silently drop fragments if staging exceeds 16KB per epoch.
+        /// Buffer a CRYPTO fragment that arrived out of order. At most
+        /// CRYPTO_STAGE_DEPTH fragments and 16 KiB are kept per epoch; the packet of
+        /// a fragment that does not fit is not acknowledged.
         pub fn stageCryptoFrag(self: *Self, epoch: u8, offset: u64, data: []const u8) !void {
             const count = self.crypto_staged_count[epoch];
-            if (count >= CRYPTO_STAGE_DEPTH) return; // staging full; peer will retransmit
-
-            const copy_len: u16 = @intCast(@min(data.len, CRYPTO_STAGE_FRAG));
-
-            // DoS defense: enforce 16KB byte limit per epoch to prevent memory pinning.
-            // If adding this fragment would exceed 16KB, silently drop (peer will retransmit).
-            const CRYPTO_STAGED_BYTES_LIMIT = 16_384;
-            if (self.crypto_staged_bytes[epoch] +| copy_len > CRYPTO_STAGED_BYTES_LIMIT) {
-                return; // Limit exceeded; drop and let peer retransmit
+            for (self.crypto_staged[epoch][0..count]) |*frag| {
+                if (frag.offset <= offset and offset + data.len <= frag.offset + frag.len) return; // already kept
             }
+            const CRYPTO_STAGED_BYTES_LIMIT = 16_384;
+            if (count >= CRYPTO_STAGE_DEPTH or data.len > CRYPTO_STAGE_FRAG or
+                self.crypto_staged_bytes[epoch] + data.len > CRYPTO_STAGED_BYTES_LIMIT)
+                return self.noteUnrecorded(epoch);
 
+            const copy_len: u16 = @intCast(data.len);
             self.crypto_staged[epoch][count] = .{
                 .offset = offset,
                 .len = copy_len,
@@ -2900,7 +2942,19 @@ pub fn Connection(comptime max_streams: usize) type {
         fn drainStagedCrypto(self: *Self, epoch: u8, io: std.Io) !void {
             while (true) {
                 const expected = self.crypto_recv_offset[epoch];
-                const count = self.crypto_staged_count[epoch];
+                // Fragments that were delivered by other frames free their place.
+                var kept: u8 = 0;
+                for (0..self.crypto_staged_count[epoch]) |i| {
+                    const frag = &self.crypto_staged[epoch][i];
+                    if (frag.offset + frag.len <= expected) {
+                        self.crypto_staged_bytes[epoch] -|= frag.len;
+                        continue;
+                    }
+                    if (kept != i) self.crypto_staged[epoch][kept] = frag.*;
+                    kept += 1;
+                }
+                self.crypto_staged_count[epoch] = kept;
+                const count = kept;
                 // Find a staged fragment that overlaps or starts at expected.
                 var found: usize = count;
                 for (0..count) |i| {
@@ -2946,6 +3000,10 @@ pub fn Connection(comptime max_streams: usize) type {
                             .active_connection_id_limit = PEER_CID_LIMIT,
                             .initial_max_streams_bidi = self.local_max_streams_bidi,
                             .initial_max_streams_uni = self.local_max_streams_uni,
+                            // The receive window is the ring buffer (see connect()).
+                            .initial_max_stream_data_bidi_local = stream_mod.STREAM_BUF_SIZE,
+                            .initial_max_stream_data_bidi_remote = stream_mod.STREAM_BUF_SIZE,
+                            .initial_max_stream_data_uni = stream_mod.STREAM_BUF_SIZE,
                         };
                         // initial_source_connection_id MUST equal the SCID we sent in our Initial packet
                         // (RFC 9000 §7.3). Our wire SCID is ourScidBytes() = local_cid.bytes.
@@ -3334,6 +3392,8 @@ pub fn Connection(comptime max_streams: usize) type {
             // the stream's highest received offset (retransmissions cost nothing).
             const new_end = std.math.add(u64, f.offset, f.data.len) catch return error.OffsetOverflow;
             const existing_st = self.streams.get(f.stream_id);
+            // A closed stream was received completely; this is a repeated frame.
+            if (existing_st == null and self.streams.wasClosed(f.stream_id)) return;
             const old_hwm: u64 = if (existing_st) |est| est.highest_recv_offset else 0;
             const fc_delta: u64 = if (new_end > old_hwm) new_end - old_hwm else 0;
             if (!self.conn_flow.canReceive(fc_delta)) return error.FlowControlViolation;
@@ -3356,8 +3416,8 @@ pub fn Connection(comptime max_streams: usize) type {
             // no existing inline borrow, skip the ring buffer entirely.  The app gets
             // a direct slice into the recv buffer — zero copies.
             // Falls back to ring buffer for out-of-order or when inline is already active.
-            const is_in_order = f.offset == st.recv_offset and st.inline_recv == null;
-            if (is_in_order and f.data.len > 0 and !f.fin) {
+            // Only one slice can be outstanding: flushAllInlineBorrows saves just that.
+            if (!f.fin and self.inline_borrow_stream == null and st.canBorrow(f.offset, new_end)) {
                 // Fast path: borrow the slice, skip receiveData entirely.
                 // The data lives in the caller's recv buffer until next receive().
                 self.conn_flow.onReceived(fc_delta);
@@ -3505,19 +3565,10 @@ pub fn Connection(comptime max_streams: usize) type {
             // PTO so it never fired, then bytes_in_flight hit 0, the PTO was
             // disarmed, and the deferred bytes were never sent — the stream's send
             // buffer filled behind the hole and the transfer stalled.
-            if (self.stream_pending_retx_count > 0) self.drainPendingStreamRetx(true);
+            self.drainPendingStreamRetx();
 
             // Refresh PTO timer and time-loss alarm after any ACK.
-            self.pto_deadline_ns = self.loss.ptoDeadline(max_ack_delay_ns);
-            // With wire-time accounting, retransmissions queued by processLostFrames
-            // are in bytes_queued (not bytes_in_flight).  ptoDeadline returns null
-            // when bytes_in_flight == 0.  Force-arm PTO when queued or still-deferred
-            // retransmissions exist so the sender never goes silent with data owed.
-            if (self.pto_deadline_ns == null and (self.bytes_queued > 0 or self.stream_pending_retx_count > 0)) {
-                const pto_base = self.loss.rtt.ptoBase(max_ack_delay_ns);
-                const max_i64: u64 = @as(u64, std.math.maxInt(i64));
-                self.pto_deadline_ns = self.current_time_ns +| @as(i64, @intCast(@min(pto_base, max_i64)));
-            }
+            self.armPto();
             // RFC 9002 §6.2.2.1: server MUST keep PTO armed during handshake even
             // when bytes_in_flight == 0.  The peer may have ACKed our Handshake CRYPTO
             // at the QUIC level but not yet processed it at the TLS level (e.g. gaps in
@@ -3535,6 +3586,27 @@ pub fn Connection(comptime max_streams: usize) type {
             self.time_loss_alarm_ns = self.loss.timeLossAlarmFromEpoch(max_ack_delay_ns, self.firstLossEpoch());
         }
 
+        /// Set the PTO from the packets in flight. With none in flight it still runs
+        /// while something is owed: queued packets, lost ranges, or stream data that
+        /// is not acknowledged. Otherwise it is disarmed.
+        fn armPto(self: *Self) void {
+            self.pto_deadline_ns = self.loss.ptoDeadline(self.cached_max_ack_delay_ns);
+            if (self.pto_deadline_ns == null and self.isOwed()) self.pto_deadline_ns = self.nextPtoFromNow();
+        }
+
+        fn isOwed(self: *Self) bool {
+            if (self.bytes_queued > 0 or self.crypto_pending_retx_count > 0 or self.streamRetxPending()) return true;
+            var it = self.streams.iter();
+            while (it.next()) |st| if (st.hasUnacked()) return true;
+            return false;
+        }
+
+        fn nextPtoFromNow(self: *const Self) i64 {
+            const backoff = self.loss.rtt.ptoBase(self.cached_max_ack_delay_ns) *|
+                (@as(u64, 1) << @intCast(@min(self.loss.pto_count, 5)));
+            return self.current_time_ns +| @as(i64, @intCast(@min(backoff, std.math.maxInt(i64))));
+        }
+
         // -----------------------------------------------------------------------
         // Retransmission helpers (Step 4)
         // -----------------------------------------------------------------------
@@ -3547,16 +3619,13 @@ pub fn Connection(comptime max_streams: usize) type {
                             if (self.findCidRetirement(seq)) |slot| slot.* = null;
                         },
                         .handshake_done => {
-                            // Remove any NewSessionTicket still in bif: it cannot be
-                            // retransmitted (drainPendingCryptoRetx skips epoch>=2), so
-                            // keeping it inflates PTO and stalls idle convergence.
-                            self.loss.sent.discardEpochCryptoInflight(2, &self.loss.bytes_in_flight);
                             self.handshake_done_pn = null;
                             self.hsdone_retransmit_deadline_ns = null;
                         },
                         .stream => |s| {
                             if (self.streams.get(s.stream_id)) |st| {
                                 st.onAcked(s.offset, s.len);
+                                if (st.lost != null) self.stream_lost_pending = true;
                                 if (s.fin) st.fin_acked = true;
                                 // Close the stream slot only when BOTH the FIN and all data
                                 // bytes have been acknowledged. Closing on FIN ACK alone is
@@ -3617,6 +3686,7 @@ pub fn Connection(comptime max_streams: usize) type {
                     _ = self.recoverLostFrame(frame_info, epoch, &stream_retx_buf, false);
                 }
             }
+            self.drainPendingStreamRetx();
         }
 
         /// Queue the frames of a packet that was never sent again. Returns false,
@@ -3650,37 +3720,17 @@ pub fn Connection(comptime max_streams: usize) type {
         fn recoverLostFrame(self: *Self, frame_info: loss_recovery_mod.FrameInfo, epoch: u8, stream_retx_buf: []u8, admitted: bool) bool {
             switch (frame_info) {
                 .stream => |lost| {
-                    if (self.streams.get(lost.stream_id)) |st| {
-                        // Bytes another copy already delivered are gone from the buffer.
-                        var s = lost;
-                        const acked: u16 = @intCast(@min(st.send_acked -| s.offset, s.len));
-                        s.offset += acked;
-                        s.len -= acked;
-                        if (s.len == 0 and (!s.fin or st.fin_acked)) return true;
-                        // Cap read to the original frame length to avoid encoding
-                        // more than was originally sent (getSendData may return
-                        // adjacent buffered data beyond the lost frame boundary).
-                        const n = @min(st.getSendData(s.offset, stream_retx_buf), s.len);
-                        if (n > 0 or s.fin) {
-                            // Cap retransmission queueing to avoid bytes_queued
-                            // exceeding cwnd.  When bytes_queued is already at
-                            // or above cwnd, defer remaining retransmissions.
-                            const enqueued = enq: {
-                                if (!admitted and self.bytes_queued + n + 64 > self.congestion.cwnd) break :enq false;
-                                self.retransmitStreamFrame(
-                                    s.stream_id,
-                                    s.offset,
-                                    stream_retx_buf[0..n],
-                                    s.fin,
-                                ) catch break :enq false;
-                                break :enq true;
-                            };
-                            if (!enqueued) {
-                                if (admitted) return false;
-                                self.deferStreamRetx(s.stream_id, s.offset, @intCast(n), s.fin);
-                            }
-                        }
+                    if (!admitted) {
+                        self.deferStreamRetx(lost.stream_id, lost.offset, lost.len, lost.fin);
+                        return true;
                     }
+                    const st = self.streams.get(lost.stream_id) orelse return true;
+                    const end = @as(u64, lost.offset) + lost.len;
+                    const offset = st.firstUnacked(.{ .offset = lost.offset, .end = end }).offset;
+                    if (offset == end and (!lost.fin or st.fin_acked)) return true;
+                    // Never more than the frame held: the buffer goes on after it.
+                    const n = st.getSendData(offset, stream_retx_buf[0..@min(end - offset, stream_retx_buf.len)]);
+                    self.retransmitStreamFrame(lost.stream_id, @intCast(offset), stream_retx_buf[0..n], lost.fin) catch return false;
                 },
                 .handshake_done => {
                     self.pending_handshake_done = true;
@@ -3726,64 +3776,100 @@ pub fn Connection(comptime max_streams: usize) type {
             return true;
         }
 
-        fn deferStreamRetx(self: *Self, stream_id: u62, offset: u62, len: u16, fin: bool) void {
-            if (self.stream_pending_retx_count < MAX_PENDING_RETX) {
-                self.stream_pending_retx[self.stream_pending_retx_count] = .{
-                    .stream_id = stream_id,
-                    .offset = offset,
-                    .len = len,
-                    .fin = fin,
+        /// Note that a STREAM frame has to be sent again. Never forgets one: ranges
+        /// that touch are merged, and what the list cannot hold goes to Stream.lost.
+        fn deferStreamRetx(self: *Self, stream_id: u62, offset: u64, len: u32, fin: bool) void {
+            const st = self.streams.get(stream_id) orelse return;
+            var range: stream_mod.ByteRange = .{ .offset = offset, .end = offset + len };
+            var has_fin = fin;
+            var kept: u8 = 0;
+            for (self.stream_pending_retx[0..self.stream_pending_retx_count]) |p| {
+                const end = @as(u64, p.offset) + p.len;
+                if (p.stream_id == stream_id and p.offset <= range.end and end >= range.offset) {
+                    range = .{ .offset = @min(range.offset, p.offset), .end = @max(range.end, end) };
+                    has_fin = has_fin or p.fin;
+                } else {
+                    self.stream_pending_retx[kept] = p;
+                    kept += 1;
+                }
+            }
+            self.stream_pending_retx_count = kept;
+            if (kept == MAX_PENDING_RETX) {
+                st.addLost(range);
+                self.stream_lost_pending = true;
+                return;
+            }
+            self.stream_pending_retx[kept] = .{
+                .stream_id = stream_id,
+                .offset = @intCast(range.offset),
+                .len = @intCast(range.end - range.offset),
+                .fin = has_fin,
+            };
+            self.stream_pending_retx_count += 1;
+        }
+
+        fn streamRetxPending(self: *const Self) bool {
+            return self.stream_pending_retx_count > 0 or self.stream_lost_pending;
+        }
+
+        /// Queue the lost stream ranges again, as far as the congestion window and
+        /// the send queue allow. The rest waits for the next ACK or timer.
+        fn drainPendingStreamRetx(self: *Self) void {
+            if (!self.streamRetxPending() or self.isClosed()) return;
+            var remaining: u8 = 0;
+            for (self.stream_pending_retx[0..self.stream_pending_retx_count]) |p| {
+                const st = self.streams.get(p.stream_id) orelse continue; // stream closed
+                const range: stream_mod.ByteRange = .{ .offset = p.offset, .end = @as(u64, p.offset) + p.len };
+                const rest = self.resendRange(st, range, p.fin, true) orelse continue;
+                self.stream_pending_retx[remaining] = .{
+                    .stream_id = p.stream_id,
+                    .offset = @intCast(rest.offset),
+                    .len = @intCast(rest.end - rest.offset),
+                    .fin = p.fin,
                 };
-                self.stream_pending_retx_count += 1;
+                remaining += 1;
+            }
+            self.stream_pending_retx_count = remaining;
+            if (!self.stream_lost_pending) return;
+            self.stream_lost_pending = false;
+            var it = self.streams.iter();
+            while (it.next()) |st| {
+                const lost = st.lost orelse continue;
+                st.lost = self.resendRange(st, lost, st.send_fin and lost.end == st.send_offset, true);
+                if (st.lost != null) self.stream_lost_pending = true;
             }
         }
 
-        /// Send deferred stream retransmissions.  `cwnd_limited` applies the same
-        /// queueing cap as processLostFrames (used on the ACK path, where the
-        /// ACK has just opened room); PTO/tick callers pass false so probes are
-        /// never blocked by the congestion window.
-        fn drainPendingStreamRetx(self: *Self, cwnd_limited: bool) void {
-            if (self.stream_pending_retx_count == 0) return;
-            var stream_retx_buf: [MAX_SEND_PACKET_SIZE]u8 = undefined;
-            var remaining: u8 = 0;
-            for (self.stream_pending_retx[0..self.stream_pending_retx_count]) |p| {
-                // Try to get the stream; if not found, stream is closed so discard
-                const st = self.streams.get(p.stream_id) orelse {
-                    continue;
-                };
-                const n = @min(st.getSendData(p.offset, &stream_retx_buf), p.len);
-                // Check if data is already acked (offset < send_acked); if so, safe to discard
-                if (p.offset < st.send_acked) {
-                    // Already acked — discard this retransmit
-                    continue;
-                }
-                // Only attempt send if we have data or a FIN bit
-                if (n > 0 or p.fin) {
-                    if (cwnd_limited and self.bytes_queued + n + 64 > self.congestion.cwnd) {
-                        self.stream_pending_retx[remaining] = p;
-                        remaining += 1;
-                        continue;
-                    }
-                    self.retransmitStreamFrame(p.stream_id, p.offset, stream_retx_buf[0..n], p.fin) catch {
-                        // Send queue full — keep in queue and retry later
-                        self.stream_pending_retx[remaining] = p;
-                        remaining += 1;
-                        continue;
-                    };
-                } else {
-                    // No data available and not already acked — keep retrying
-                    self.stream_pending_retx[remaining] = p;
-                    remaining += 1;
-                }
+        /// Queue the parts of `range` that are not acknowledged, and the FIN at its
+        /// end if `fin`. Returns what could not be queued. `cwnd_limited` keeps the
+        /// queue within the congestion window; PTO probes are exempt (RFC 9002 §7.5).
+        fn resendRange(self: *Self, st: *stream_mod.Stream, range: stream_mod.ByteRange, fin: bool, cwnd_limited: bool) ?stream_mod.ByteRange {
+            var buf: [MAX_SEND_PACKET_SIZE]u8 = undefined;
+            const budget = MAX_SEND_PACKET_SIZE - (1 + @as(usize, self.peer_scid_len) + 4 + 16);
+            const max_data = @min(buf.len, @max(st.max_frame_len, MIN_RETX_DATA));
+            const wants_fin = fin and !st.fin_acked;
+            var rest = range;
+            while (true) {
+                const part = st.firstUnacked(rest);
+                rest.offset = part.offset;
+                if (part.offset == rest.end and !wants_fin) return null;
+                const id = st.id;
+                const offset: u62 = @intCast(part.offset);
+                var n = st.getSendData(offset, buf[0..@min(max_data, part.end - part.offset)]);
+                n -= streamFrameLen(id, offset, n) -| budget;
+                const with_fin = wants_fin and offset + n == rest.end;
+                if (n == 0 and !with_fin) return null; // never sent: the buffer ends here
+                if (cwnd_limited and self.bytes_queued + n + 64 > self.congestion.cwnd) return rest;
+                self.encryptAndEnqueueStreamFrame(id, offset, buf[0..n], with_fin) catch return rest;
+                rest.offset += n;
+                if (rest.offset == rest.end) return null;
             }
-            self.stream_pending_retx_count = remaining;
         }
 
         /// PTO probe: scan sent table for the oldest unacked 1-RTT packet with stream data
         /// and retransmit it. Returns true if a probe was sent. RFC 9002 §6.2 recommends
         /// including ack-eliciting data in PTO probes rather than just PING.
         pub fn probeUnackedStreamData(self: *Self) bool {
-            var stream_retx_buf: [MAX_SEND_PACKET_SIZE]u8 = undefined;
             const table = &self.loss.sent;
             const to_find = table.valid_per_epoch[2]; // 1-RTT epoch
             if (to_find == 0) return false;
@@ -3796,21 +3882,17 @@ pub fn Connection(comptime max_streams: usize) type {
                 if (!slot.valid or slot.epoch != 2) continue;
                 found += 1;
                 if (slot.in_flight and slot.pn < best_pn) {
-                    // Pick this packet only if it still carries UNACKED stream data
-                    // (offset >= the stream's send_acked, or a FIN). Out-of-order
-                    // SACKs can advance send_acked past an older in-flight packet
-                    // while leaving it marked in_flight; picking such a packet would
-                    // make the retransmit step below skip it (offset < send_acked)
-                    // and return false, dropping PTO to capped idle PINGs and
-                    // stalling recovery of the genuinely-missing tail data (the
-                    // seeded-loss truncation). Require unacked data so PTO probes
-                    // the oldest packet that actually needs retransmission.
+                    // Pick this packet only if it still carries unacknowledged stream
+                    // data or a FIN: an older one can be in flight although another
+                    // copy of its data was acknowledged, and probing with it would
+                    // send nothing. PTO probes the oldest packet that needs it.
                     const fi = table.frame_info[idx];
                     for (fi.frames[0..fi.count]) |frame_info| {
                         switch (frame_info) {
                             .stream => |s| {
                                 const st = self.streams.get(s.stream_id) orelse continue;
-                                if (s.offset >= st.send_acked or s.fin) {
+                                const end = @as(u64, s.offset) + s.len;
+                                if (st.firstUnacked(.{ .offset = s.offset, .end = end }).offset < end or (s.fin and !st.fin_acked)) {
                                     best_pn = slot.pn;
                                     best_idx = idx;
                                     break;
@@ -3827,12 +3909,9 @@ pub fn Connection(comptime max_streams: usize) type {
                 switch (frame_info) {
                     .stream => |s| {
                         const st = self.streams.get(s.stream_id) orelse continue;
-                        if (s.offset < st.send_acked) continue;
-                        const n = @min(st.getSendData(s.offset, &stream_retx_buf), s.len);
-                        if (n > 0 or s.fin) {
-                            self.retransmitStreamFrame(s.stream_id, s.offset, stream_retx_buf[0..n], s.fin) catch return false;
-                            return true;
-                        }
+                        const queued = self.sq_tail;
+                        _ = self.resendRange(st, .{ .offset = s.offset, .end = @as(u64, s.offset) + s.len }, s.fin, false);
+                        if (self.sq_tail != queued) return true;
                     },
                     else => {},
                 }
@@ -3851,21 +3930,15 @@ pub fn Connection(comptime max_streams: usize) type {
         /// when fully acked (send_acked == send_offset) this returns false, so no
         /// PING-flood loop on a completed transfer.
         pub fn probeStalledStreamTail(self: *Self) bool {
-            var buf: [MAX_SEND_PACKET_SIZE]u8 = undefined;
             var it = self.streams.iter();
             while (it.next()) |st| {
-                if (st.send_offset <= st.send_acked) continue; // nothing unacked to re-drive
-                const off = st.send_acked;
-                // Cap the read so the STREAM frame header plus data fits in
-                // pkt_scratch (MAX_SEND_PACKET_SIZE), matching the CRYPTO
-                // retransmit path. Reading a full MAX_SEND_PACKET_SIZE here let
-                // encodeFrame write past the end of pkt_scratch.
-                const n = st.getSendData(off, buf[0 .. MAX_SEND_PACKET_SIZE - 100]);
-                const fin = st.send_fin and (off + n >= st.send_offset);
-                if (n > 0 or fin) {
-                    self.encryptAndEnqueueStreamFrame(st.id, @intCast(off), buf[0..n], fin) catch return false;
-                    return true;
-                }
+                if (!st.hasUnacked()) continue;
+                // One packet: the start of the first hole, or the FIN alone.
+                var hole = st.firstUnacked(.{ .offset = st.send_acked, .end = st.send_offset });
+                hole.end = @min(hole.end, hole.offset + MIN_RETX_DATA);
+                const queued = self.sq_tail;
+                _ = self.resendRange(st, hole, st.send_fin and hole.end == st.send_offset, false);
+                if (self.sq_tail != queued) return true;
             }
             return false;
         }
@@ -3875,10 +3948,15 @@ pub fn Connection(comptime max_streams: usize) type {
             var remaining: u8 = 0;
             for (self.crypto_pending_retx[0..self.crypto_pending_retx_count]) |p| {
                 const epoch = p.epoch;
-                // Only retransmit Initial (0) and Handshake (1) CRYPTO.
-                // Epoch 2 CRYPTO (e.g. NewSessionTicket) is not saved for retransmission.
+                if (epoch == 2) {
+                    self.queueNewSessionTicket() catch {
+                        self.crypto_pending_retx[remaining] = p;
+                        remaining += 1;
+                    };
+                    continue;
+                }
                 // Skip epochs whose keys are discarded, as recordSent does.
-                if (epoch >= 2 or epoch < self.firstLossEpoch()) continue;
+                if (epoch < self.firstLossEpoch()) continue;
                 const max_chunk = MAX_SEND_PACKET_SIZE - self.cryptoOverhead(epoch);
                 const data_len = self.crypto_send_saved_len[epoch];
                 const offset = p.offset;
@@ -4042,19 +4120,23 @@ pub fn Connection(comptime max_streams: usize) type {
                 return;
             }
 
+            const recorded = self.rx_pn_bitmap[epoch] & ~self.rx_pn_unrecorded[epoch];
+            if (recorded == 0) return;
+            const skip: u6 = @intCast(@ctz(recorded));
+
             var fpos: usize = 0;
             // Build ACK ranges from the received-packet bitmap so that the peer can
             // precisely identify which packets we have (and have not) received.  This
             // is required by RFC 9000 §13.2: an endpoint MUST send ACK frames that
             // cover all ack-eliciting packets it has received.
             var ack_ranges: [32]frame.AckRange = undefined;
-            const ack_range_count = buildAckRangesFromBitmap(self.rx_pn_bitmap[epoch], &ack_ranges);
+            const ack_range_count = buildAckRangesFromBitmap(recorded >> skip, &ack_ranges);
 
             // Include ACK-ECN frame with actual ECN counts received from peer (RFC 9000 §13.2.1).
             // ecn_ect0_recv and ecn_ce_recv are populated by receive() based on ecn_bits parameter.
             const ack_frame_data: frame.Frame = .{
                 .ack = .{
-                    .largest_acked = @intCast(self.hot.rx_pn[epoch]),
+                    .largest_acked = @intCast(self.hot.rx_pn[epoch] - skip),
                     .ack_delay = 0,
                     .ranges = ack_ranges,
                     .range_count = ack_range_count,
@@ -4156,7 +4238,7 @@ pub fn Connection(comptime max_streams: usize) type {
             const ct_len = plaintext_len + 16;
             // Reserve a send queue slot and encrypt directly into it,
             // eliminating a ~1452-byte memcpy per packet.
-            const slot_buf = self.reserveSendSlot(ct_len + 20) catch |err| {
+            const slot_buf = self.reserveSendSlot(ct_len + 5 + self.peer_scid_len) catch |err| {
                 self.hot.tx_pn[2] -= 1;
                 return err;
             };
@@ -4280,28 +4362,28 @@ pub fn Connection(comptime max_streams: usize) type {
 
         /// Build and send a NewSessionTicket in a 1-RTT CRYPTO frame (post-handshake).
         fn sendNewSessionTicket(self: *Self) !void {
-            var nst_buf: [512]u8 = undefined;
-            const nst_len = switch (self.tls_state) {
-                .server => |*s| blk: {
-                    s.current_time_ns = self.current_time_ns;
-                    break :blk s.buildNewSessionTicket(&nst_buf);
-                },
-                .client => return, // client never sends NST
-            };
-            if (nst_len == 0) return;
+            if (self.nst_saved_len == 0) {
+                self.nst_saved_len = switch (self.tls_state) {
+                    .server => |*s| blk: {
+                        s.current_time_ns = self.current_time_ns;
+                        break :blk @intCast(s.buildNewSessionTicket(&self.nst_saved));
+                    },
+                    .client => return, // client never sends NST
+                };
+                self.crypto_send_offset[2] += self.nst_saved_len;
+            }
+            try self.queueNewSessionTicket();
+        }
 
-            const tls_offset = self.crypto_send_offset[2];
-            var fpos: usize = 0;
-            fpos += frame.encodeFrame(self.pkt_scratch[fpos..], .{ .crypto = .{
-                .offset = @intCast(tls_offset),
-                .data = nst_buf[0..nst_len],
-            } });
-
-            var fi = loss_recovery_mod.SentFrameInfo{};
-            fi.frames[0] = .{ .crypto_frame = .{ .offset = @intCast(tls_offset), .len = @intCast(@min(nst_len, 0xffff)) } };
-            fi.count = 1;
+        /// Queue the saved NewSessionTicket. It is the only CRYPTO data we send in
+        /// 1-RTT packets, so its offset is always 0.
+        fn queueNewSessionTicket(self: *Self) !void {
+            const data = self.nst_saved[0..self.nst_saved_len];
+            if (data.len == 0) return;
+            const fpos = frame.encodeFrame(&self.pkt_scratch, .{ .crypto = .{ .offset = 0, .data = data } });
+            var fi = loss_recovery_mod.SentFrameInfo{ .count = 1 };
+            fi.frames[0] = .{ .crypto_frame = .{ .offset = 0, .len = self.nst_saved_len } };
             _ = try self.sendShortHeaderPacket(fpos, fi, true);
-            self.crypto_send_offset[2] += nst_len;
         }
 
         /// Send HANDSHAKE_DONE and advertise the alternate CID if needed.
@@ -5157,15 +5239,16 @@ pub fn Connection(comptime max_streams: usize) type {
                 if (!self.streams.occupied(i)) continue;
                 const st = &self.streams.streams[i];
                 if (st.pending_reset) |pr| {
+                    try self.queueResetStream(st.id, pr.error_code, pr.final_size);
                     st.pending_reset = null;
                     if (self.pending_reset_count > 0) self.pending_reset_count -= 1;
-                    try self.queueResetStream(st.id, pr.error_code, pr.final_size);
                 }
             }
         }
 
         /// Echo a PATH_RESPONSE with the same 8-byte data from a PATH_CHALLENGE.
-        /// PATH_RESPONSE is not tracked for retransmission (RFC 9000 §8.2.2).
+        /// A lost PATH_RESPONSE is not sent again (RFC 9000 §8.2.2); one that is still
+        /// queued when the peer ID is retired goes to the new ID (see queuePathFrame).
         fn queuePathResponse(self: *Self, data: [8]u8) !void {
             self.queuePathFrame(.{ .response = data }) catch return;
         }
@@ -5225,7 +5308,8 @@ pub fn Connection(comptime max_streams: usize) type {
                 !std.meta.eql(known.reset_token, received.reset_token)) return error.ProtocolViolation;
         }
 
-        /// Apply a peer CID announcement outside the packet parser.
+        /// Apply a peer CID announcement outside the packet parser. Closes the
+        /// connection when the announcement is invalid.
         pub fn processNewConnectionId(self: *Self, ncid: frame.NewConnectionIdFrame) void {
             self.applyNewConnectionId(ncid) catch |err| self.close(frameErrorCode(err), false, "") catch {};
         }
@@ -5314,13 +5398,16 @@ pub fn Connection(comptime max_streams: usize) type {
             }
         }
 
-        /// Return whether a locally issued CID still routes to this connection.
+        /// Return whether a locally issued CID still routes to this connection. The
+        /// alternate ID counts only once it was issued to the peer.
         pub fn acceptsLocalCid(self: *const Self, dcid: []const u8) bool {
             return (!self.local_cid_retired and std.mem.eql(u8, &self.local_cid.bytes, dcid)) or
                 (self.alt_local_cid_issued and !self.alt_local_cid_retired and
                     std.mem.eql(u8, &self.alt_local_cid.bytes, dcid));
         }
 
+        /// Return whether the peer has retired this locally issued ID. Packets sent to
+        /// it must be dropped.
         pub fn isRetiredLocalCid(self: *const Self, dcid: []const u8) bool {
             return (self.local_cid_retired and std.mem.eql(u8, &self.local_cid.bytes, dcid)) or
                 (self.alt_local_cid_retired and std.mem.eql(u8, &self.alt_local_cid.bytes, dcid));
