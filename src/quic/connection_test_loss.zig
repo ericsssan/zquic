@@ -389,11 +389,14 @@ test "loss: a reset that the send queue had no room for is sent later" {
     const c = &r.conn;
     try c.streamSend(0, "data", false);
     while (c.sq_tail - c.sq_head < conn_mod.SEND_QUEUE_DEPTH) try c.queuePing();
-    try r.deliver(0, &.{.{ .stop_sending = .{ .stream_id = 0, .error_code = 9 } }}, io);
+    // Repeated frames still leave one reset to send.
+    for (0..300) |pn| try r.deliver(@intCast(pn), &.{.{ .stop_sending = .{ .stream_id = 0, .error_code = 9 } }}, io);
     try testing.expect(c.streams.get(0).?.pending_reset != null);
+    try testing.expectEqual(@as(u8, 1), c.pending_reset_count);
     c.sq_head = c.sq_tail;
     c.tick(1_000_000_001);
     try testing.expect(c.streams.get(0).?.pending_reset == null);
+    try testing.expectEqual(@as(u8, 0), c.pending_reset_count);
 }
 
 test "flow control: a repeated RESET_STREAM is charged once" {

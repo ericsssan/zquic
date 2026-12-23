@@ -1948,8 +1948,8 @@ pub fn Connection(comptime max_streams: usize) type {
         /// Reset a stream and queue a RESET_STREAM frame.
         pub fn resetStream(self: *Self, stream_id: u62, error_code: u62) !void {
             const st = self.streams.get(stream_id) orelse return error.StreamNotFound;
+            if (st.pending_reset == null) self.pending_reset_count +|= 1;
             st.initiateReset(error_code);
-            self.pending_reset_count += 1;
             try self.flushPendingResets();
         }
 
@@ -2847,8 +2847,8 @@ pub fn Connection(comptime max_streams: usize) type {
                     },
                     .stop_sending => |ss| {
                         if (self.streams.get(ss.stream_id)) |st| {
+                            if (st.pending_reset == null) self.pending_reset_count +|= 1;
                             st.onStopSendingReceived(ss.error_code);
-                            self.pending_reset_count += 1;
                         }
                         self.events.push(.{ .stop_sending = .{
                             .stream_id = ss.stream_id,
@@ -5241,9 +5241,10 @@ pub fn Connection(comptime max_streams: usize) type {
                 if (st.pending_reset) |pr| {
                     try self.queueResetStream(st.id, pr.error_code, pr.final_size);
                     st.pending_reset = null;
-                    if (self.pending_reset_count > 0) self.pending_reset_count -= 1;
                 }
             }
+            // Every stream was visited, also when one with a pending reset was closed.
+            self.pending_reset_count = 0;
         }
 
         /// Echo a PATH_RESPONSE with the same 8-byte data from a PATH_CHALLENGE.
