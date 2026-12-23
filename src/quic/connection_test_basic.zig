@@ -663,7 +663,7 @@ test "close: closing state discards incoming packets (returns early)" {
     try testing.expectEqual(ConnState.closing, conn.hot.state);
 }
 
-test "close: receive refreshes idle_deadline on active connection" {
+test "close: a malformed datagram does not refresh idle_deadline" {
     const testing = std.testing;
     const io = std.testing.io;
     var conn = try Connection(16).accept(.{}, io);
@@ -675,8 +675,7 @@ test "close: receive refreshes idle_deadline on active connection" {
     const src: SocketAddr = .{ .v4 = .{ .addr = .{ 127, 0, 0, 1 }, .port = 9000 } };
     conn.receive(&dummy, src, 1_000_000_000, 0, io) catch {};
 
-    // idle_deadline should be refreshed beyond 500.
-    try testing.expect(conn.idle_deadline_ns.? > 500);
+    try testing.expectEqual(@as(?i64, 500), conn.idle_deadline_ns);
 }
 
 test "initial_packet: RFC9000§9 - drop Initial packets in established state" {

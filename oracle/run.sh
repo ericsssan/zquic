@@ -657,13 +657,13 @@ connectionmigration_case() { # <impl> <handshake_port> <migrate_port>
   ok "connectionmigration [zquic-server → $impl preferred_addr 127.0.0.1:$mport]"
 }
 
-# rebindport_case: simulate a NAT rebind (RFC 9000 §9.3.1). The capturing proxy
+# rebindport_case: simulate a NAT rebind (RFC 9000 §9.4). The capturing proxy
 # forwards the transfer, then swaps its OWN server-facing source port mid-stream
 # (-rebind-after N, counted in client 1-RTT datagrams). The zquic server then sees
 # the same connection ID arrive from a new source port and must detect the change
-# (RFC 9000 §9.3.1), send a PATH_CHALLENGE, and keep delivering — so the download
-# completes AND the server logs [CM] nat_rebind. (Per §9.3.1 a port-only change need
-# not gate delivery on validation, so onNatRebind keeps path_validated=true.) The ref
+# (RFC 9000 §9.4), send a PATH_CHALLENGE, and keep delivering — so the download
+# completes AND the server logs [CM] nat_rebind. (Per §9.4 a port-only change need
+# not gate delivery on validation, so updatePeerAddr keeps path_validated=true.) The ref
 # client is oblivious (the rebind is on the proxy↔server
 # leg), so any impl works. Server direction only — the zquic client does not yet
 # rebind its own source port. Wire proof is twofold: the proxy must actually have

@@ -9,12 +9,19 @@
 //!
 //!   var conn = try quic.Connection(64).accept(config, io);
 //!   // On datagram receipt:
-//!   try conn.receive(udp_payload, src_addr, now_ns, io);
+//!   try conn.receive(udp_payload, src_addr, now_ns, ecn_bits, io);
 //!   // Drain outgoing datagrams:
-//!   while (conn.send(&out_buf, now_ns)) |n| { socket.send(out_buf[0..n]); }
+//!   while (true) {
+//!       const n = conn.send(&out_buf, now_ns);
+//!       if (n == 0) break;
+//!       socket.sendTo(conn.sendAddr(), out_buf[0..n]);
+//!   }
 //!   // Timer:
 //!   if (conn.nextTimeout()) |deadline_ns| { ... }
 //!   conn.tick(now_ns);
+//!
+//! A client (`connect`) sends to the server address until the `connected` event, then
+//! to `sendAddr()`. A test in tools/server.zig compiles this example.
 
 pub const varint = @import("quic/varint.zig");
 pub const pool = @import("quic/pool.zig");

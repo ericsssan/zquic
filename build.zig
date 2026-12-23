@@ -184,6 +184,7 @@ pub fn build(b: *std.Build) void {
         "src/quic/connection_test_handshakecorruption.zig",
         "src/quic/fuzz.zig",
         "src/quic/connection_test_resumption.zig",
+        "src/quic/connection_test_path.zig",
         "src/quic/connection_test_tpauth.zig",
         "src/quic/connection_test_certverify.zig",
         "src/quic/cert_verify.zig",

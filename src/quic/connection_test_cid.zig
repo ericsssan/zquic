@@ -87,7 +87,9 @@ const Pair = struct {
             ncid.cid[0..cid_mod.len].* = p.client.alt_local_cid.bytes;
             p.client.alt_local_cid_issued = true;
         }
-        const pos = frame.encodeFrame(&p.client.pkt_scratch, .{ .new_connection_id = ncid });
+        var pos = frame.encodeFrame(&p.client.pkt_scratch, .{ .new_connection_id = ncid });
+        // NEW_CONNECTION_ID is a probing frame; PING makes the server follow a move.
+        if (!src.eql(CLIENT_ADDR)) pos += frame.encodeFrame(p.client.pkt_scratch[pos..], .ping);
         _ = try p.client.sendShortHeaderPacket(pos, null, true);
         try p.clientToServer(src, io);
         try testing.expect(!p.server.isClosed());
