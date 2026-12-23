@@ -1221,7 +1221,7 @@ test "connection: stateless reset closes connection when token matches" {
 
     // Install a known reset token in the peer CID table.
     const token = @as([16]u8, @splat(0xde));
-    conn.peer_cid_table[0] = .{ .cid = .{}, .seq = 0, .reset_token = token, .valid = true };
+    conn.peer_cid_table[0] = .{ .cid = .{}, .seq = 0, .reset_token = token, .valid = true, .used = true };
 
     // Build a minimal fake "packet" of ≥21 bytes whose last 16 bytes are the token.
     var fake_pkt: [32]u8 = undefined;
@@ -1248,7 +1248,7 @@ test "connection: stateless reset detected when its packet number decodes as a d
     conn.hot.rx_pn_valid[2] = true;
     conn.rx_pn_bitmap[2] = std.math.maxInt(u64);
     const token = @as([16]u8, @splat(0x5e));
-    conn.peer_cid_table[0] = .{ .cid = .{}, .seq = 0, .reset_token = token, .valid = true };
+    conn.peer_cid_table[0] = .{ .cid = .{}, .seq = 0, .reset_token = token, .valid = true, .used = true };
 
     // Find random-looking reset bytes whose decoded packet number is a duplicate.
     const cid_len = @import("connection_id.zig").len;
@@ -1282,7 +1282,7 @@ test "connection: stateless reset ignores short packet" {
     const io = std.testing.io;
     var conn = try Connection(16).accept(.{}, io);
     const token = @as([16]u8, @splat(0xab));
-    conn.peer_cid_table[0] = .{ .cid = .{}, .seq = 0, .reset_token = token, .valid = true };
+    conn.peer_cid_table[0] = .{ .cid = .{}, .seq = 0, .reset_token = token, .valid = true, .used = true };
 
     var short_pkt: [20]u8 = undefined;
     @memset(&short_pkt, 0);
@@ -1296,7 +1296,7 @@ test "connection: stateless reset ignores non-matching token" {
     const io = std.testing.io;
     var conn = try Connection(16).accept(.{}, io);
     const token = @as([16]u8, @splat(0xcd));
-    conn.peer_cid_table[0] = .{ .cid = .{}, .seq = 0, .reset_token = token, .valid = true };
+    conn.peer_cid_table[0] = .{ .cid = .{}, .seq = 0, .reset_token = token, .valid = true, .used = true };
 
     var pkt: [32]u8 = undefined;
     @memset(&pkt, 0x00); // last 16 bytes are 0x00, not 0xcd
@@ -1726,9 +1726,11 @@ test "CID lifecycle: rotation removes reset token and retires late arrivals" {
     defer conn.deinit();
     try receiveCidFrame(&conn, cidFrame(0, 0, 1));
     try receiveCidFrame(&conn, cidFrame(1, 0, 2));
+    conn.peer_cid_table[0].used = true;
     try testing.expect(conn.checkStatelessReset(&@as([32]u8, @splat(1))));
 
     try receiveCidFrame(&conn, cidFrame(10, 6, 3));
+    conn.peer_cid_table[0].used = true;
     try testing.expectEqual(@as(u62, 6), conn.peer_cid_retire_prior);
     try testing.expectEqualSlices(u8, &@as([12]u8, @splat(3)), conn.peer_scid[0..conn.peer_scid_len]);
     try testing.expect(!conn.checkStatelessReset(&@as([32]u8, @splat(1))));

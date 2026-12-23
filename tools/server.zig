@@ -184,6 +184,14 @@ fn findConnByDcid(slots: *const [MAX_CONNS]?*ConnSlot, dcid: [CID_LEN]u8, allow_
     return null;
 }
 
+fn isRetiredDcid(slots: *const [MAX_CONNS]?*ConnSlot, dcid: [CID_LEN]u8) bool {
+    for (slots.*) |slot_opt| {
+        const slot = slot_opt orelse continue;
+        if (slot.conn.isRetiredLocalCid(&dcid)) return true;
+    }
+    return false;
+}
+
 /// Allocate and initialize a new connection slot.
 fn allocateSlot(slots: *[MAX_CONNS]?*ConnSlot, config: quic.Config, io: std.Io) !*ConnSlot {
     for (slots) |*s_opt| {
@@ -678,7 +686,7 @@ fn processPacket(
         // HMAC-SHA256(reset_key, dcid)[:16] — reproducible across restarts.
         if (data.len > 0 and data[0] & 0x80 == 0 and config.reset_key != null) {
             if (dcid) |d| {
-                if (d.len > 0) {
+                if (!isRetiredDcid(conn_slots, d)) {
                     const key = config.reset_key.?;
                     var hmac_out: [std.crypto.auth.hmac.sha2.HmacSha256.mac_length]u8 = undefined;
                     std.crypto.auth.hmac.sha2.HmacSha256.create(&hmac_out, &d, &key);
@@ -1577,6 +1585,8 @@ test "server: retired CID no longer maps to the connection slot" {
     try std.testing.expectEqual(slot, findConnByDcid(&slots, primary, false).?);
     try std.testing.expect(findConnByDcid(&slots, alternate, false) == null);
     try std.testing.expect(findConnByDcid(&slots, alternate, true) == null);
+    try std.testing.expect(isRetiredDcid(&slots, alternate));
+    try std.testing.expect(!isRetiredDcid(&slots, primary));
 }
 
 test "server: ipToSocketAddr maps IPv4 address to v4 socket addr" {

@@ -515,7 +515,11 @@ Retry, Version Negotiation, session resumption and 0-RTT, probe timeout (PTO) an
 loss detection, connection ID updates and retirement, and handshake confirmation.
 The initial peer ID is sequence 0 and the preferred-address ID, when present,
 is sequence 1. We accept two active peer IDs and track up to four outstanding
-retirements. Local issuance uses a fixed set of IDs. A valid retirement must
+retirements; exceeding either limit closes the connection with
+`CONNECTION_ID_LIMIT_ERROR` (0x09). The history of retired peer IDs, used for
+duplicate checks, is limited to the last 16. Packets still queued for a retired
+peer ID are rebuilt for the current one before they are sent.
+Local issuance uses a fixed set of IDs. A valid retirement must
 arrive on another active local ID, so the last local ID stays available and
 no replacement is generated.
 The server can advertise a preferred address and validate migration to it.
