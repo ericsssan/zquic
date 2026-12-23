@@ -174,15 +174,22 @@ fn extractDcid(data: []const u8) ?[CID_LEN]u8 {
 /// Also checks first_initial_dcid so that retransmitted client Initials
 /// (which use the original random DCID, not the server's SCID) are routed
 /// to the existing connection instead of creating a duplicate.
-fn findConnByDcid(slots: *const [MAX_CONNS]?*ConnSlot, dcid: [CID_LEN]u8) ?*ConnSlot {
+fn findConnByDcid(slots: *const [MAX_CONNS]?*ConnSlot, dcid: [CID_LEN]u8, allow_initial_alias: bool) ?*ConnSlot {
     for (slots.*) |slot_opt| {
         const slot = slot_opt orelse continue;
-        if (std.mem.eql(u8, &slot.conn.local_cid.bytes, &dcid)) return slot;
-        if (std.mem.eql(u8, &slot.conn.alt_local_cid.bytes, &dcid)) return slot;
-        if (slot.conn.first_initial_dcid_len == CID_LEN and
+        if (slot.conn.acceptsLocalCid(&dcid)) return slot;
+        if (allow_initial_alias and !slot.conn.isRetiredLocalCid(&dcid) and slot.conn.first_initial_dcid_len == CID_LEN and
             std.mem.eql(u8, slot.conn.first_initial_dcid[0..CID_LEN], &dcid)) return slot;
     }
     return null;
+}
+
+fn isRetiredDcid(slots: *const [MAX_CONNS]?*ConnSlot, dcid: [CID_LEN]u8) bool {
+    for (slots.*) |slot_opt| {
+        const slot = slot_opt orelse continue;
+        if (slot.conn.isRetiredLocalCid(&dcid)) return true;
+    }
+    return false;
 }
 
 /// Allocate and initialize a new connection slot.
@@ -648,7 +655,12 @@ fn processPacket(
 ) void {
     // Extract DCID from the packet to find the right connection.
     const dcid = extractDcid(data);
-    var slot: ?*ConnSlot = if (dcid) |d| findConnByDcid(conn_slots, d) else null;
+    const long_type = if (data.len >= 5 and quic.packet.isLongHeader(data[0]))
+        quic.packet.longHeaderType(data[0], std.mem.readInt(u32, data[1..5], .big))
+    else
+        null;
+    const allow_initial_alias = long_type == .initial or long_type == .zero_rtt;
+    var slot: ?*ConnSlot = if (dcid) |d| findConnByDcid(conn_slots, d, allow_initial_alias) else null;
 
     // If no connection found and this is a long header (new Initial), allocate a new slot.
     if (slot == null and data.len > 0 and quic.packet.isLongHeader(data[0])) {
@@ -674,7 +686,7 @@ fn processPacket(
         // HMAC-SHA256(reset_key, dcid)[:16] — reproducible across restarts.
         if (data.len > 0 and data[0] & 0x80 == 0 and config.reset_key != null) {
             if (dcid) |d| {
-                if (d.len > 0) {
+                if (!isRetiredDcid(conn_slots, d)) {
                     const key = config.reset_key.?;
                     var hmac_out: [std.crypto.auth.hmac.sha2.HmacSha256.mac_length]u8 = undefined;
                     std.crypto.auth.hmac.sha2.HmacSha256.create(&hmac_out, &d, &key);
@@ -1551,6 +1563,31 @@ fn socketAddrToIp(addr: quic.SocketAddr) net.IpAddress {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+test "server: retired CID no longer maps to the connection slot" {
+    var slots: [MAX_CONNS]?*ConnSlot = @splat(null);
+    const slot = try allocateSlot(&slots, .{}, std.testing.io);
+    defer {
+        slot.conn.deinit();
+        page_allocator.destroy(slot);
+    }
+    slot.conn.alt_local_cid_issued = true;
+    const primary = slot.conn.local_cid.bytes;
+    const alternate = slot.conn.alt_local_cid.bytes;
+    try std.testing.expectEqual(slot, findConnByDcid(&slots, alternate, false).?);
+    // Even an Initial DCID alias must not bring a retired local ID back.
+    slot.conn.first_initial_dcid_len = CID_LEN;
+    @memcpy(slot.conn.first_initial_dcid[0..CID_LEN], &alternate);
+    var data: [16]u8 = undefined;
+    const frame = @import("zquic").frame;
+    const n = frame.encodeFrame(&data, .{ .retire_connection_id = 1 });
+    try slot.conn.processFrames(data[0..n], 2, null);
+    try std.testing.expectEqual(slot, findConnByDcid(&slots, primary, false).?);
+    try std.testing.expect(findConnByDcid(&slots, alternate, false) == null);
+    try std.testing.expect(findConnByDcid(&slots, alternate, true) == null);
+    try std.testing.expect(isRetiredDcid(&slots, alternate));
+    try std.testing.expect(!isRetiredDcid(&slots, primary));
+}
 
 test "server: ipToSocketAddr maps IPv4 address to v4 socket addr" {
     const ip4 = net.IpAddress{ .ip4 = .{ .bytes = .{ 193, 167, 100, 100 }, .port = 443 } };

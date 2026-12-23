@@ -203,6 +203,40 @@ test "tpauth: client CID checks — every mismatch and absence is TRANSPORT_PARA
     }
 }
 
+test "tpauth: reject a preferred_address connection ID that is empty or repeats the initial ID" {
+    const io = std.testing.io;
+    const Case = struct { initial_len: u8, cid: u8, cid_len: u8, ok: bool };
+    const cases = [_]Case{
+        .{ .initial_len = 8, .cid = 0xC3, .cid_len = 8, .ok = true },
+        .{ .initial_len = 8, .cid = 0xA1, .cid_len = 9, .ok = true },
+        .{ .initial_len = 8, .cid = 0xA1, .cid_len = 8, .ok = false },
+        .{ .initial_len = 8, .cid = 0xC3, .cid_len = 0, .ok = false },
+        .{ .initial_len = 0, .cid = 0xC3, .cid_len = 8, .ok = false },
+    };
+    for (cases) |case| {
+        var c = try clientWithHandshakeCids(io, false);
+        defer c.deinit();
+        c.peer_initial_scid_len = @intCast(case.initial_len);
+        var p = honestServerParams(&c);
+        p.initial_source_connection_id_len = @intCast(case.initial_len);
+        p.preferred_address = .{
+            .ipv4_addr = .{ 10, 0, 0, 1 },
+            .ipv4_port = 4433,
+            .ipv6_addr = @splat(0),
+            .ipv6_port = 0,
+            .cid = @splat(case.cid),
+            .cid_len = @intCast(case.cid_len),
+            .reset_token = @splat(5),
+        };
+        c.tls_state.client.peer_transport_params = p;
+        if (case.ok) {
+            try c.validatePeerTransportParams();
+        } else {
+            try testing.expectError(error.TransportParameterError, c.validatePeerTransportParams());
+        }
+    }
+}
+
 test "tpauth: handshake error codes — TP errors are 0x08, missing extension is 0x16d" {
     const C = Connection(16);
     try testing.expectEqual(@as(u62, 0x08), C.handshakeErrorCode(error.TransportParameterError));

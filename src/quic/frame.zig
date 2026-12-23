@@ -386,8 +386,8 @@ pub fn parseFrame(buf: []const u8) !ParseResult {
             if (pos >= buf.len) return error.InvalidFrame;
             const cid_len = buf[pos];
             pos += 1;
-            // RFC 9000 §10.3.2: CID length must be 0–20 bytes.
-            if (cid_len > 20) return error.InvalidFrame;
+            // RFC 9000 §19.15: CID length in this frame must be 1–20 bytes.
+            if (cid_len == 0 or cid_len > 20) return error.InvalidFrame;
             if (pos + cid_len + 16 > buf.len) return error.BufferTooShort;
             var f = NewConnectionIdFrame{
                 .sequence_number = seq.value,

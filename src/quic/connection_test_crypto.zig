@@ -1626,63 +1626,30 @@ test "security: NEW_CONNECTION_ID out-of-order frames accepted (RFC 9000 §19.15
     try testing.expectEqual(@as(u62, 9), conn.peer_cid_table[1].seq);
 }
 
-test "security: NEW_CONNECTION_ID sequence bounded to prevent DoS" {
+test "connection: large CID sequence gaps do not create retirement work" {
     const testing = std.testing;
-    const io = std.testing.io;
-    var conn = try Connection(16).accept(.{}, io);
+    var conn = try Connection(16).accept(.{}, testing.io);
+    defer conn.deinit();
 
-    // Store first CID with seq=100
+    const last = std.math.maxInt(u62);
     conn.processNewConnectionId(.{
-        .sequence_number = 100,
+        .sequence_number = 0,
         .retire_prior_to = 0,
         .cid_len = 8,
-        .cid = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
-        .stateless_reset_token = @as([16]u8, @splat(0)),
+        .cid = @splat(1),
+        .stateless_reset_token = @splat(1),
     });
-
-    // Try to store CID with seq > 100 + 1000 (should be rejected)
     conn.processNewConnectionId(.{
-        .sequence_number = 1101, // > 100 + 1000
-        .retire_prior_to = 0,
+        .sequence_number = last,
+        .retire_prior_to = last,
         .cid_len = 8,
-        .cid = [_]u8{ 2, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
-        .stateless_reset_token = @as([16]u8, @splat(0)),
+        .cid = @splat(2),
+        .stateless_reset_token = @splat(2),
     });
 
-    // Only the first CID should be stored
-    try testing.expectEqual(true, conn.peer_cid_table[0].valid);
-    try testing.expectEqual(@as(u62, 100), conn.peer_cid_table[0].seq);
-    try testing.expectEqual(false, conn.peer_cid_table[1].valid);
-}
-
-test "security: NEW_CONNECTION_ID sequence within bounds is accepted" {
-    const testing = std.testing;
-    const io = std.testing.io;
-    var conn = try Connection(16).accept(.{}, io);
-
-    // Store first CID with seq=100
-    conn.processNewConnectionId(.{
-        .sequence_number = 100,
-        .retire_prior_to = 0,
-        .cid_len = 8,
-        .cid = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
-        .stateless_reset_token = @as([16]u8, @splat(0)),
-    });
-
-    // Store CID with seq=1100 (= 100 + 1000, at boundary, should be accepted)
-    conn.processNewConnectionId(.{
-        .sequence_number = 1100,
-        .retire_prior_to = 0,
-        .cid_len = 8,
-        .cid = [_]u8{ 2, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
-        .stateless_reset_token = @as([16]u8, @splat(0)),
-    });
-
-    // Both CIDs should be stored
-    try testing.expectEqual(true, conn.peer_cid_table[0].valid);
-    try testing.expectEqual(@as(u62, 100), conn.peer_cid_table[0].seq);
-    try testing.expectEqual(true, conn.peer_cid_table[1].valid);
-    try testing.expectEqual(@as(u62, 1100), conn.peer_cid_table[1].seq);
+    try testing.expectEqual(last, conn.peer_cid_table[0].seq);
+    try testing.expectEqual(@as(u62, 0), conn.cid_retirements[0].?.seq);
+    try testing.expect(conn.cid_retirements[1] == null);
 }
 
 // ============================================================================
@@ -2006,20 +1973,6 @@ test "connection: MAX_STREAMS_UNI value never decreases" {
     const n = frame.encodeFrame(&buf, .{ .max_streams_uni = 50 });
     conn.processFrames(buf[0..n], 2, null) catch {};
     try testing.expectEqual(@as(u62, 75), conn.peer_max_streams_uni);
-}
-
-// RFC 9000 §19.16: RETIRE_CONNECTION_ID — silently consumed (single-CID server).
-
-test "connection: RETIRE_CONNECTION_ID silently consumed in 1-RTT epoch" {
-    const testing = std.testing;
-    const io = std.testing.io;
-    var conn = try Connection(16).accept(.{}, io);
-    var buf: [8]u8 = undefined;
-    const n = frame.encodeFrame(&buf, .{ .retire_connection_id = 0 });
-    // Must not return an error.
-    try conn.processFrames(buf[0..n], 2, null);
-    // No events pushed.
-    try testing.expect(conn.events.isEmpty());
 }
 
 test "security: RETIRE_CONNECTION_ID in Initial epoch returns ProtocolViolation" {
