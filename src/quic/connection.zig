@@ -415,6 +415,9 @@ pub fn Connection(comptime max_streams: usize) type {
         /// receive, but NOT on subsequent sends until the next receive.
         idle_sent_ae: bool = false,
         pto_deadline_ns: ?i64,
+        /// The PTO fired before address validation and was set again from the backoff.
+        /// The next datagram may lift the anti-amplification limit, so it runs then.
+        pto_held: bool = false,
         /// Deadline for transitioning out of closing/draining state.
         drain_deadline_ns: ?i64,
         /// RFC 9002 §6.1.2 time-threshold loss detection alarm.
@@ -1206,6 +1209,11 @@ pub fn Connection(comptime max_streams: usize) type {
 
             if (self.isClosed()) return;
 
+            if (self.pto_held) {
+                self.pto_held = false;
+                if (self.pto_deadline_ns) |d| self.pto_deadline_ns = @min(d, now_ns);
+            }
+
             // Flush deferred ACKs — at most one encrypted ACK per packet-number space
             // per datagram (RFC 9000 §13.2.1).
             //
@@ -1310,6 +1318,7 @@ pub fn Connection(comptime max_streams: usize) type {
             if (meta.ack_eliciting) {
                 self.bytes_queued -|= meta.size;
                 self.pto_deadline_ns = self.loss.ptoDeadline(self.cached_max_ack_delay_ns);
+                self.pto_held = false;
             }
             self.sq_head += 1;
             if (meta.rest) |rest| self.queueUnbuilt(rest);
@@ -1433,7 +1442,9 @@ pub fn Connection(comptime max_streams: usize) type {
         /// Returns the nanosecond deadline when `tick()` must be called,
         /// or null if no timer is active.  Includes the pacing deadline when
         /// the send queue is non-empty so the event loop wakes to drain it.
+        /// A closed connection needs no more timers.
         pub fn nextTimeout(self: *const Self) ?i64 {
+            if (self.hot.state == .closed) return null;
             const idle = self.idle_deadline_ns orelse std.math.maxInt(i64);
             const pto = self.pto_deadline_ns orelse std.math.maxInt(i64);
             const drain = self.drain_deadline_ns orelse std.math.maxInt(i64);
@@ -1621,10 +1632,10 @@ pub fn Connection(comptime max_streams: usize) type {
                                 if (!self.streamRetxPending()) {
                                     if (!self.probeUnackedStreamData()) {
                                         // No in-flight stream packet to probe. Before falling to
-                                        // idle PINGs, re-drive a stalled tail whose sent-table entry
-                                        // was evicted — PINGs only elicit ACKs, they never deliver
-                                        // the missing bytes, so the idle-PING cap must NOT apply
-                                        // while a stream still has unacked data.
+                                        // idle PINGs, send unacknowledged data or a lone FIN again:
+                                        // PINGs only elicit ACKs, they never deliver the missing
+                                        // bytes, so the idle-PING cap must NOT apply while a stream
+                                        // still has unacked data.
                                         if (!self.probeStalledStreamTail()) {
                                             // Truly idle (no unacked stream data): PING, capped.
                                             // Without this guard, PTO sends infinite PINGs after all
@@ -1686,6 +1697,15 @@ pub fn Connection(comptime max_streams: usize) type {
                             }
                         }
                     }
+                }
+            }
+
+            // The PTO above may have sent nothing, or only a packet that does not arm
+            // it. Set the next one from now, so nextTimeout() is not in the past.
+            if (self.pto_deadline_ns) |d| {
+                if (d <= now_ns and !self.isClosed()) {
+                    self.pto_deadline_ns = self.nextPtoFromNow();
+                    self.pto_held = !self.path_validated;
                 }
             }
 
@@ -2661,6 +2681,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 error.FlowControlViolation => 0x03,
                 error.StreamLimitError => 0x04,
                 error.StreamStateError => 0x05,
+                error.FinalSizeError => 0x06,
                 error.FrameEncodingError => 0x07,
                 error.ConnectionIdLimitError => 0x09,
                 error.OutOfMemory => 0x01,
@@ -2833,12 +2854,15 @@ pub fn Connection(comptime max_streams: usize) type {
                             // processStreamFrame via highest_recv_offset; only charge the delta
                             // from the highest offset we've seen to the stream's final_size.
                             const prev_hwm = st.highest_recv_offset;
-                            st.onResetReceived(rs.error_code, rs.final_size) catch {};
+                            const cut_short = st.cut_short;
+                            try st.onResetReceived(rs.error_code, rs.final_size);
                             const final: u64 = rs.final_size;
                             if (final > prev_hwm) {
-                                self.conn_flow.onReceived(final - prev_hwm);
+                                if (!self.conn_flow.canReceive(final - prev_hwm)) return error.FlowControlViolation;
+                                self.chargeReceived(final - prev_hwm);
                                 st.highest_recv_offset = final; // charge a repeated frame once
                             }
+                            if (cut_short) self.closeIfDone(st);
                         }
                         self.events.push(.{ .stream_reset = .{
                             .stream_id = rs.stream_id,
@@ -3392,7 +3416,8 @@ pub fn Connection(comptime max_streams: usize) type {
             // the stream's highest received offset (retransmissions cost nothing).
             const new_end = std.math.add(u64, f.offset, f.data.len) catch return error.OffsetOverflow;
             const existing_st = self.streams.get(f.stream_id);
-            // A closed stream was received completely; this is a repeated frame.
+            // A closed stream was received completely or was reset by the peer; its
+            // late frames are ignored.
             if (existing_st == null and self.streams.wasClosed(f.stream_id)) return;
             const old_hwm: u64 = if (existing_st) |est| est.highest_recv_offset else 0;
             const fc_delta: u64 = if (new_end > old_hwm) new_end - old_hwm else 0;
@@ -3420,7 +3445,7 @@ pub fn Connection(comptime max_streams: usize) type {
             if (!f.fin and self.inline_borrow_stream == null and st.canBorrow(f.offset, new_end)) {
                 // Fast path: borrow the slice, skip receiveData entirely.
                 // The data lives in the caller's recv buffer until next receive().
-                self.conn_flow.onReceived(fc_delta);
+                self.chargeReceived(fc_delta);
                 if (new_end > old_hwm) st.highest_recv_offset = new_end;
                 st.recv_offset += f.data.len;
                 st.inline_recv = f.data;
@@ -3439,16 +3464,23 @@ pub fn Connection(comptime max_streams: usize) type {
                         if (ibs == f.stream_id) self.inline_borrow_stream = null;
                     }
                 }
+                const cut_short = st.cut_short;
                 try st.receiveData(f.offset, f.data, f.fin);
-                self.conn_flow.onReceived(fc_delta);
+                self.chargeReceived(fc_delta);
                 if (new_end > old_hwm) st.highest_recv_offset = new_end;
+                if (cut_short) self.closeIfDone(st);
             }
-            // Grow connection receive window when 75% consumed (RFC 9000 §4.2).
+            self.events.push(.{ .stream_data = .{ .stream_id = f.stream_id } });
+        }
+
+        /// Charge `bytes` to the connection receive window, and grow it when 75% is
+        /// consumed (RFC 9000 §4.2).
+        fn chargeReceived(self: *Self, bytes: u64) void {
+            self.conn_flow.onReceived(bytes);
             if (self.conn_flow.shouldSendMaxData()) {
                 self.conn_flow.recv_max = self.conn_flow.nextMaxData();
                 self.pending_max_data = true;
             }
-            self.events.push(.{ .stream_data = .{ .stream_id = f.stream_id } });
         }
 
         pub fn processAck(self: *Self, ack: frame.AckFrame, epoch: u8) !void {
@@ -3627,29 +3659,33 @@ pub fn Connection(comptime max_streams: usize) type {
                                 st.onAcked(s.offset, s.len);
                                 if (st.lost != null) self.stream_lost_pending = true;
                                 if (s.fin) st.fin_acked = true;
-                                // Close the stream slot only when BOTH the FIN and all data
-                                // bytes have been acknowledged. Closing on FIN ACK alone is
-                                // premature when a data packet was lost: the FIN can be ACK'd
-                                // before loss detection fires for the earlier data packet.
-                                // If we free the slot then, streams.get() returns null in
-                                // processLostFrames and the lost data is never retransmitted.
-                                if (st.fin_acked and st.state == .closed and st.send_acked >= st.send_offset) {
-                                    self.streams.close(s.stream_id);
-                                    // Increment local stream limit as slots become available (RFC 9000 §4.6)
-                                    const is_bidi = (s.stream_id & 2) == 0;
-                                    if (is_bidi) {
-                                        self.local_max_streams_bidi +|= 1;
-                                        self.pending_max_streams_bidi = self.local_max_streams_bidi;
-                                    } else {
-                                        self.local_max_streams_uni +|= 1;
-                                        self.pending_max_streams_uni = self.local_max_streams_uni;
-                                    }
-                                }
+                                self.closeIfDone(st);
                             }
                         },
                         else => {},
                     }
                 }
+            }
+        }
+
+        /// Close the stream slot once the peer has nothing more to send and BOTH our
+        /// FIN and all data bytes are acknowledged. Closing on FIN ACK alone is
+        /// premature when a data packet was lost: the FIN can be ACK'd before loss
+        /// detection fires for the earlier data packet. If we free the slot then,
+        /// streams.get() returns null in processLostFrames and the lost data is never
+        /// retransmitted.
+        fn closeIfDone(self: *Self, st: *stream_mod.Stream) void {
+            if (st.state != .closed or st.cut_short) return;
+            if (!st.fin_acked or st.send_acked < st.send_offset) return;
+            const id = st.id;
+            self.streams.close(id);
+            // Increment local stream limit as slots become available (RFC 9000 §4.6)
+            if (id & 2 == 0) {
+                self.local_max_streams_bidi +|= 1;
+                self.pending_max_streams_bidi = self.local_max_streams_bidi;
+            } else {
+                self.local_max_streams_uni +|= 1;
+                self.pending_max_streams_uni = self.local_max_streams_uni;
             }
         }
 
@@ -3846,7 +3882,10 @@ pub fn Connection(comptime max_streams: usize) type {
         fn resendRange(self: *Self, st: *stream_mod.Stream, range: stream_mod.ByteRange, fin: bool, cwnd_limited: bool) ?stream_mod.ByteRange {
             var buf: [MAX_SEND_PACKET_SIZE]u8 = undefined;
             const budget = MAX_SEND_PACKET_SIZE - (1 + @as(usize, self.peer_scid_len) + 4 + 16);
-            const max_data = @min(buf.len, @max(st.max_frame_len, MIN_RETX_DATA));
+            // Whole multiples of the longest frame, so that a range is cut where the
+            // frames were and no short remainder is left over.
+            const whole: usize = @max(st.max_frame_len, 1);
+            const max_data = @min(buf.len, @max(whole, MIN_RETX_DATA / whole * whole));
             const wants_fin = fin and !st.fin_acked;
             var rest = range;
             while (true) {
@@ -3919,16 +3958,12 @@ pub fn Connection(comptime max_streams: usize) type {
             return false;
         }
 
-        /// PTO fallback: re-drive the oldest unacked byte of any stream that still
-        /// has data (or a FIN) the peer has not acknowledged, retransmitting from
-        /// send_acked directly. probeUnackedStreamData scans the bounded sent table,
-        /// so it returns false when the packet holding the missing tail was evicted
-        /// (a 1 MB transfer overruns MAX_SENT). Without this, such a stall falls to
-        /// the capped idle-PING path, which only elicits ACKs and never delivers the
-        /// missing bytes — the seeded-loss truncation. Returns true if a probe was
-        /// sent. Bounded: once retransmitted the bytes re-enter the sent table, and
-        /// when fully acked (send_acked == send_offset) this returns false, so no
-        /// PING-flood loop on a completed transfer.
+        /// PTO fallback: send the start of the first hole of any stream that still has
+        /// data, or only a FIN, that the peer has not acknowledged. It is used when no
+        /// packet in flight carries such data, for example after the packets of an old
+        /// path stopped counting as in flight. Data whose sent-table entry was reused
+        /// is recovered in recoverEvicted. Returns true if a probe was queued; once
+        /// everything is acknowledged it returns false.
         pub fn probeStalledStreamTail(self: *Self) bool {
             var it = self.streams.iter();
             while (it.next()) |st| {
@@ -4126,9 +4161,9 @@ pub fn Connection(comptime max_streams: usize) type {
 
             var fpos: usize = 0;
             // Build ACK ranges from the received-packet bitmap so that the peer can
-            // precisely identify which packets we have (and have not) received.  This
-            // is required by RFC 9000 §13.2: an endpoint MUST send ACK frames that
-            // cover all ack-eliciting packets it has received.
+            // precisely identify which packets we have (and have not) received
+            // (RFC 9000 §13.2). Packets whose STREAM or CRYPTO data was not recorded
+            // are left out, so the peer sends that data again.
             var ack_ranges: [32]frame.AckRange = undefined;
             const ack_range_count = buildAckRangesFromBitmap(recorded >> skip, &ack_ranges);
 

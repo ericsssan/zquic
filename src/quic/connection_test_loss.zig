@@ -31,6 +31,10 @@ const Pair = struct {
     ends: [2]Conn,
     /// flows[i][s]: data that ends[i] sends on stream 4 * s.
     flows: [2][STREAMS]Flow = @splat(@splat(.{})),
+    /// Source address of the client's packets, as the server sees it.
+    client_addr: SocketAddr = CLIENT_ADDR,
+    /// Steps in a row that neither moved the clock nor delivered a packet.
+    idle_steps: usize = 0,
 
     fn create(io: std.Io, seed: u64) !*Pair {
         const p = try testing.allocator.create(Pair);
@@ -83,21 +87,7 @@ const Pair = struct {
         p.sim.drainEndpointSend(&p.ends[1], .s2c);
     }
 
-    /// Advance to the next event. The caller has flushed both ends.
-    fn step(p: *Pair, io: std.Io) !void {
-        var next = p.sim.nextDeliveryTime();
-        for (&p.ends) |*c| {
-            if (c.nextTimeout()) |t| next = @min(next orelse t, t);
-        }
-        p.sim.advanceTo(next orelse return error.NoTimer);
-        for (&p.ends) |*c| {
-            if (c.nextTimeout()) |t| if (t <= p.sim.now_ns) c.tick(p.sim.now_ns);
-        }
-        const due = p.sim.nextDeliveryTime() orelse return;
-        if (due > p.sim.now_ns) return;
-        const pkt = p.sim.deliver().?;
-        const to: usize = if (pkt.dir == .c2s) 1 else 0;
-        try p.ends[to].receive(pkt.data, if (to == 1) CLIENT_ADDR else SERVER_ADDR, p.sim.now_ns, 0, io);
+    fn checkEvents(p: *Pair) !void {
         for (&p.ends) |*c| {
             while (c.pollEvent()) |ev| switch (ev) {
                 .connection_closed => |e| {
@@ -109,6 +99,29 @@ const Pair = struct {
             };
         }
     }
+
+    /// Advance to the next event. The caller has flushed both ends.
+    fn step(p: *Pair, io: std.Io) !void {
+        var next = p.sim.nextDeliveryTime();
+        for (&p.ends) |*c| {
+            if (c.nextTimeout()) |t| next = @min(next orelse t, t);
+        }
+        const before = p.sim.now_ns;
+        p.sim.advanceTo(next orelse return error.NoTimer);
+        p.idle_steps = if (p.sim.now_ns > before) 0 else p.idle_steps + 1;
+        if (p.idle_steps > 20) return error.TimerInThePast;
+        for (&p.ends) |*c| {
+            if (c.nextTimeout()) |t| if (t <= p.sim.now_ns) c.tick(p.sim.now_ns);
+        }
+        try p.checkEvents();
+        const due = p.sim.nextDeliveryTime() orelse return;
+        if (due > p.sim.now_ns) return;
+        p.idle_steps = 0;
+        const pkt = p.sim.deliver().?;
+        const to: usize = if (pkt.dir == .c2s) 1 else 0;
+        try p.ends[to].receive(pkt.data, if (to == 1) p.client_addr else SERVER_ADDR, p.sim.now_ns, 0, io);
+        try p.checkEvents();
+    }
 };
 
 /// A connection with fixed 1-RTT keys, for packets built by the test.
@@ -119,11 +132,12 @@ const Receiver = struct {
     /// Receive buffers, used in turn. A slice borrowed from one packet has to be
     /// saved when the next packet arrives.
     wire: [2][1500]u8 = undefined,
+    now: i64 = 1_000_000_000,
 
     fn create(io: std.Io) !*Receiver {
         const r = try testing.allocator.create(Receiver);
         errdefer testing.allocator.destroy(r);
-        r.conn = try Conn.accept(.{}, io);
+        r.* = .{ .conn = try Conn.accept(.{}, io) };
         r.conn.hot.state = .established;
         r.conn.app_keys = .{ .client = keys, .server = keys };
         r.conn.path_validated = true;
@@ -137,6 +151,22 @@ const Receiver = struct {
     }
 
     fn deliver(r: *Receiver, pn: u32, frames: []const frame.Frame, io: std.Io) !void {
+        try r.deliverAny(pn, frames, io);
+        try testing.expect(!r.conn.isClosed());
+    }
+
+    /// Deliver a packet that closes the connection with `code`.
+    fn deliverBad(r: *Receiver, pn: u32, code: u62, frames: []const frame.Frame, io: std.Io) !void {
+        while (r.conn.pollEvent()) |_| {}
+        try r.deliverAny(pn, frames, io);
+        while (r.conn.pollEvent()) |ev| switch (ev) {
+            .connection_closed => |e| return testing.expectEqual(code, e.error_code),
+            else => {},
+        };
+        return error.NotClosed;
+    }
+
+    fn deliverAny(r: *Receiver, pn: u32, frames: []const frame.Frame, io: std.Io) !void {
         var plain: [1400]u8 = undefined;
         var len: usize = 0;
         for (frames) |f| len += frame.encodeFrame(plain[len..], f);
@@ -145,8 +175,7 @@ const Receiver = struct {
         const hdr = packet.encodeShortHeader(wire, &r.conn.local_cid.bytes, pn, false);
         crypto.encryptPayload(keys, pn, wire[0..hdr], plain[0..len], wire[hdr..][0 .. len + 16]);
         crypto.applyHeaderProtection(keys, &wire[0], wire[hdr - 4 ..][0..4], wire[hdr..][0..16]);
-        try r.conn.receive(wire[0 .. hdr + len + 16], CLIENT_ADDR, 1_000_000_000, 0, io);
-        try testing.expect(!r.conn.isClosed());
+        try r.conn.receive(wire[0 .. hdr + len + 16], CLIENT_ADDR, r.now, 0, io);
     }
 
     /// Whether the newest ACK in the send queue covers `pn`.
@@ -154,7 +183,7 @@ const Receiver = struct {
         var out: [1500]u8 = undefined;
         var covered = false;
         while (true) {
-            const n = r.conn.send(&out, 1_000_000_000);
+            const n = r.conn.send(&out, r.now);
             if (n == 0) return covered;
             const data = out[0..n];
             const pn_off = 1 + @as(usize, r.conn.peer_scid_len);
@@ -424,15 +453,25 @@ test "anti-amplification: a 1-RTT packet is counted with its real size" {
     }
 }
 
-fn transfer(io: std.Io, seed: u64, loss_pct: u8, total: usize) !void {
+fn transfer(io: std.Io, seed: u64, loss_pct: u8, total: usize, new_addresses: usize) !void {
     const p = try Pair.create(io, seed);
     defer p.destroy();
     p.sim.config.loss_pct = loss_pct;
     p.sim.config.reorder_pct = 5;
+    // A new path starts with an RTT estimate of 10 ms; stay below it.
+    if (new_addresses > 0) p.sim.config.delay_ns = 4_000_000;
     var prng = std.Random.DefaultPrng.init(seed ^ 0x5eed);
     const rnd = prng.random();
     const deadline = p.sim.now_ns + 120_000_000_000;
+    const start = p.sim.now_ns;
+    var moves: usize = 0;
     while (true) {
+        // The client gets a new address every 60 ms, sometimes only a new port.
+        if (moves < new_addresses and p.sim.now_ns >= start + @as(i64, @intCast(moves + 1)) * 60_000_000) {
+            moves += 1;
+            if (moves % 3 != 0) p.client_addr.v4.addr[3] += 1;
+            p.client_addr.v4.port += 1;
+        }
         var done = true;
         for (0..2) |i| for (0..Pair.STREAMS) |s| {
             // The server answers on streams the client opened.
@@ -465,10 +504,283 @@ test "loss: random transfers in both directions deliver every byte once" {
     for ([_]u8{ 0, 6, 12, 18, 24 }, 0..) |loss_pct, i| {
         for (0..3) |n| {
             const seed = 1000 * i + n;
-            transfer(testing.io, seed, loss_pct, 48 * 1024) catch |err| {
+            transfer(testing.io, seed, loss_pct, 48 * 1024, 0) catch |err| {
                 std.debug.print("loss {d}%, seed {d}: {t}\n", .{ loss_pct, seed, err });
                 return err;
             };
         }
     }
+}
+
+test "loss: random transfers finish while the client changes its address" {
+    for ([_]u8{ 0, 10, 20 }, 0..) |loss_pct, i| {
+        for (0..3) |n| {
+            const seed = 5000 + 1000 * i + n;
+            transfer(testing.io, seed, loss_pct, 24 * 1024, 8) catch |err| {
+                std.debug.print("loss {d}%, seed {d}: {t}\n", .{ loss_pct, seed, err });
+                return err;
+            };
+        }
+    }
+}
+
+const Blocked = enum { nothing_in_flight, in_flight, path_challenge };
+
+/// A server that sent stream data and is waiting for its peer. In the first two
+/// cases the anti-amplification limit leaves no room to send.
+fn blockedServer(io: std.Io, case: Blocked) !*Receiver {
+    const r = try Receiver.create(io);
+    errdefer r.destroy();
+    const c = &r.conn;
+    c.pmtud_next_probe_ns = std.math.maxInt(i64);
+    try r.deliver(0, &.{.ping}, io);
+    try c.streamSend(0, &@as([1000]u8, @splat(5)), true);
+    var out: [1500]u8 = undefined;
+    while (c.send(&out, r.now) > 0) {}
+    if (case != .in_flight) {
+        c.loss.bytes_in_flight = 0;
+        c.loss.sent.clearInflight();
+    }
+    if (case == .path_challenge) try c.sendPathChallenge(@splat(7)) else {
+        c.path_validated = false;
+        c.bytes_unvalidated_recv = 100;
+        c.bytes_unvalidated_sent = 300;
+    }
+    return r;
+}
+
+/// Run the timers for 20 s. Returns how often the connection asked to be woken.
+fn wakeUps(r: *Receiver) !usize {
+    const end = r.now + 20_000_000_000;
+    var out: [1500]u8 = undefined;
+    var count: usize = 0;
+    while (r.conn.nextTimeout()) |due| : (count += 1) {
+        if (due >= end or count == 1000) break;
+        r.now = @max(r.now, due);
+        r.conn.tick(r.now);
+        while (r.conn.send(&out, r.now) > 0) {}
+    }
+    r.now = end;
+    return count;
+}
+
+test "timer: a connection that cannot send is woken a few times, not all the time" {
+    for (std.enums.values(Blocked)) |case| {
+        const r = try blockedServer(testing.io, case);
+        defer r.destroy();
+        const count = try wakeUps(r);
+        errdefer std.debug.print("{t}: {d} wake-ups\n", .{ case, count });
+        try testing.expect(count > 0 and count <= 40);
+        try testing.expect(!r.conn.isClosed());
+    }
+}
+
+test "timer: a connection closed by the idle timeout has no timer left" {
+    const r = try blockedServer(testing.io, .in_flight);
+    defer r.destroy();
+    r.conn.tick(r.conn.idle_deadline_ns.?);
+    try testing.expect(r.conn.isClosed());
+    try testing.expectEqual(@as(?i64, null), r.conn.nextTimeout());
+}
+
+test "timer: stream data is sent again as soon as the peer makes room for it" {
+    const io = testing.io;
+    for (std.enums.values(Blocked)) |case| {
+        const r = try blockedServer(io, case);
+        defer r.destroy();
+        const c = &r.conn;
+        if (case == .path_challenge) c.path_validated = false;
+        _ = try wakeUps(r);
+        const sent = c.pkts_sent;
+        // More room in the first two cases, a validated path in the last one.
+        const answer: frame.Frame = if (case == .path_challenge) .{ .path_response = .{ .data = @splat(7) } } else .{ .padding = 1000 };
+        try r.deliver(1, &.{ .ping, answer }, io);
+        try testing.expect(c.nextTimeout().? <= r.now);
+        c.tick(r.now);
+        var stream_data = false;
+        for (c.sq_head..c.sq_tail) |i| {
+            const meta = c.sq_meta[i & (conn_mod.SEND_QUEUE_DEPTH - 1)];
+            for (meta.frame_info.frames[0..meta.frame_info.count]) |f| {
+                if (f == .stream) stream_data = true;
+            }
+        }
+        errdefer std.debug.print("{t}\n", .{case});
+        try testing.expect(stream_data);
+        var out: [1500]u8 = undefined;
+        while (c.send(&out, r.now) > 0) {}
+        try testing.expect(c.pkts_sent > sent);
+        try testing.expect(c.nextTimeout().? > r.now);
+    }
+}
+
+fn resetFrame(id: u62, final_size: u62) frame.Frame {
+    return .{ .reset_stream = .{ .stream_id = id, .error_code = 1, .final_size = final_size } };
+}
+
+test "flow control: the final size of a reset has to fit the connection window" {
+    const io = testing.io;
+    for ([_]u62{ 1000, 1001 }) |final_size| {
+        const r = try Receiver.create(io);
+        defer r.destroy();
+        r.conn.conn_flow.recv_max = 1000;
+        try r.deliver(0, &.{streamFrame(0, 0, "abc", false)}, io);
+        if (final_size > 1000) {
+            try r.deliverBad(1, 0x03, &.{resetFrame(0, final_size)}, io);
+            continue;
+        }
+        // The whole window is used, so the peer gets a new limit at once.
+        try r.deliver(1, &.{resetFrame(0, final_size)}, io);
+        try testing.expectEqual(@as(u64, 1000), r.conn.conn_flow.recv_total);
+        try testing.expectEqual(@as(u64, 2000), r.conn.conn_flow.recv_max);
+    }
+}
+
+test "final size: a changed one, or data beyond it, closes the connection" {
+    const io = testing.io;
+    const data: [20]u8 = @splat(3);
+    const Case = struct { first: frame.Frame, bad: frame.Frame };
+    const cases = [_]Case{
+        // Below data that was received out of order.
+        .{ .first = streamFrame(0, 100, &data, false), .bad = resetFrame(0, 119) },
+        .{ .first = streamFrame(0, 100, &data, false), .bad = streamFrame(0, 99, &data, true) },
+        // Data beyond the final size of a reset, next in line and further on.
+        .{ .first = resetFrame(0, 20), .bad = streamFrame(0, 3, data[0..18], false) },
+        .{ .first = resetFrame(0, 20), .bad = streamFrame(0, 30, &data, false) },
+        // Another final size.
+        .{ .first = resetFrame(0, 20), .bad = resetFrame(0, 21) },
+        .{ .first = resetFrame(0, 20), .bad = streamFrame(0, 3, data[0..10], true) },
+        .{ .first = streamFrame(0, 3, &data, true), .bad = resetFrame(0, 24) },
+        .{ .first = streamFrame(0, 3, &data, true), .bad = resetFrame(0, 22) },
+    };
+    for (cases, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        const r = try Receiver.create(io);
+        defer r.destroy();
+        try r.deliver(0, &.{streamFrame(0, 0, "abc", false)}, io);
+        try r.deliver(1, &.{case.first}, io);
+        try r.deliverBad(2, 0x06, &.{case.bad}, io);
+    }
+    // Frames that agree with the final size are fine.
+    const r = try Receiver.create(io);
+    defer r.destroy();
+    try r.deliver(0, &.{ streamFrame(0, 0, "abc", false), resetFrame(0, 20) }, io);
+    try r.deliver(1, &.{ streamFrame(0, 3, data[0..17], true), resetFrame(0, 20) }, io);
+    try testing.expectEqual(@as(u64, 20), r.conn.conn_flow.recv_total);
+}
+
+/// The peer opens stream `id` with 1000 bytes. The server answers with a FIN,
+/// resets the stream and gets everything acknowledged.
+fn openAndReset(r: *Receiver, pn: u32, id: u62, io: std.Io) !void {
+    const c = &r.conn;
+    try r.deliver(pn, &.{streamFrame(id, 0, &@as([1000]u8, @splat(1)), false)}, io);
+    const first = c.hot.tx_pn[2];
+    try c.streamSend(id, "x", true);
+    try c.resetStream(id, 5);
+    var out: [1500]u8 = undefined;
+    while (c.sq_head != c.sq_tail) {
+        if (c.send(&out, r.now) == 0) r.now += 1_000_000;
+    }
+    for (first..c.hot.tx_pn[2]) |n| try ackPacket(c, n);
+}
+
+test "flow control: data on streams reset after the FIN is charged to the window" {
+    const io = testing.io;
+    const r = try Receiver.create(io);
+    defer r.destroy();
+    const c = &r.conn;
+    c.pmtud_next_probe_ns = std.math.maxInt(i64);
+    c.conn_flow.recv_max = 64 * 1024;
+    const chunk: [1000]u8 = @splat(1);
+    var pn: u32 = 0;
+    var sent: u64 = 0;
+    for (0..8) |s| {
+        try openAndReset(r, pn, @intCast(4 * s), io);
+        pn += 1;
+        sent += chunk.len;
+    }
+    // The peer goes on up to 20000 bytes per stream, within the limit it was given.
+    for (1..20) |n| for (0..8) |s| {
+        const f = streamFrame(@intCast(4 * s), n * chunk.len, &chunk, n == 19);
+        try testing.expect(sent + chunk.len <= c.conn_flow.recv_max);
+        sent += chunk.len;
+        // Every frame arrives twice.
+        try r.deliver(pn, &.{f}, io);
+        try r.deliver(pn + 1, &.{f}, io);
+        pn += 2;
+        try testing.expectEqual(sent, c.conn_flow.recv_total);
+    };
+    try testing.expectEqual(@as(u64, 160_000), c.conn_flow.recv_total);
+    try testing.expectEqual(@as(usize, 0), c.streams.count);
+
+    // Another stream still gets its data through.
+    var got: usize = 0;
+    for (0..400) |n| {
+        try testing.expect(sent + chunk.len <= c.conn_flow.recv_max);
+        sent += chunk.len;
+        try r.deliver(pn, &.{streamFrame(32, n * chunk.len, &chunk, n == 399)}, io);
+        pn += 1;
+        var buf: [2000]u8 = undefined;
+        got += c.streamRecv(32, &buf);
+    }
+    try testing.expectEqual(@as(usize, 400_000), got);
+    try testing.expect(c.streamFinished(32));
+    try testing.expectEqual(sent, c.conn_flow.recv_total);
+}
+
+test "flow control: a reset from both sides is charged once" {
+    const io = testing.io;
+    for ([_]bool{ false, true }) |after_fin| {
+        errdefer std.debug.print("after FIN: {}\n", .{after_fin});
+        const r = try Receiver.create(io);
+        defer r.destroy();
+        const c = &r.conn;
+        if (after_fin) try openAndReset(r, 0, 0, io) else {
+            try r.deliver(0, &.{streamFrame(0, 0, &@as([1000]u8, @splat(1)), false)}, io);
+            try c.resetStream(0, 5);
+        }
+        try r.deliver(1, &.{streamFrame(0, 1500, "abc", false)}, io);
+        try testing.expectEqual(@as(u64, 1503), c.conn_flow.recv_total);
+        try r.deliver(2, &.{resetFrame(0, 5000)}, io);
+        try r.deliver(3, &.{ resetFrame(0, 5000), streamFrame(0, 1500, "abc", false) }, io);
+        try testing.expectEqual(@as(u64, 5000), c.conn_flow.recv_total);
+    }
+}
+
+test "loss: data is sent again in whole multiples of the frames sent before" {
+    const io = testing.io;
+    const r = try Receiver.create(io);
+    defer r.destroy();
+    const c = &r.conn;
+    c.pmtud_next_probe_ns = std.math.maxInt(i64);
+    c.congestion.cwnd = 1 << 20;
+    const st = (try c.streams.getOrCreate(0)).?;
+    _ = st.bufferSendData(&@as([8 * 1500]u8, @splat(6)));
+    const mask = conn_mod.SEND_QUEUE_DEPTH - 1;
+    for ([_]u64{ 0, 1 << 40 }) |base| for ([_]u8{ 0, 20 }) |cid_len| {
+        c.peer_scid_len = cid_len;
+        st.send_acked = base;
+        // Short header, tag and STREAM frame header around the longest frame.
+        const offset_len: usize = if (base == 0) 2 else 8;
+        const longest = conn_mod.MAX_SEND_PACKET_SIZE - (1 + @as(usize, cid_len) + 4 + 16) - (1 + 1 + offset_len + 2);
+        for (1..longest + 1) |len| {
+            errdefer std.debug.print("frames of {d} bytes at {d}\n", .{ len, base });
+            const pieces = if (len > 1140) 1 else 1140 / len;
+            const total = 4 * pieces * len + 1;
+            st.max_frame_len = @intCast(len);
+            st.send_offset = base + total;
+            c.stream_pending_retx[0] = .{ .stream_id = 0, .offset = @intCast(base), .len = @intCast(total), .fin = false };
+            c.stream_pending_retx_count = 1;
+            c.tick(r.now);
+            // Four full packets and the last byte.
+            try testing.expectEqual(@as(usize, 5), c.sq_tail - c.sq_head);
+            for (c.sq_head..c.sq_tail, 0..) |i, n| {
+                const s = c.sq_meta[i & mask].frame_info.frames[0].stream;
+                try testing.expectEqual(base + n * pieces * len, s.offset);
+                try testing.expectEqual(if (n == 4) 1 else pieces * len, s.len);
+                try testing.expect(c.sq[i & mask].len <= conn_mod.MAX_SEND_PACKET_SIZE);
+            }
+            c.sq_head = c.sq_tail;
+            c.bytes_queued = 0;
+        }
+    };
 }

@@ -406,6 +406,11 @@ pub const Stream = struct {
     /// Byte offset at which the remote sent FIN; null until FIN received.
     /// State transition is deferred until recv_offset reaches this value.
     fin_recv_offset: ?u64,
+    /// Final size of the peer's data, once a FIN or RESET_STREAM gave it.
+    final_size: ?u64 = null,
+    /// We reset the stream after our FIN, while the peer was still sending. Its
+    /// data is still received and counted until the final size is reached.
+    cut_short: bool = false,
     /// Last recv_max value advertised to the peer via MAX_STREAM_DATA.
     /// When recv_max grows beyond this, a new MAX_STREAM_DATA frame is needed.
     last_sent_max_stream_data: u64,
@@ -502,8 +507,20 @@ pub const Stream = struct {
     pub fn canBorrow(self: *const Stream, offset: u64, end: u64) bool {
         return offset == self.recv_offset and end > offset and end <= self.recv_max and
             self.inline_recv == null and self.recv_buf.readable() == 0 and
-            self.fin_recv_offset == null and
-            self.state != .half_closed_remote and self.state != .closed;
+            self.final_size == null;
+    }
+
+    fn setFinalSize(self: *Stream, size: u64) void {
+        self.fin_recv_offset = size;
+        self.final_size = size;
+    }
+
+    /// Check a final size given by a FIN or a RESET_STREAM (RFC 9000 §4.5): it never
+    /// changes and is not below data already received.
+    fn checkFinalSize(self: *const Stream, size: u64) !void {
+        if (self.final_size) |known| {
+            if (size != known) return error.FinalSizeError;
+        } else if (size < @max(self.recv_offset, self.highest_recv_offset)) return error.FinalSizeError;
     }
 
     /// Expose the bytes that became contiguous to the reader.
@@ -533,38 +550,19 @@ pub const Stream = struct {
         const end = std.math.add(u64, offset, data.len) catch return error.OffsetOverflow;
         if (end > self.recv_max) return error.FlowControlViolation;
 
-        // RFC 9000 §3.3: once the final size is known, data at or beyond it is an error.
-        // Case A: FIN received but not all preceding data yet (fin_recv_offset still set).
-        if (self.fin_recv_offset) |fro| {
-            if (end > fro) return error.FinalSizeError;
-        }
-        // Case B: All data delivered and state transitioned (fin_recv_offset cleared).
-        // In half_closed_remote/closed, recv_offset == the final size.
-        if (self.state == .half_closed_remote or self.state == .closed) {
-            if (end > self.recv_offset) return error.FinalSizeError;
+        // RFC 9000 §4.5: once the final size is known, data beyond it is an error.
+        if (self.final_size) |size| {
+            if (end > size) return error.FinalSizeError;
         }
 
         // Record the final byte offset when FIN is received; defer state transition
         // until recv_offset catches up (handles out-of-order FIN).
-        var sets_final_size = false;
-        if (fin) {
-            if (self.fin_recv_offset) |existing| {
-                // RFC 9000 §3.3: final size must not change once established.
-                if (existing != end) return error.FinalSizeError;
-            } else if (self.state == .half_closed_remote or self.state == .closed) {
-                // FIN already processed: retransmitted FIN must match recv_offset (final size).
-                if (end != self.recv_offset) return error.FinalSizeError;
-                // Exact retransmission — fall through to duplicate detection.
-            } else {
-                // If bytes we already received are beyond this FIN, that's also an error.
-                if (self.recv_offset > end) return error.FinalSizeError;
-                sets_final_size = true;
-            }
-        }
+        if (fin) try self.checkFinalSize(end);
+        const sets_final_size = fin and self.final_size == null;
 
         // Pure duplicate: all data already received.
         if (end <= self.recv_offset) {
-            if (sets_final_size) self.fin_recv_offset = end;
+            if (sets_final_size) self.setFinalSize(end);
             self.checkFinTransition();
             return;
         }
@@ -580,7 +578,7 @@ pub const Stream = struct {
         if (effective_data.len > STREAM_BUF_SIZE -| rel or
             !self.gap_list.canFill(effective_offset, effective_data.len)) return error.BufferFull;
 
-        if (sets_final_size) self.fin_recv_offset = end;
+        if (sets_final_size) self.setFinalSize(end);
         _ = self.recv_buf.writeAt(rel, effective_data);
         self.gap_list.fill(effective_offset, effective_data.len);
         self.advanceFrontier();
@@ -590,8 +588,9 @@ pub const Stream = struct {
     fn checkFinTransition(self: *Stream) void {
         if (self.fin_recv_offset) |fro| {
             if (self.recv_offset >= fro) {
-                if (self.state == .half_closed_local) {
+                if (self.state == .half_closed_local or self.cut_short) {
                     self.state = .closed;
+                    self.cut_short = false;
                 } else {
                     self.state = .half_closed_remote;
                 }
@@ -743,13 +742,9 @@ pub const Stream = struct {
     /// Handle an incoming RESET_STREAM frame.
     pub fn onResetReceived(self: *Stream, error_code: u62, final_size: u62) !void {
         _ = error_code;
-        // RFC 9000 §19.4: final_size must be >= bytes already received.
-        if (final_size < self.recv_offset) return error.FinalSizeError;
-        // RFC 9000 §3.3: if the FIN offset was already established (stream in
-        // "Size Known" state), the reset final_size must agree with it exactly.
-        if (self.fin_recv_offset) |fro| {
-            if (@as(u64, final_size) != fro) return error.FinalSizeError;
-        }
+        try self.checkFinalSize(final_size);
+        self.final_size = final_size;
+        self.cut_short = false;
         switch (self.state) {
             .open, .half_closed_remote => self.state = .reset,
             .half_closed_local => self.state = .closed,
@@ -773,7 +768,10 @@ pub const Stream = struct {
         };
         switch (self.state) {
             .open, .half_closed_remote => self.state = .reset,
-            .half_closed_local => self.state = .closed,
+            .half_closed_local => {
+                self.state = .closed;
+                self.cut_short = true;
+            },
             .closed, .reset => {},
         }
     }
@@ -827,7 +825,7 @@ pub fn StreamTable(comptime capacity: usize) type {
         /// Per stream type (the two low ID bits).
         closed: [4]ClosedStreams = @splat(.{}),
 
-        /// Whether the stream was closed. Its late frames are duplicates.
+        /// Whether the stream was closed. Its late frames are ignored.
         pub fn wasClosed(self: *const Self, id: u62) bool {
             return self.closed[@intCast(id & 3)].contains(id >> 2);
         }
@@ -1443,7 +1441,7 @@ test "stream: receiveData exact-boundary: offset + len == u64 max is not overflo
     s.recv_max = std.math.maxInt(u64);
     const offset: u64 = std.math.maxInt(u64) - 4;
     const data = [_]u8{ 1, 2, 3, 4 }; // len=4; offset+4 == u64 max (no overflow)
-    // rel = offset - recv_buf.rp(0) = u64 max - 4 >> cap(4096) → writeAt returns 0 → BufferFull.
+    // rel = offset - recv_buf.rp(0) = u64 max - 4 >> STREAM_BUF_SIZE → writeAt returns 0 → BufferFull.
     try std.testing.expectError(error.BufferFull, s.receiveData(offset, &data, false));
 }
 
@@ -1487,8 +1485,7 @@ test "stream: canSend returns false in reset state" {
 test "stream: canSend returns false when window exhausted" {
     const testing = std.testing;
     var s = try Stream.init(0, SEND_BUF_SIZE);
-    // send_max = STREAM_BUF_SIZE = 4096, send_offset = 0
-    // Asking for exactly send_max is fine (0 + 4096 <= 4096)
+    // send_max = STREAM_BUF_SIZE, send_offset = 0: exactly send_max is fine.
     try testing.expect(s.canSend(STREAM_BUF_SIZE));
     // Asking for one more byte exceeds window
     try testing.expect(!s.canSend(STREAM_BUF_SIZE + 1));
@@ -1822,7 +1819,7 @@ test "stream: gap-list saturated rejects data beyond window (no phantom write)" 
     s.recv_offset = 1000;
     // Extend the flow-control window to permit data at offset 3 000.
     s.recv_max = 1000 + STREAM_BUF_SIZE;
-    // Fill the gap list to capacity with 8 synthetic gaps all within [0, 1000).
+    // Fill the gap list to capacity with synthetic gaps below the window end.
     s.gap_list.count = MAX_GAPS;
     for (0..MAX_GAPS) |i| {
         s.gap_list.gaps[i] = .{
@@ -1831,7 +1828,7 @@ test "stream: gap-list saturated rejects data beyond window (no phantom write)" 
         };
     }
     s.gap_list.window_end = 1000;
-    // offset=3000: rel = 3000-1000 = 2000 < 4096 (ring buffer slot valid),
+    // offset=3000: rel = 3000-1000 = 2000 < STREAM_BUF_SIZE (ring buffer slot valid),
     // BUT fill() cannot record the hole [1000, 3000) — count == MAX_GAPS.
     // The fix must reject up-front to prevent phantom bytes in the ring buffer.
     try testing.expectError(error.BufferFull, s.receiveData(3000, "hello", false));

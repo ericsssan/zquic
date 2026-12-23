@@ -345,10 +345,10 @@ test "sendShortHeaderPacket reverts tx_pn when app_keys is null" {
 }
 
 // ---------------------------------------------------------------------------
-// drainPendingCryptoRetx with epoch 2 (regression: index out of bounds panic)
+// Pending CRYPTO retransmissions in epoch 2 (NewSessionTicket)
 // ---------------------------------------------------------------------------
 
-test "drainPendingCryptoRetx drops epoch 2 when no ticket is saved" {
+test "a pending ticket retransmission is removed when no ticket is saved" {
     const io = std.testing.io;
     var conn = try Connection(16).accept(.{}, io);
     defer conn.deinit();
@@ -359,7 +359,7 @@ test "drainPendingCryptoRetx drops epoch 2 when no ticket is saved" {
     conn.crypto_pending_retx[0] = .{ .epoch = 2, .offset = 0, .len = 100 };
     conn.crypto_pending_retx_count = 1;
 
-    // Must not panic (previously caused index out of bounds on crypto_send_saved_len[2])
+    // Epoch 2 has no crypto_send_saved entry; the saved ticket is used instead.
     conn.drainPendingCryptoRetx();
 
     // There is nothing to send again, so the entry goes.
