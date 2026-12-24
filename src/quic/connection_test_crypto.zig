@@ -7,6 +7,7 @@ const ConnectionHot = conn_mod.ConnectionHot;
 const ConnState = conn_mod.ConnState;
 const Config = conn_mod.Config;
 const Event = conn_mod.Event;
+const NetSim = @import("netsim.zig").NetSim;
 const SocketAddr = conn_mod.SocketAddr;
 const frame = @import("frame.zig");
 const loss_recovery_mod = @import("loss_recovery.zig");
@@ -2227,4 +2228,154 @@ test "connection: client keeps version and Initial keys when a different-version
     try testing.expectEqual(packet.QUIC_VERSION_2, client.quic_version);
     try testing.expectEqual(packet.QUIC_VERSION_2, client.tls_state.client.quic_version);
     try testing.expectEqualSlices(u8, &v2_keys.server.key, &client.initial_keys.server.key);
+}
+
+/// Acknowledge packet `pn` of `epoch` and nothing else.
+fn ackPacket(conn: *Connection(16), pn: u62, epoch: u8) !void {
+    try conn.processAck(.{
+        .largest_acked = pn,
+        .ack_delay = 0,
+        .ranges = @as([32]frame.AckRange, @splat(.{ .gap = 0, .ack_range = 0 })),
+        .range_count = 1,
+        .ect0 = 0,
+        .ect1 = 0,
+        .ecn_ce = 0,
+        .has_ecn = false,
+    }, epoch);
+}
+
+fn drainSendQueue(conn: *Connection(16)) usize {
+    var out: [1500]u8 = undefined;
+    var datagrams: usize = 0;
+    while (conn.send(&out, conn.current_time_ns) != 0) datagrams += 1;
+    return datagrams;
+}
+
+const test_server_hello = [_]u8{ 0x02, 0, 0, 5, 0xab, 0xab, 0xab, 0xab, 0xab };
+
+test "crypto retransmit: acknowledged data is not sent again" {
+    var conn = try Connection(16).accept(.{}, std.testing.io);
+    conn.current_time_ns = 1_000_000_000;
+    try conn.queueTlsOutput(&test_server_hello);
+    _ = drainSendQueue(&conn);
+    try ackPacket(&conn, 0, 0);
+
+    const queued = conn.sq_tail;
+    conn.retransmitCryptoSaved(0);
+    conn.crypto_pending_retx[0] = .{ .epoch = 0, .offset = 0, .len = test_server_hello.len };
+    conn.crypto_pending_retx_count = 1;
+    conn.drainPendingCryptoRetx();
+    try std.testing.expectEqual(queued, conn.sq_tail);
+    try std.testing.expectEqual(@as(u8, 0), conn.crypto_pending_retx_count);
+}
+
+test "crypto retransmit: with its budget used up, a handshake sends saved data once per interval" {
+    var conn = try Connection(16).accept(.{}, std.testing.io);
+    conn.current_time_ns = 1_000_000_000;
+    try conn.queueTlsOutput(&test_server_hello);
+    _ = drainSendQueue(&conn);
+
+    var datagrams: usize = 0;
+    for (0..200) |_| {
+        conn.retransmitCryptoSaved(0);
+        datagrams += drainSendQueue(&conn);
+    }
+    // 64 KiB, with each Initial counted as 1200 bytes.
+    try std.testing.expectEqual(@as(usize, 55), datagrams);
+
+    // A lost range waits for its turn.
+    conn.crypto_pending_retx[0] = .{ .epoch = 0, .offset = 0, .len = test_server_hello.len };
+    conn.crypto_pending_retx_count = 1;
+    conn.drainPendingCryptoRetx();
+    try std.testing.expectEqual(@as(usize, 0), drainSendQueue(&conn));
+    try std.testing.expectEqual(@as(u8, 1), conn.crypto_pending_retx_count);
+
+    for (0..3) |_| {
+        conn.current_time_ns += 1_000_000_000;
+        conn.crypto_pending_retx[0] = .{ .epoch = 0, .offset = 0, .len = test_server_hello.len };
+        conn.crypto_pending_retx_count = 1;
+        conn.drainPendingCryptoRetx();
+        conn.retransmitCryptoSaved(0);
+        try std.testing.expectEqual(@as(usize, 1), drainSendQueue(&conn));
+        try std.testing.expectEqual(@as(u8, 0), conn.crypto_pending_retx_count);
+    }
+}
+
+test "crypto retransmit: a Handshake packet counts its size against the budget" {
+    const io = std.testing.io;
+    var server = try Connection(16).accept(.{}, io);
+    defer server.deinit();
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
+    defer client.deinit();
+    var out: [1500]u8 = undefined;
+    const now: i64 = 1_000_000_000;
+    while (true) {
+        const n = client.send(&out, now);
+        if (n == 0) break;
+        try server.receive(out[0..n], .{ .v4 = .{ .addr = .{ 127, 0, 0, 1 }, .port = 1000 } }, now, 0, io);
+    }
+    _ = drainSendQueue(&server);
+
+    server.crypto_pending_retx[0] = .{ .epoch = 1, .offset = 0, .len = 1 };
+    server.crypto_pending_retx_count = 1;
+    server.drainPendingCryptoRetx();
+    const sent = server.send(&out, now);
+    try std.testing.expect(sent > 16);
+    try std.testing.expectEqual(@as(u32, @intCast(sent)), server.crypto_resent_bytes);
+}
+
+/// Complete a handshake although every packet of `outage` is lost, after one
+/// side has used up its CRYPTO resend budget.
+fn expectHandshakeAfterOutage(server_config: Config, delay_ns: i64, from_ns: i64, len_ns: i64, budget_of_server: bool) !void {
+    const testing = std.testing;
+    const io = testing.io;
+    const sim = try testing.allocator.create(NetSim);
+    defer testing.allocator.destroy(sim);
+    sim.* = NetSim.init(.{
+        .delay_ns = delay_ns,
+        .outage_from_ns = 1_000_000_000 + from_ns,
+        .outage_until_ns = 1_000_000_000 + from_ns + len_ns,
+    });
+    var server = try Connection(16).accept(server_config, io);
+    defer server.deinit();
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
+    defer client.deinit();
+    try testing.expect(try sim.runPairHandshake(&client, &server, io));
+    const spent = if (budget_of_server) server.crypto_resent_bytes else client.crypto_resent_bytes;
+    try testing.expect(spent >= 64 * 1024);
+}
+
+test "crypto retransmit: a client completes the handshake after an outage longer than its budget" {
+    try expectHandshakeAfterOutage(Config{}, 5_000_000, 0, 29_000_000_000, false);
+}
+
+test "crypto retransmit: a server completes the handshake after an outage longer than its budget" {
+    const leaf = @embedFile("testdata/pki/leaf.der");
+    // The leaf and one more entry of 9000 bytes.
+    var chain: [3 + leaf.len + 2 + 3 + 9000 + 2]u8 = @splat(0);
+    std.mem.writeInt(u24, chain[0..3], leaf.len, .big);
+    @memcpy(chain[3..][0..leaf.len], leaf);
+    std.mem.writeInt(u24, chain[3 + leaf.len + 2 ..][0..3], 9000, .big);
+    try expectHandshakeAfterOutage(Config{
+        .cert_der = leaf,
+        .cert_seed = @embedFile("testdata/pki/leaf.scalar").*,
+        .cert_key_algorithm = .p256,
+        .cert_chain = &chain,
+    }, 1_000_000, 3_000_000, 10_000_000_000, true);
+}
+
+test "crypto retransmit: a client with its ClientHello acknowledged probes with an Initial PING" {
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, std.testing.io);
+    client.current_time_ns = 1_000_000_000;
+    _ = drainSendQueue(&client);
+    try ackPacket(&client, 0, 0);
+
+    client.tick(client.pto_deadline_ns.?);
+    var out: [1500]u8 = undefined;
+    const n = client.send(&out, client.current_time_ns);
+    try std.testing.expectEqual(@as(usize, 1200), n);
+    const pn = client.hot.tx_pn[0] - 1;
+    try std.testing.expect(client.loss.sent.get(pn, 0) != null);
+    const idx = loss_recovery_mod.SentPacketTable.slotIndex(pn, 0);
+    try std.testing.expect(client.loss.sent.frame_info[idx].frames[0] == .ping);
 }

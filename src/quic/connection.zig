@@ -179,6 +179,56 @@ comptime {
 /// 4, tag 16, STREAM frame header at most 1 + 8 + 8 + 2.
 const MIN_RETX_DATA = 1200 - 60;
 
+/// A handshake's budget for sending saved CRYPTO data again: this many times
+/// the saved length, or CRYPTO_RESEND_MIN bytes if that is more. A packet counts
+/// its size, an Initial no less than the 1200 bytes it is padded to. With the
+/// budget used up, each epoch sends one such packet per CRYPTO_SLOW_INTERVAL_NS.
+const CRYPTO_RESEND_FACTOR = 8;
+const CRYPTO_RESEND_MIN = 64 * 1024;
+const CRYPTO_SLOW_INTERVAL_NS = 1_000_000_000;
+
+/// The acknowledged parts of the saved CRYPTO data of one epoch, sorted and
+/// apart. When the list is full, further parts are not kept and may be sent again.
+const AckedCrypto = struct {
+    const Range = struct { start: u32, end: u32 };
+
+    ranges: [16]Range = undefined,
+    count: u8 = 0,
+
+    fn add(self: *AckedCrypto, start: u32, end: u32) void {
+        if (start >= end) return;
+        var merged: Range = .{ .start = start, .end = end };
+        var first: usize = 0;
+        while (first < self.count and self.ranges[first].end < merged.start) first += 1;
+        var last = first;
+        while (last < self.count and self.ranges[last].start <= merged.end) : (last += 1) {
+            merged.start = @min(merged.start, self.ranges[last].start);
+            merged.end = @max(merged.end, self.ranges[last].end);
+        }
+        const count: usize = self.count;
+        const new_count = count - (last - first) + 1;
+        if (new_count > self.ranges.len) return;
+        if (last == first) {
+            std.mem.copyBackwards(Range, self.ranges[first + 1 .. new_count], self.ranges[first..count]);
+        } else {
+            std.mem.copyForwards(Range, self.ranges[first + 1 .. new_count], self.ranges[last..count]);
+        }
+        self.ranges[first] = merged;
+        self.count = @intCast(new_count);
+    }
+
+    /// The first part of [from, to) that is not acknowledged.
+    fn unacked(self: *const AckedCrypto, from: usize, to: usize) ?struct { start: usize, end: usize } {
+        var start = from;
+        for (self.ranges[0..self.count]) |r| {
+            if (r.end <= start) continue;
+            if (r.start > start) return if (start < to) .{ .start = start, .end = @min(to, r.start) } else null;
+            start = r.end;
+        }
+        return if (start < to) .{ .start = start, .end = to } else null;
+    }
+};
+
 /// A single buffered out-of-order CRYPTO fragment.
 const CryptoStagedFrag = struct {
     offset: u64 = 0,
@@ -712,6 +762,12 @@ pub fn Connection(comptime max_streams: usize) type {
         /// Each PTO cycle continues from where the last left off, ensuring
         /// all CRYPTO data is eventually delivered under amplification limits.
         crypto_retx_pos: [2]usize,
+        /// Parts of the saved data the peer acknowledged; not sent again.
+        crypto_acked: [2]AckedCrypto = .{ .{}, .{} },
+        /// What this handshake has used of its CRYPTO resend budget.
+        crypto_resent_bytes: u32 = 0,
+        /// When saved CRYPTO data of each epoch was last sent again.
+        crypto_resent_ns: [2]?i64 = .{ null, null },
         /// When a connection whose handshake is not confirmed is closed.
         handshake_deadline_ns: ?i64 = null,
         /// Buffer storing outgoing CRYPTO data (epochs 0 and 1) for PTO retransmission.
@@ -1822,6 +1878,14 @@ pub fn Connection(comptime max_streams: usize) type {
                             // in the Handshake space, also while its ClientHello is in
                             // flight. Without them the ClientHello above is the probe.
                             if (ping and handshake < room) self.queueHandshakePing() catch {};
+                            // Without Handshake keys a client whose PTO sent no
+                            // ClientHello probes with an Initial PING, so that a
+                            // server at its limit can go on.
+                            if (!self.config.is_server and !client_has_sh and initial == 0 and
+                                self.txHsKeys() == null and self.crypto_send_saved_len[0] > 0)
+                            {
+                                self.queueInitialPing() catch {};
+                            }
                             // Schedule next PTO from current time with exponential backoff.
                             // We can't use ptoDeadline() here because last_ack_eliciting_ns
                             // hasn't been updated yet (the retransmit is queued but not yet
@@ -3767,6 +3831,8 @@ pub fn Connection(comptime max_streams: usize) type {
                 }
             }
 
+            if (epoch < 2) self.noteCryptoAcked(&result, epoch);
+
             // Feed acknowledgement data to congestion controller
             if (result.newly_acked > 0) {
                 self.congestion.onAckReceived(
@@ -3832,6 +3898,29 @@ pub fn Connection(comptime max_streams: usize) type {
                 self.pto_deadline_ns = self.current_time_ns +| @as(i64, @intCast(@min(backoff, max_i64)));
             }
             self.time_loss_alarm_ns = self.loss.timeLossAlarmFromEpoch(max_ack_delay_ns, self.firstLossEpoch());
+        }
+
+        fn noteCryptoAcked(self: *Self, result: *const loss_recovery_mod.AckResult, epoch: u8) void {
+            for (result.acked_frames[0..result.acked_frame_count]) |fi| {
+                for (fi.frames[0..fi.count]) |f| {
+                    if (f != .crypto_frame) continue;
+                    const start: u32 = @intCast(@min(f.crypto_frame.offset, self.crypto_send_saved[epoch].len));
+                    self.crypto_acked[epoch].add(start, start + f.crypto_frame.len);
+                }
+            }
+        }
+
+        fn noteCryptoResent(self: *Self, epoch: u8, size: usize) void {
+            self.crypto_resent_bytes +|= @intCast(if (epoch == 0) @max(size, 1200) else size);
+            self.crypto_resent_ns[epoch] = self.current_time_ns;
+        }
+
+        /// True while saved CRYPTO data may still be sent again.
+        fn mayResendCrypto(self: *const Self, epoch: u8) bool {
+            const saved: u32 = @as(u32, self.crypto_send_saved_len[0]) + self.crypto_send_saved_len[1];
+            if (self.crypto_resent_bytes < @max(saved * CRYPTO_RESEND_FACTOR, CRYPTO_RESEND_MIN)) return true;
+            const last = self.crypto_resent_ns[epoch] orelse return true;
+            return self.current_time_ns -| last >= CRYPTO_SLOW_INTERVAL_NS;
         }
 
         /// Set the PTO from the packets in flight. With none in flight it still runs
@@ -4223,17 +4312,17 @@ pub fn Connection(comptime max_streams: usize) type {
                 if (epoch < self.firstLossEpoch()) continue;
                 const max_chunk = MAX_SEND_PACKET_SIZE - self.cryptoOverhead(epoch);
                 const data_len = self.crypto_send_saved_len[epoch];
-                const offset = p.offset;
-                const len = p.len;
-
-                // Skip if data is no longer available (already acked/sent completely)
-                if (offset >= data_len) continue;
-
-                // Get the chunk from the saved buffer
-                const available = data_len - offset;
-                const chunk_len = @min(len, @min(available, max_chunk));
-                // Within the congestion window; what does not fit waits.
-                if (self.loss.bytes_in_flight + self.bytes_queued + chunk_len + 64 > self.congestion.cwnd) {
+                // Acknowledged parts are not sent again.
+                const p_end = @min(@as(usize, p.offset) + p.len, data_len);
+                const owed = self.crypto_acked[epoch].unacked(p.offset, p_end) orelse continue;
+                const offset: u62 = @intCast(owed.start);
+                const len: u16 = @intCast(p_end - owed.start);
+                const chunk_len = @min(owed.end - owed.start, max_chunk);
+                // Within the congestion window and the resend budget; what does not
+                // fit waits.
+                if (!self.mayResendCrypto(epoch) or
+                    self.loss.bytes_in_flight + self.bytes_queued + chunk_len + 64 > self.congestion.cwnd)
+                {
                     self.crypto_pending_retx[remaining] = p;
                     remaining += 1;
                     continue;
@@ -4251,20 +4340,22 @@ pub fn Connection(comptime max_streams: usize) type {
                 else
                     self.sendCryptoChunkEpoch1(chunk, offset, fpos);
 
-                result catch {
+                const size = result catch {
                     // Send queue full — keep in queue and retry later
                     self.crypto_pending_retx[remaining] = p;
                     remaining += 1;
                     continue;
                 };
 
+                self.noteCryptoResent(epoch, size);
+
                 // Successfully sent chunk_len bytes. If more remains, queue the next chunk.
                 if (chunk_len < len) {
                     if (remaining < MAX_PENDING_RETX) {
                         self.crypto_pending_retx[remaining] = .{
                             .epoch = epoch,
-                            .offset = offset + chunk_len,
-                            .len = len - chunk_len,
+                            .offset = @intCast(offset + chunk_len),
+                            .len = @intCast(len - chunk_len),
                         };
                         remaining += 1;
                     }
@@ -4273,7 +4364,7 @@ pub fn Connection(comptime max_streams: usize) type {
             self.crypto_pending_retx_count = remaining;
         }
 
-        fn sendCryptoChunkEpoch0(self: *Self, chunk: []const u8, offset: u62, fpos: usize) !void {
+        fn sendCryptoChunkEpoch0(self: *Self, chunk: []const u8, offset: u62, fpos: usize) !usize {
             const packet_version = self.quic_version;
             const ik = if (packet_version == packet.QUIC_VERSION_2) blk: {
                 const derived = crypto.deriveInitialKeys(self.first_initial_dcid[0..self.first_initial_dcid_len], packet.QUIC_VERSION_2);
@@ -4308,9 +4399,10 @@ pub fn Connection(comptime max_streams: usize) type {
             fi.frames[0] = .{ .crypto_frame = .{ .offset = @intCast(offset), .len = @intCast(chunk.len) } };
             fi.count = 1;
             self.storeSendMeta(pn, 0, hdr_len + ct_len, true, fi);
+            return hdr_len + ct_len;
         }
 
-        fn sendCryptoChunkEpoch1(self: *Self, chunk: []const u8, offset: u62, fpos: usize) !void {
+        fn sendCryptoChunkEpoch1(self: *Self, chunk: []const u8, offset: u62, fpos: usize) !usize {
             const hk = self.txHsKeys() orelse return error.NoHandshakeKeys;
             const pn = self.hot.tx_pn[1];
             self.hot.tx_pn[1] += 1;
@@ -4337,6 +4429,7 @@ pub fn Connection(comptime max_streams: usize) type {
             fi.frames[0] = .{ .crypto_frame = .{ .offset = @intCast(offset), .len = @intCast(chunk.len) } };
             fi.count = 1;
             self.storeSendMeta(pn, 1, hdr_len + ct_len, true, fi);
+            return hdr_len + ct_len;
         }
 
         // -----------------------------------------------------------------------
@@ -4648,6 +4741,37 @@ pub fn Connection(comptime max_streams: usize) type {
             fi.frames[0] = .ping;
             fi.count = 1;
             _ = try self.sendShortHeaderPacket(pos, fi, true);
+        }
+
+        /// Queue a PING in an Initial packet. send() pads it to 1200 bytes.
+        fn queueInitialPing(self: *Self) !void {
+            const packet_version = self.quic_version;
+            const ik = if (packet_version == packet.QUIC_VERSION_2)
+                crypto.deriveInitialKeys(self.first_initial_dcid[0..self.first_initial_dcid_len], packet_version).client
+            else
+                self.txInitialKeys();
+            const fpos = frame.encodeFrame(self.pkt_scratch[0..], .ping);
+            const pn = self.hot.tx_pn[0];
+            const ct_len = fpos + 16;
+            const slot_buf = try self.reserveInitialSlot(ct_len + 100);
+            self.hot.tx_pn[0] += 1;
+            const hdr_len = packet.encodeLongHeader(
+                slot_buf,
+                .initial,
+                packet_version,
+                self.peer_scid[0..self.peer_scid_len],
+                self.ourScidBytes(),
+                self.retry_token[0..self.retry_token_len],
+                @intCast(pn),
+                ct_len,
+            );
+            crypto.encryptPayload(ik, pn, slot_buf[0..hdr_len], self.pkt_scratch[0..fpos], slot_buf[hdr_len..][0..ct_len]);
+            crypto.applyHeaderProtection(ik, &slot_buf[0], slot_buf[hdr_len - 4 ..][0..4], slot_buf[hdr_len..][0..16]);
+            self.commitSendSlot(hdr_len + ct_len);
+            var fi = loss_recovery_mod.SentFrameInfo{};
+            fi.frames[0] = .ping;
+            fi.count = 1;
+            self.storeSendMeta(pn, 0, hdr_len + ct_len, true, fi);
         }
 
         /// Queue a PING in a Handshake packet. Nothing is queued without Handshake
@@ -5025,14 +5149,23 @@ pub fn Connection(comptime max_streams: usize) type {
             // One pass over the data: chunks need not end where the pass began.
             var cycled: usize = 0;
             var packets: usize = 0;
-            while (cycled < data.len and packets < max_packets) {
+            while (cycled < data.len and packets < max_packets and self.mayResendCrypto(epoch)) {
+                // Go on to the next part that is not acknowledged.
+                const owed = self.crypto_acked[epoch].unacked(sent, data.len) orelse {
+                    cycled += data.len - sent;
+                    sent = 0;
+                    continue;
+                };
+                cycled += owed.start - sent;
+                sent = owed.start;
+                if (cycled >= data.len) break;
                 // Budget-aware chunk sizing: cap to remaining amplification budget
                 // so partial CRYPTO can be sent even when budget is tight.
                 // Without this, a 754-byte cert chain retransmit silently fails when
                 // only ~100 bytes of budget remain, causing handshake deadlock.
                 const effective_max = self.cryptoPacketRoom(epoch);
                 if (effective_max <= OVERHEAD) break;
-                const chunk_end = @min(sent + (effective_max - OVERHEAD), data.len);
+                const chunk_end = @min(sent + (effective_max - OVERHEAD), owed.end);
                 const chunk = data[sent..chunk_end];
 
                 // Build CRYPTO frame for this chunk at the correct stream offset
@@ -5040,6 +5173,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 var fpos: usize = 0;
                 fpos += frame.encodeFrame(self.pkt_scratch[fpos..], crypto_frame_val);
 
+                var size: usize = 0;
                 if (epoch == 0) {
                     const packet_version = self.quic_version;
                     const ik = if (packet_version == packet.QUIC_VERSION_2) blk: {
@@ -5074,6 +5208,7 @@ pub fn Connection(comptime max_streams: usize) type {
                     fi.frames[0] = .{ .crypto_frame = .{ .offset = @intCast(sent), .len = @intCast(chunk.len) } };
                     fi.count = 1;
                     self.storeSendMeta(pn, 0, hdr_len + ct_len, true, fi);
+                    size = hdr_len + ct_len;
                 } else {
                     // Our own send keys: the client retransmits its Finished here
                     // until the handshake is confirmed (RFC 9001 §4.9.2).
@@ -5106,9 +5241,11 @@ pub fn Connection(comptime max_streams: usize) type {
                     fi.frames[0] = .{ .crypto_frame = .{ .offset = @intCast(sent), .len = @intCast(chunk.len) } };
                     fi.count = 1;
                     self.storeSendMeta(pn, 1, hdr_len + ct_len, true, fi);
+                    size = hdr_len + ct_len;
                 }
 
                 packets += 1;
+                self.noteCryptoResent(epoch, size);
                 cycled += chunk.len;
                 sent += chunk.len;
                 if (sent >= data.len) sent = 0;
@@ -5289,6 +5426,7 @@ pub fn Connection(comptime max_streams: usize) type {
             // Reset crypto send state for epoch 0.
             self.crypto_send_offset[0] = 0;
             self.crypto_send_saved_len[0] = 0;
+            self.crypto_acked[0] = .{};
 
             // Reset TLS client and re-build ClientHello.
             var fresh_tls = tls.TlsClient.init(io);
@@ -5370,6 +5508,7 @@ pub fn Connection(comptime max_streams: usize) type {
             self.sq_meta = @as([SEND_QUEUE_DEPTH]SendMeta, @splat(.{}));
             self.crypto_send_offset[0] = 0;
             self.crypto_send_saved_len[0] = 0;
+            self.crypto_acked[0] = .{};
 
             // Re-build fresh TLS client for the new version.
             var fresh_tls = tls.TlsClient.init(io);
@@ -6424,4 +6563,26 @@ test "stateless reset: the token of a server with an empty connection ID is kept
     var out: [1500]u8 = undefined;
     while (client.send(&out, sim.now_ns) != 0) {}
     try testing.expect(client.checkStatelessReset(&@as([32]u8, @splat(0x77))));
+}
+
+test "connection: acknowledged CRYPTO ranges merge and leave the rest to send" {
+    var acked: AckedCrypto = .{};
+    acked.add(100, 200);
+    acked.add(300, 400);
+    acked.add(0, 50);
+    try std.testing.expectEqual(@as(u8, 3), acked.count);
+    try std.testing.expectEqual(@as(usize, 50), acked.unacked(0, 500).?.start);
+    try std.testing.expectEqual(@as(usize, 100), acked.unacked(0, 500).?.end);
+    try std.testing.expectEqual(@as(usize, 400), acked.unacked(300, 500).?.start);
+    try std.testing.expect(acked.unacked(110, 190) == null);
+    acked.add(50, 320);
+    try std.testing.expectEqual(@as(u8, 1), acked.count);
+    try std.testing.expectEqual(@as(usize, 400), acked.unacked(0, 500).?.start);
+
+    var full: AckedCrypto = .{};
+    for (0..20) |i| full.add(@intCast(i * 10), @intCast(i * 10 + 5));
+    try std.testing.expectEqual(@as(u8, 16), full.count);
+    full.add(5, 10);
+    try std.testing.expectEqual(@as(u8, 15), full.count);
+    try std.testing.expectEqual(@as(usize, 15), full.unacked(0, 500).?.start);
 }

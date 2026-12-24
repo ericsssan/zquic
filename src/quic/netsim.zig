@@ -41,6 +41,10 @@ pub const NetSimConfig = struct {
     max_queue: usize = MAX_QUEUE,
     /// PRNG seed for deterministic loss/corruption.
     seed: u64 = 42,
+    /// Every packet sent from `outage_from_ns` until `outage_until_ns` of sim
+    /// time is lost, in both directions.
+    outage_from_ns: i64 = 0,
+    outage_until_ns: i64 = 0,
 };
 
 pub const NetSim = struct {
@@ -64,6 +68,7 @@ pub const NetSim = struct {
     pub fn send(self: *NetSim, data: []const u8, dir: Direction) void {
         if (data.len == 0 or data.len > MAX_DGRAM) return;
         if (self.queue_len >= self.config.max_queue) return;
+        if (self.now_ns >= self.config.outage_from_ns and self.now_ns < self.config.outage_until_ns) return;
 
         // Loss: randomly drop the packet
         if (self.config.loss_pct > 0) {
