@@ -2228,3 +2228,73 @@ test "connection: client keeps version and Initial keys when a different-version
     try testing.expectEqual(packet.QUIC_VERSION_2, client.tls_state.client.quic_version);
     try testing.expectEqualSlices(u8, &v2_keys.server.key, &client.initial_keys.server.key);
 }
+
+/// Acknowledge packet `pn` of `epoch` and nothing else.
+fn ackPacket(conn: *Connection(16), pn: u62, epoch: u8) !void {
+    try conn.processAck(.{
+        .largest_acked = pn,
+        .ack_delay = 0,
+        .ranges = @as([32]frame.AckRange, @splat(.{ .gap = 0, .ack_range = 0 })),
+        .range_count = 1,
+        .ect0 = 0,
+        .ect1 = 0,
+        .ecn_ce = 0,
+        .has_ecn = false,
+    }, epoch);
+}
+
+fn drainSendQueue(conn: *Connection(16)) usize {
+    var out: [1500]u8 = undefined;
+    var datagrams: usize = 0;
+    while (conn.send(&out, conn.current_time_ns) != 0) datagrams += 1;
+    return datagrams;
+}
+
+const test_server_hello = [_]u8{ 0x02, 0, 0, 5, 0xab, 0xab, 0xab, 0xab, 0xab };
+
+test "crypto retransmit: acknowledged data is not sent again" {
+    var conn = try Connection(16).accept(.{}, std.testing.io);
+    conn.current_time_ns = 1_000_000_000;
+    try conn.queueTlsOutput(&test_server_hello);
+    _ = drainSendQueue(&conn);
+    try ackPacket(&conn, 0, 0);
+
+    const queued = conn.sq_tail;
+    conn.retransmitCryptoSaved(0);
+    conn.crypto_pending_retx[0] = .{ .epoch = 0, .offset = 0, .len = test_server_hello.len };
+    conn.crypto_pending_retx_count = 1;
+    conn.drainPendingCryptoRetx();
+    try std.testing.expectEqual(queued, conn.sq_tail);
+    try std.testing.expectEqual(@as(u8, 0), conn.crypto_pending_retx_count);
+}
+
+test "crypto retransmit: a handshake sends saved data again only within its budget" {
+    var conn = try Connection(16).accept(.{}, std.testing.io);
+    conn.current_time_ns = 1_000_000_000;
+    try conn.queueTlsOutput(&test_server_hello);
+    _ = drainSendQueue(&conn);
+
+    var datagrams: usize = 0;
+    for (0..200) |_| {
+        conn.retransmitCryptoSaved(0);
+        datagrams += drainSendQueue(&conn);
+    }
+    // 64 KiB, with each Initial counted as 1200 bytes.
+    try std.testing.expectEqual(@as(usize, 55), datagrams);
+}
+
+test "crypto retransmit: a client with its ClientHello acknowledged probes with an Initial PING" {
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, std.testing.io);
+    client.current_time_ns = 1_000_000_000;
+    _ = drainSendQueue(&client);
+    try ackPacket(&client, 0, 0);
+
+    client.tick(client.pto_deadline_ns.?);
+    var out: [1500]u8 = undefined;
+    const n = client.send(&out, client.current_time_ns);
+    try std.testing.expectEqual(@as(usize, 1200), n);
+    const pn = client.hot.tx_pn[0] - 1;
+    try std.testing.expect(client.loss.sent.get(pn, 0) != null);
+    const idx = loss_recovery_mod.SentPacketTable.slotIndex(pn, 0);
+    try std.testing.expect(client.loss.sent.frame_info[idx].frames[0] == .ping);
+}
