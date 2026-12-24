@@ -1237,7 +1237,6 @@ fn startTransferH3(slot: *ConnSlot, stream_id: u62, www: []const u8, io: std.Io)
         &fields,
         &strings,
         null,
-        0,
     ) catch {
         release(st, is_inline, req_data.len);
         return;
