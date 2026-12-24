@@ -74,7 +74,9 @@ pub const EVENT_QUEUE_DEPTH = 256;
 pub const Event = union(enum) {
     stream_data: struct { stream_id: u62 },
     stream_reset: struct { stream_id: u62, error_code: u62 },
-    connection_closed: struct { error_code: u62, is_app: bool },
+    /// `handshake_timed_out`: closed by Config.handshake_timeout_ns, without a
+    /// CONNECTION_CLOSE from either side.
+    connection_closed: struct { error_code: u62, is_app: bool, handshake_timed_out: bool = false },
     connected,
     stop_sending: struct { stream_id: u62, error_code: u62 },
     /// `peer_addr` changed: receive() followed the peer to a new address or back to
@@ -184,7 +186,8 @@ const MIN_RETX_DATA = 1200 - 60;
 /// its size, an Initial no less than the 1200 bytes it is padded to. With the
 /// budget used up, each epoch sends one such packet per CRYPTO_SLOW_INTERVAL_NS,
 /// which does not use budget. An ACK releases CRYPTO_RELEASE_FACTOR bytes of
-/// budget for each byte of saved data that it is the first to acknowledge.
+/// budget for each byte of saved data that it is the first to acknowledge. The
+/// Initial PINGs a client probes with use the same budget.
 const CRYPTO_RESEND_FACTOR = 8;
 const CRYPTO_RELEASE_FACTOR = 8;
 const CRYPTO_RESEND_MIN = 64 * 1024;
@@ -752,6 +755,8 @@ pub fn Connection(comptime max_streams: usize) type {
         /// Handshake keys and epoch-1 recovery state are kept until then
         /// (RFC 9001 §4.9.2) so a lost client Finished can be resent.
         handshake_confirmed: bool,
+        /// A client has sent a Handshake packet.
+        sent_handshake_packet: bool = false,
         /// First epoch-2 packet number sent with 1-RTT keys (lower ones are
         /// 0-RTT). An ACK at or above it confirms the client's handshake.
         first_1rtt_pn: ?u64,
@@ -1417,7 +1422,8 @@ pub fn Connection(comptime max_streams: usize) type {
             var total = @min(slot.len, out.len);
             // RFC 9000 §14.1: datagrams carrying ack-eliciting Initial packets
             // MUST be at least 1200 bytes.
-            const min_len: usize = if (meta.epoch == 0 and meta.ack_eliciting and out.len >= 1200) 1200 else 0;
+            // A coalesced packet can raise it.
+            var min_len: usize = if (meta.epoch == 0 and meta.ack_eliciting and out.len >= 1200) 1200 else 0;
             // RFC 9000 §8.1: the whole datagram counts against the limit of an
             // unvalidated address. One that does not fit stays queued.
             const limited = !self.path_validated and self.bytes_unvalidated_recv > 0 and
@@ -1452,8 +1458,10 @@ pub fn Connection(comptime max_streams: usize) type {
                     const next_slot = &self.sq[self.sq_head & mask];
                     if (total + next_slot.len > out.len) break;
                     const counted = charged + next_meta.charged;
-                    if (limited and @max(total + next_slot.len, min_len) -| counted > room) break;
+                    const next_min_len: usize = if (next_meta.epoch == 0 and next_meta.ack_eliciting and out.len >= 1200) 1200 else min_len;
+                    if (limited and @max(total + next_slot.len, next_min_len) -| counted > room) break;
                     charged = counted;
+                    min_len = next_min_len;
                     @memcpy(out[total..][0..next_slot.len], next_slot.buf[0..next_slot.len]);
                     self.recordSent(next_meta, now_ns);
                     if (next_meta.ack_eliciting) {
@@ -1496,6 +1504,13 @@ pub fn Connection(comptime max_streams: usize) type {
             self.handshake_deadline_ns = now_ns +| @as(i64, @intCast(@min(timeout, std.math.maxInt(i64))));
         }
 
+        /// Exponent of the PTO backoff, as a multiple of ptoBase. It stops at 8x
+        /// until the handshake is confirmed and at 32x after it.
+        fn ptoShift(self: *const Self) u6 {
+            const max: u32 = if (self.handshake_confirmed) 5 else 3;
+            return @intCast(@min(self.loss.pto_count, max));
+        }
+
         /// The handshake ran out of time: close without sending anything more.
         fn abandonHandshake(self: *Self) void {
             self.hot.state = .closed;
@@ -1506,7 +1521,7 @@ pub fn Connection(comptime max_streams: usize) type {
             self.tls_pending_hs_offset = 0;
             self.idle_deadline_ns = null;
             self.disarmLossTimers();
-            self.events.push(.{ .connection_closed = .{ .error_code = 0, .is_app = false } });
+            self.events.push(.{ .connection_closed = .{ .error_code = 0, .is_app = false, .handshake_timed_out = true } });
         }
 
         /// The anti-amplification limit blocks the head of the send queue. The next
@@ -1515,7 +1530,7 @@ pub fn Connection(comptime max_streams: usize) type {
         fn armBlockedPto(self: *Self, now_ns: i64) void {
             if (self.pto_deadline_ns != null) return;
             const pto = self.loss.rtt.ptoBase(self.cached_max_ack_delay_ns) *|
-                (@as(u64, 1) << @intCast(@min(self.loss.pto_count, 5)));
+                (@as(u64, 1) << self.ptoShift());
             self.pto_deadline_ns = now_ns +| @as(i64, @intCast(@min(pto, std.math.maxInt(i64))));
         }
 
@@ -1652,6 +1667,12 @@ pub fn Connection(comptime max_streams: usize) type {
                 }
             }
             if (meta.epoch < self.firstLossEpoch()) return;
+            // RFC 9002 §6.4: the client leaves the Initial space with its first
+            // Handshake packet, and the PTO backoff starts again.
+            if (!self.config.is_server and meta.epoch == 1 and !self.sent_handshake_packet) {
+                self.sent_handshake_packet = true;
+                self.loss.resetPtoCount();
+            }
             if (meta.ack_eliciting) self.recoverEvicted(meta.pn, meta.epoch);
             self.loss.onPacketSent(meta.pn, meta.epoch, meta.size, meta.ack_eliciting, now_ns, meta.queued_ns, meta.frame_info);
             for (meta.frame_info.frames[0..meta.frame_info.count]) |fi| {
@@ -1896,9 +1917,10 @@ pub fn Connection(comptime max_streams: usize) type {
                             // ClientHello probes with an Initial PING, so that a
                             // server at its limit can go on.
                             if (!self.config.is_server and !client_has_sh and initial == 0 and
-                                self.txHsKeys() == null and self.crypto_send_saved_len[0] > 0)
+                                self.txHsKeys() == null and self.crypto_send_saved_len[0] > 0 and
+                                self.mayResendCrypto(0))
                             {
-                                self.queueInitialPing() catch {};
+                                if (self.queueInitialPing()) |_| self.noteCryptoResent(0, 1200) else |_| {}
                             }
                             // Schedule next PTO from current time with exponential backoff.
                             // We can't use ptoDeadline() here because last_ack_eliciting_ns
@@ -1907,7 +1929,7 @@ pub fn Connection(comptime max_streams: usize) type {
                             // deadline-in-the-past stalls.
                             {
                                 const pto_base = self.loss.rtt.ptoBase(self.cached_max_ack_delay_ns);
-                                const shift: u6 = @intCast(@min(self.loss.pto_count, 5));
+                                const shift: u6 = self.ptoShift();
                                 const backoff: u64 = pto_base *| (@as(u64, 1) << shift);
                                 const max_i64: u64 = @as(u64, std.math.maxInt(i64));
                                 self.pto_deadline_ns = self.current_time_ns +| @as(i64, @intCast(@min(backoff, max_i64)));
@@ -3854,7 +3876,9 @@ pub fn Connection(comptime max_streams: usize) type {
                     result.largest_acked_sent_ns,
                     self.current_time_ns,
                 );
-                self.loss.resetPtoCount();
+                // RFC 9002 §6.2.1: an Initial ACK does not tell a client that the
+                // server has validated its address, so its backoff stays.
+                if (self.config.is_server or epoch != 0) self.loss.resetPtoCount();
             }
 
             // One congestion event per loss detection (RFC 9438 §5.6)
@@ -3906,7 +3930,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 self.hot.state != .idle and self.hot.state != .closed)
             {
                 const pto = self.loss.rtt.ptoBase(max_ack_delay_ns);
-                const shift: u6 = @intCast(@min(self.loss.pto_count, 5));
+                const shift: u6 = self.ptoShift();
                 const backoff: u64 = pto *| (@as(u64, 1) << shift);
                 const max_i64: u64 = @as(u64, std.math.maxInt(i64));
                 self.pto_deadline_ns = self.current_time_ns +| @as(i64, @intCast(@min(backoff, max_i64)));
@@ -3972,7 +3996,7 @@ pub fn Connection(comptime max_streams: usize) type {
 
         fn nextPtoFromNow(self: *const Self) i64 {
             const backoff = self.loss.rtt.ptoBase(self.cached_max_ack_delay_ns) *|
-                (@as(u64, 1) << @intCast(@min(self.loss.pto_count, 5)));
+                (@as(u64, 1) << self.ptoShift());
             return self.current_time_ns +| @as(i64, @intCast(@min(backoff, std.math.maxInt(i64))));
         }
 

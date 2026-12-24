@@ -2382,7 +2382,10 @@ fn testChainConfig(chain: []u8) Config {
 test "crypto retransmit: output to a peer that only acknowledges stays bounded" {
     const io = std.testing.io;
     var chain: [10000]u8 = undefined;
-    var server = try Connection(16).accept(testChainConfig(testChain(&chain, 9000)), io);
+    var config = testChainConfig(testChain(&chain, 9000));
+    // Longer than the handshake limit, which ends the connection.
+    config.idle_timeout_ns = 120_000_000_000;
+    var server = try Connection(16).accept(config, io);
     defer server.deinit();
     var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     defer client.deinit();
@@ -2398,7 +2401,7 @@ test "crypto retransmit: output to a peer that only acknowledges stays bounded" 
 
     var sent: usize = 0;
     var next_pn: [2]u64 = .{ 0, 0 };
-    while (now < 61_000 * ms and !server.isClosed()) : (now += ms) {
+    while (now < 62_000 * ms and !server.isClosed()) : (now += ms) {
         server.tick(now);
         while (true) {
             const n = server.send(&out, now);
@@ -2420,6 +2423,7 @@ test "crypto retransmit: output to a peer that only acknowledges stays bounded" 
         }
     }
     const saved = @as(usize, server.crypto_send_saved_len[0]) + server.crypto_send_saved_len[1];
+    try std.testing.expect(server.isClosed() and now >= 60_000 * ms);
     try std.testing.expect(server.crypto_released_bytes > 0);
     try std.testing.expect(server.crypto_released_bytes <= 8 * saved);
     // The first flight, the budget, what was released, and one packet per
@@ -2434,7 +2438,7 @@ test "crypto retransmit: a handshake completes with most server packets lost" {
     const config = testChainConfig(testChain(&chain, 6000));
     const sim = try testing.allocator.create(NetSim);
     defer testing.allocator.destroy(sim);
-    for ([_]u64{ 108, 117, 253, 290 }) |seed| {
+    for (0..20) |seed| {
         sim.* = NetSim.init(.{ .delay_ns = 5_000_000, .s2c_loss_pct = 80, .seed = seed });
         var server = try Connection(16).accept(config, io);
         defer server.deinit();
@@ -2498,4 +2502,121 @@ test "crypto retransmit: a client with its ClientHello acknowledged probes with 
     try std.testing.expect(client.loss.sent.get(pn, 0) != null);
     const idx = loss_recovery_mod.SentPacketTable.slotIndex(pn, 0);
     try std.testing.expect(client.loss.sent.frame_info[idx].frames[0] == .ping);
+}
+
+test "crypto retransmit: a client's Initial PINGs use the resend budget" {
+    var client = try Connection(16).connect(.{
+        .insecure_skip_server_verification = true,
+        .idle_timeout_ns = 0,
+    }, std.testing.io);
+    const ms = 1_000_000;
+    var now: i64 = 1000 * ms;
+    var out: [1500]u8 = undefined;
+    var datagrams: usize = 0;
+    var next_pn: u64 = 0;
+    while (now < 62_000 * ms and !client.isClosed()) : (now += ms) {
+        client.tick(now);
+        while (client.send(&out, now) != 0) datagrams += 1;
+        while (next_pn < client.hot.tx_pn[0]) : (next_pn += 1) try ackPacket(&client, @intCast(next_pn), 0);
+    }
+    try std.testing.expect(client.isClosed());
+    // The ClientHello, 64 KiB of PINGs counted as 1200 bytes each, then one
+    // per second.
+    try std.testing.expect(datagrams > 55 and datagrams <= 1 + 55 + 60);
+}
+
+test "handshake: a client does not reset its PTO backoff on an Initial ACK" {
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, std.testing.io);
+    client.current_time_ns = 1_000_000_000;
+    _ = drainSendQueue(&client);
+    client.tick(client.pto_deadline_ns.?);
+    _ = drainSendQueue(&client);
+    try ackPacket(&client, @intCast(client.hot.tx_pn[0] - 1), 0);
+    try std.testing.expectEqual(@as(u32, 1), client.loss.pto_count);
+}
+
+test "handshake: the PTO backoff stops at 8x until the handshake is confirmed" {
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, std.testing.io);
+    client.current_time_ns = 1_000_000_000;
+    _ = drainSendQueue(&client);
+
+    // A PTO that fires.
+    client.loss.pto_count = 5;
+    const fired_ns = client.pto_deadline_ns.?;
+    client.tick(fired_ns);
+    var pto: i64 = @intCast(client.loss.rtt.ptoBase(client.cached_max_ack_delay_ns));
+    try std.testing.expectEqual(fired_ns + 8 * pto, client.pto_deadline_ns.?);
+
+    // A PTO set with nothing in flight.
+    _ = drainSendQueue(&client);
+    var pn: u62 = 0;
+    while (pn < client.hot.tx_pn[0]) : (pn += 1) try ackPacket(&client, pn, 0);
+    try std.testing.expectEqual(@as(u64, 0), client.loss.bytes_in_flight);
+    pto = @intCast(client.loss.rtt.ptoBase(client.cached_max_ack_delay_ns));
+    try std.testing.expectEqual(client.current_time_ns + 8 * pto, client.pto_deadline_ns.?);
+}
+
+test "handshake: a server resets its PTO backoff on an Initial ACK" {
+    const io = std.testing.io;
+    var server = try Connection(16).accept(.{}, io);
+    defer server.deinit();
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
+    defer client.deinit();
+    var out: [1500]u8 = undefined;
+    const now: i64 = 1_000_000_000;
+    while (true) {
+        const n = client.send(&out, now);
+        if (n == 0) break;
+        try server.receive(out[0..n], .{ .v4 = .{ .addr = .{ 127, 0, 0, 1 }, .port = 1000 } }, now, 0, io);
+    }
+    while (server.send(&out, now) != 0) {}
+    server.loss.pto_count = 1;
+    try ackPacket(&server, 0, 0);
+    try std.testing.expectEqual(@as(u32, 0), server.loss.pto_count);
+}
+
+test "handshake: an Initial is not padded in a buffer under 1200 bytes" {
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, std.testing.io);
+    client.current_time_ns = 1_000_000_000;
+    _ = drainSendQueue(&client);
+    try ackPacket(&client, 0, 0);
+    client.tick(client.pto_deadline_ns.?);
+    var out: [600]u8 = undefined;
+    const n = client.send(&out, client.current_time_ns);
+    try std.testing.expect(n > 0 and n < out.len);
+}
+
+test "handshake: a close by the peer or the idle timer is not a handshake timeout" {
+    const closed: Event = .{ .connection_closed = .{ .error_code = 0, .is_app = false } };
+    try std.testing.expect(!closed.connection_closed.handshake_timed_out);
+}
+
+test "handshake: the time limit is reported apart from a close" {
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, std.testing.io);
+    client.tick(1_000_000_000);
+    client.tick(client.handshake_deadline_ns.?);
+    const closed = client.events.pop().?.connection_closed;
+    try std.testing.expect(closed.handshake_timed_out);
+    try std.testing.expectEqual(@as(u62, 0), closed.error_code);
+}
+
+test "send: an ack-eliciting Initial behind an ACK-only one is padded" {
+    const io = std.testing.io;
+    var server = try Connection(16).accept(.{}, io);
+    defer server.deinit();
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
+    defer client.deinit();
+    var out: [1500]u8 = undefined;
+    const now: i64 = 1_000_000_000;
+    while (true) {
+        const n = client.send(&out, now);
+        if (n == 0) break;
+        try server.receive(out[0..n], .{ .v4 = .{ .addr = .{ 127, 0, 0, 1 }, .port = 1000 } }, now, 0, io);
+    }
+    _ = drainSendQueue(&server);
+
+    try server.sendEncryptedAck(0);
+    try server.queueTlsOutput(&test_server_hello);
+    try std.testing.expectEqual(@as(usize, 1200), server.send(&out, now));
+    try std.testing.expectEqual(@as(usize, 0), server.send(&out, now));
 }

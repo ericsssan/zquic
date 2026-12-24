@@ -1360,6 +1360,12 @@ test "address limit: a long certificate chain with losses on both sides" {
     try expectHandshake(filledChain(&chain, 4000), MS, .{ 0b11, 0b100100 }, 5000 * MS, io);
 }
 
+test "address limit: the PTO backoff starts again in the Handshake space" {
+    var chain: [8192]u8 = undefined;
+    // The first datagram of the server and the seventh of the client are lost.
+    try expectHandshake(filledChain(&chain, 2500), 500 * MS, .{ 0b1, 1 << 6 }, 10_000 * MS, testing.io);
+}
+
 test "address limit: a Handshake packet that decrypts lifts it" {
     const io = testing.io;
     var chain: [8192]u8 = undefined;
