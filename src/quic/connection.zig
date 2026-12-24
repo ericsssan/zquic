@@ -167,6 +167,8 @@ pub const CRYPTO_STAGE_FRAG = 1400;
 /// send again (Stream.lost), so nothing is forgotten.
 /// Counters are u8 — changing this above 255 requires updating counter types too.
 const MAX_PENDING_RETX = 128;
+/// Datagrams a PTO sends before the handshake is confirmed (RFC 9002 §6.2.4).
+const PTO_PROBES = 2;
 comptime {
     if (MAX_PENDING_RETX > std.math.maxInt(u8))
         @compileError("MAX_PENDING_RETX exceeds u8 range; update stream_pending_retx_count and crypto_pending_retx_count to u16");
@@ -249,6 +251,10 @@ pub const Config = struct {
     initial_max_stream_data: u64 = flow_control.DEFAULT_MAX_STREAM_DATA,
     /// Maximum idle timeout in nanoseconds (0 = disabled).
     idle_timeout_ns: u64 = 30_000_000_000, // 30s
+    /// Time a handshake has to be confirmed (RFC 9001 §4.1.2), from the first
+    /// datagram sent or received, before the connection is closed without a
+    /// CONNECTION_CLOSE (0 = no limit). It does not depend on the idle timer.
+    handshake_timeout_ns: u64 = 60_000_000_000, // 60s
     /// Enable address validation with Retry tokens (RFC 9000 §8.1).
     validate_addr: bool = false,
     /// 32-byte secret for token derivation via HKDF-Expand.
@@ -706,6 +712,8 @@ pub fn Connection(comptime max_streams: usize) type {
         /// Each PTO cycle continues from where the last left off, ensuring
         /// all CRYPTO data is eventually delivered under amplification limits.
         crypto_retx_pos: [2]usize,
+        /// When a connection whose handshake is not confirmed is closed.
+        handshake_deadline_ns: ?i64 = null,
         /// Buffer storing outgoing CRYPTO data (epochs 0 and 1) for PTO retransmission.
         /// Populated by sendCryptoChunk; retransmitted by the PTO handler in tick().
         /// Sized to match the TLS output buffer so overflow is structurally impossible.
@@ -1173,6 +1181,7 @@ pub fn Connection(comptime max_streams: usize) type {
         /// `ecn_bits` — ECN field of the IP header: 0=not-ECT, 1=ECT(1), 2=ECT(0), 3=CE.
         /// `io`      — I/O handle (needed for TLS key generation).
         pub fn receive(self: *Self, data: []u8, src: SocketAddr, now_ns: i64, ecn_bits: u2, io: std.Io) !void {
+            defer self.armHandshakeDeadline(now_ns);
             self.current_time_ns = now_ns;
             if (data.len > cid_mod.len and data[0] & 0x80 == 0 and
                 self.isRetiredLocalCid(data[1..][0..cid_mod.len])) return;
@@ -1304,6 +1313,7 @@ pub fn Connection(comptime max_streams: usize) type {
         ///
         /// The datagram goes to `sendAddr()`.
         pub fn send(self: *Self, out: []u8, now_ns: i64) usize {
+            self.armHandshakeDeadline(now_ns);
             // RFC 9000 §10.2: draining state — must not send anything.
             if (self.hot.state == .draining) return 0;
             if (self.sq_head == self.sq_tail) {
@@ -1400,6 +1410,33 @@ pub fn Connection(comptime max_streams: usize) type {
             self.bytes_sent += total;
             self.pkts_sent += 1;
             return total;
+        }
+
+        /// A server confirms the handshake when it completes; a client is
+        /// established before its handshake is confirmed.
+        fn awaitsConfirmation(self: *const Self) bool {
+            if (self.handshake_confirmed) return false;
+            return self.hot.state == .handshake or self.hot.state == .established;
+        }
+
+        fn armHandshakeDeadline(self: *Self, now_ns: i64) void {
+            if (self.handshake_deadline_ns != null or !self.awaitsConfirmation()) return;
+            const timeout = self.config.handshake_timeout_ns;
+            if (timeout == 0) return;
+            self.handshake_deadline_ns = now_ns +| @as(i64, @intCast(@min(timeout, std.math.maxInt(i64))));
+        }
+
+        /// The handshake ran out of time: close without sending anything more.
+        fn abandonHandshake(self: *Self) void {
+            self.hot.state = .closed;
+            self.sq_head = self.sq_tail;
+            self.bytes_queued = 0;
+            self.crypto_pending_retx_count = 0;
+            self.tls_pending_hs_len = 0;
+            self.tls_pending_hs_offset = 0;
+            self.idle_deadline_ns = null;
+            self.disarmLossTimers();
+            self.events.push(.{ .connection_closed = .{ .error_code = 0, .is_app = false } });
         }
 
         /// The anti-amplification limit blocks the head of the send queue. The next
@@ -1515,7 +1552,11 @@ pub fn Connection(comptime max_streams: usize) type {
                 self.congestion.pacing.nextSendTime() orelse std.math.maxInt(i64)
             else
                 std.math.maxInt(i64);
-            const m = @min(idle, pto, drain, tl, hsdone, validation, pacing);
+            const handshake = if (self.awaitsConfirmation())
+                self.handshake_deadline_ns orelse std.math.maxInt(i64)
+            else
+                std.math.maxInt(i64);
+            const m = @min(idle, pto, drain, tl, hsdone, validation, pacing, handshake);
             return if (m == std.math.maxInt(i64)) null else m;
         }
 
@@ -1554,11 +1595,12 @@ pub fn Connection(comptime max_streams: usize) type {
 
         /// The sent table reuses the slot of an older packet for `pn`. When that
         /// packet is still unacknowledged, its ACK can no longer be matched, so its
-        /// frames are treated as lost.
+        /// frames are treated as lost. Nothing is queued for Initial and Handshake
+        /// packets: the PTO sends their CRYPTO data from the saved copy.
         fn recoverEvicted(self: *Self, pn: u64, epoch: u8) void {
             const sent = &self.loss.sent;
             const idx = loss_recovery_mod.SentPacketTable.slotIndex(pn, epoch);
-            if (!sent.slots[idx].valid) return;
+            if (epoch < 2 or !sent.slots[idx].valid) return;
             const fi = sent.frame_info[idx];
             var unused: [0]u8 = .{};
             for (fi.frames[0..fi.count]) |f| {
@@ -1581,6 +1623,12 @@ pub fn Connection(comptime max_streams: usize) type {
         /// Can return `peer_addr` to the last validated address (see `path_migrated`).
         pub fn tick(self: *Self, now_ns: i64) void {
             self.current_time_ns = now_ns;
+            self.armHandshakeDeadline(now_ns);
+            if (self.awaitsConfirmation()) {
+                if (self.handshake_deadline_ns) |d| {
+                    if (now_ns >= d) return self.abandonHandshake();
+                }
+            }
 
             // Drain timer: closing/draining → closed.
             if (self.drain_deadline_ns) |d| {
@@ -1687,7 +1735,7 @@ pub fn Connection(comptime max_streams: usize) type {
                             // RFC 9001 §4.9.2 / RFC 9002 §6.2.4: until the handshake is
                             // confirmed the client keeps Handshake keys, so a PTO probes
                             // in the Handshake space with the saved CRYPTO (Finished).
-                            if (!self.handshake_confirmed) self.retransmitCryptoSaved(1);
+                            if (!self.handshake_confirmed) _ = self.probeCrypto(1, PTO_PROBES);
                             // Re-probe outstanding retirements even when the original
                             // packet could not be declared lost (e.g. no ACKs yet).
                             for (&self.cid_retirements) |*slot| {
@@ -1757,14 +1805,23 @@ pub fn Connection(comptime max_streams: usize) type {
                             // Each wasted 149-byte Initial starves the Handshake CRYPTO
                             // retransmit under the 3× amplification limit.
                             const client_has_sh = self.hot.rx_pn_valid[1];
+                            // A PTO sends at most PTO_PROBES datagrams. The saved
+                            // data is sent in turns, from crypto_retx_pos.
+                            const ping = !self.config.is_server and self.txHsKeys() != null;
+                            var initial: usize = 0;
                             if (!client_has_sh) {
-                                self.retransmitCryptoSaved(0);
+                                const more = ping or self.crypto_send_saved_len[1] > 0;
+                                initial = self.probeCrypto(0, if (more) PTO_PROBES - 1 else PTO_PROBES);
                             }
-                            self.retransmitCryptoSaved(1);
+                            var room: usize = PTO_PROBES -| initial;
+                            // The first Handshake packet goes in the PADDING of an
+                            // Initial, where the limit leaves only that.
+                            if (initial > 0 and self.countedPadding() > self.cryptoOverhead(1) + 32) room += 1;
+                            const handshake = self.probeCrypto(1, room);
                             // RFC 9002 §6.2.2.1: with Handshake keys the client probes
                             // in the Handshake space, also while its ClientHello is in
                             // flight. Without them the ClientHello above is the probe.
-                            if (!self.config.is_server) self.queueHandshakePing() catch {};
+                            if (ping and handshake < room) self.queueHandshakePing() catch {};
                             // Schedule next PTO from current time with exponential backoff.
                             // We can't use ptoDeadline() here because last_ack_eliciting_ns
                             // hasn't been updated yet (the retransmit is queued but not yet
@@ -3790,8 +3847,7 @@ pub fn Connection(comptime max_streams: usize) type {
         /// RFC 9002 §6.2.2.1: the client keeps a PTO until the handshake is
         /// confirmed, also with nothing in flight: the server may be at its limit.
         fn probesForConfirmation(self: *const Self) bool {
-            if (self.config.is_server or self.handshake_confirmed) return false;
-            return self.hot.state == .handshake or self.hot.state == .established;
+            return !self.config.is_server and self.awaitsConfirmation();
         }
 
         fn isOwed(self: *Self) bool {
@@ -3958,7 +4014,12 @@ pub fn Connection(comptime max_streams: usize) type {
                     self.queueConnectionClose() catch {};
                 },
                 .crypto_frame => |cf| {
-                    // Queue lost CRYPTO frame for immediate retransmission.
+                    // Queue lost CRYPTO frame for immediate retransmission, once:
+                    // every probe that carried the data can be lost.
+                    for (self.crypto_pending_retx[0..self.crypto_pending_retx_count]) |p| {
+                        if (p.epoch == epoch and p.offset <= cf.offset and
+                            @as(u64, p.offset) + p.len >= @as(u64, cf.offset) + cf.len) return true;
+                    }
                     if (self.crypto_pending_retx_count < MAX_PENDING_RETX) {
                         self.crypto_pending_retx[self.crypto_pending_retx_count] = .{
                             .epoch = epoch,
@@ -4171,6 +4232,12 @@ pub fn Connection(comptime max_streams: usize) type {
                 // Get the chunk from the saved buffer
                 const available = data_len - offset;
                 const chunk_len = @min(len, @min(available, max_chunk));
+                // Within the congestion window; what does not fit waits.
+                if (self.loss.bytes_in_flight + self.bytes_queued + chunk_len + 64 > self.congestion.cwnd) {
+                    self.crypto_pending_retx[remaining] = p;
+                    remaining += 1;
+                    continue;
+                }
                 const chunk = self.crypto_send_saved[epoch][offset..][0..chunk_len];
 
                 // Build and send CRYPTO frame for this lost chunk
@@ -4933,13 +5000,19 @@ pub fn Connection(comptime max_streams: usize) type {
             return chunk_len;
         }
 
+        /// Send saved CRYPTO data for the given epoch again, as far as one PTO does.
+        pub fn retransmitCryptoSaved(self: *Self, comptime epoch: u8) void {
+            _ = self.probeCrypto(epoch, PTO_PROBES);
+        }
+
         /// Retransmit saved CRYPTO data for the given epoch as probe packets.
         /// Chunks large CRYPTO data (e.g., handshake with certificate chain) across multiple packets.
         /// Called by the PTO handler when the handshake stalls (app_keys == null).
-        pub fn retransmitCryptoSaved(self: *Self, comptime epoch: u8) void {
+        /// Queues at most `max_packets` and returns how many.
+        fn probeCrypto(self: *Self, comptime epoch: u8, max_packets: usize) usize {
             comptime std.debug.assert(epoch < 2);
             const data_len = self.crypto_send_saved_len[epoch];
-            if (data_len == 0) return;
+            if (data_len == 0) return 0;
             const data = self.crypto_send_saved[epoch][0..data_len];
 
             const OVERHEAD = self.cryptoOverhead(epoch);
@@ -4951,7 +5024,8 @@ pub fn Connection(comptime max_streams: usize) type {
             if (sent >= data.len) sent = 0; // wrap around
             // One pass over the data: chunks need not end where the pass began.
             var cycled: usize = 0;
-            while (cycled < data.len) {
+            var packets: usize = 0;
+            while (cycled < data.len and packets < max_packets) {
                 // Budget-aware chunk sizing: cap to remaining amplification budget
                 // so partial CRYPTO can be sent even when budget is tight.
                 // Without this, a 754-byte cert chain retransmit silently fails when
@@ -5034,11 +5108,13 @@ pub fn Connection(comptime max_streams: usize) type {
                     self.storeSendMeta(pn, 1, hdr_len + ct_len, true, fi);
                 }
 
+                packets += 1;
                 cycled += chunk.len;
                 sent += chunk.len;
                 if (sent >= data.len) sent = 0;
             }
             self.crypto_retx_pos[epoch] = sent; // save for next PTO
+            return packets;
         }
 
         /// Flush pending Handshake CRYPTO data buffered during amplification limit.

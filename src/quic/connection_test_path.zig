@@ -1467,3 +1467,142 @@ test "address limit: a datagram that does not fit stays queued" {
     try testing.expectEqual(@as(usize, 1200), s.send(&buf, 0));
     try testing.expect(s.bytes_unvalidated_sent <= 3 * s.bytes_unvalidated_recv);
 }
+
+const Stopped = struct {
+    /// Sent by the server after the Handshake packet of the client.
+    bytes: usize = 0,
+    datagrams: usize = 0,
+    /// The most datagrams between two inputs or timers, after the first.
+    burst: usize = 0,
+    received: usize = 0,
+    closed_at: ?i64 = null,
+};
+
+/// The client reads `read` datagrams of the first flight, sends one Handshake
+/// packet and then nothing but that packet again every `keepalive`.
+fn stoppedClient(config: conn_mod.Config, read: usize, keepalive: ?i64, until: i64, io: std.Io) !Stopped {
+    const p = try Pair.create(.server, config, io);
+    defer p.destroy();
+    var buf: [1500]u8 = undefined;
+    var n = p.client.send(&buf, 0);
+    var out = Stopped{ .received = n };
+    try p.server.receive(buf[0..n], CLIENT_ADDR, 0, 0, io);
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        n = p.server.send(&buf, 0);
+        if (n == 0) break;
+        if (i < read) try p.client.receive(buf[0..n], SERVER_ADDR, 0, 0, io);
+    }
+    while (p.client.send(&buf, 0) > 0) {}
+
+    var now: i64 = MS;
+    var next_ack: i64 = now;
+    var first = true;
+    while (now < until and !p.server.isClosed()) {
+        if (now >= next_ack) {
+            try p.client.sendEncryptedAck(1);
+            n = p.client.send(&buf, now);
+            out.received += n;
+            try p.server.receive(buf[0..n], CLIENT_ADDR, now, 0, io);
+            next_ack = if (keepalive) |k| now + k else std.math.maxInt(i64);
+        }
+        p.server.tick(now);
+        var burst: usize = 0;
+        // Pacing can hold a datagram back: ask until the queue is empty.
+        while (true) {
+            n = p.server.send(&buf, now);
+            if (n == 0) break;
+            out.bytes += n;
+            out.datagrams += 1;
+            burst += 1;
+        }
+        if (!first) out.burst = @max(out.burst, burst);
+        first = false;
+        if (p.server.isClosed()) out.closed_at = now;
+        now = @max(now + MS, @min(next_ack, p.server.nextTimeout() orelse next_ack));
+    }
+    return out;
+}
+
+test "handshake: a client that stops gets little and is closed" {
+    const io = testing.io;
+    var chain: [8192]u8 = undefined;
+    for ([_]usize{ 0, 4000, 6500 }) |extra| {
+        const config = if (extra == 0) conn_mod.Config{} else filledChain(&chain, extra);
+        for ([_]usize{ 1, 100 }) |read| {
+            for ([_]?i64{ null, 10_000 * MS, 20_000 * MS }) |keepalive| {
+                const r = try stoppedClient(config, read, keepalive, 300_000 * MS, io);
+                try testing.expect(r.closed_at != null);
+                try testing.expect(r.closed_at.? <= 61_000 * MS);
+                try testing.expect(r.burst <= 2);
+                try testing.expect(r.datagrams <= 600);
+                try testing.expect(r.bytes <= 800_000);
+            }
+        }
+    }
+}
+
+test "handshake: a PTO sends at most two datagrams, also without a time limit" {
+    var chain: [8192]u8 = undefined;
+    var config = filledChain(&chain, 4000);
+    config.handshake_timeout_ns = 0;
+    // More probes than the sent table of the Handshake space holds.
+    const r = try stoppedClient(config, 100, 10_000 * MS, 200_000 * MS, testing.io);
+    try testing.expectEqual(@as(?i64, null), r.closed_at);
+    try testing.expect(r.burst <= 2);
+    try testing.expect(r.datagrams <= 2000);
+}
+
+test "handshake: a client without an answer sends little and is closed" {
+    const io = testing.io;
+    for ([_]bool{ false, true }) |server_hello| {
+        const p = try Pair.create(.server, .{}, io);
+        defer p.destroy();
+        const c = &p.client;
+        // Only the time limit of the handshake is left.
+        c.idle_timeout_i64 = 0;
+        var buf: [1500]u8 = undefined;
+        var n = c.send(&buf, 0);
+        if (server_hello) {
+            try p.server.receive(buf[0..n], CLIENT_ADDR, 0, 0, io);
+            n = p.server.send(&buf, 0);
+            try c.receive(buf[0..n], SERVER_ADDR, 0, 0, io);
+        }
+        while (c.send(&buf, 0) > 0) {}
+        var now: i64 = 0;
+        var datagrams: usize = 0;
+        while (c.nextTimeout()) |t| {
+            now = @max(now + MS, t);
+            try testing.expect(now <= 61_000 * MS);
+            c.tick(now);
+            var burst: usize = 0;
+            while (c.send(&buf, now) > 0) burst += 1;
+            try testing.expect(burst <= 2);
+            datagrams += burst;
+        }
+        try testing.expect(c.hot.state == .closed);
+        try testing.expect(now >= 60_000 * MS);
+        try testing.expect(datagrams <= 600);
+    }
+}
+
+test "handshake: lost CRYPTO data is sent again within the congestion window" {
+    const io = testing.io;
+    const p = try Pair.create(.server, .{}, io);
+    defer p.destroy();
+    var buf: [1500]u8 = undefined;
+    const n = p.client.send(&buf, 0);
+    try p.server.receive(buf[0..n], CLIENT_ADDR, 0, 0, io);
+    const s = &p.server;
+    while (s.send(&buf, 0) > 0) {}
+    s.crypto_pending_retx[0] = .{ .epoch = 1, .offset = 0, .len = 100 };
+    s.crypto_pending_retx_count = 1;
+    s.loss.bytes_in_flight = s.congestion.cwnd;
+    s.drainPendingCryptoRetx();
+    try testing.expectEqual(@as(usize, 0), s.sendQueueLen());
+    try testing.expectEqual(@as(u8, 1), s.crypto_pending_retx_count);
+    s.loss.bytes_in_flight = 0;
+    s.drainPendingCryptoRetx();
+    try testing.expectEqual(@as(usize, 1), s.sendQueueLen());
+    try testing.expectEqual(@as(u8, 0), s.crypto_pending_retx_count);
+}
