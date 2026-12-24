@@ -755,6 +755,8 @@ pub fn Connection(comptime max_streams: usize) type {
         /// Handshake keys and epoch-1 recovery state are kept until then
         /// (RFC 9001 §4.9.2) so a lost client Finished can be resent.
         handshake_confirmed: bool,
+        /// A client has sent a Handshake packet.
+        sent_handshake_packet: bool = false,
         /// First epoch-2 packet number sent with 1-RTT keys (lower ones are
         /// 0-RTT). An ACK at or above it confirms the client's handshake.
         first_1rtt_pn: ?u64,
@@ -1502,6 +1504,13 @@ pub fn Connection(comptime max_streams: usize) type {
             self.handshake_deadline_ns = now_ns +| @as(i64, @intCast(@min(timeout, std.math.maxInt(i64))));
         }
 
+        /// Exponent of the PTO backoff, as a multiple of ptoBase. It stops at 8x
+        /// until the handshake is confirmed and at 32x after it.
+        fn ptoShift(self: *const Self) u6 {
+            const max: u32 = if (self.handshake_confirmed) 5 else 3;
+            return @intCast(@min(self.loss.pto_count, max));
+        }
+
         /// The handshake ran out of time: close without sending anything more.
         fn abandonHandshake(self: *Self) void {
             self.hot.state = .closed;
@@ -1521,7 +1530,7 @@ pub fn Connection(comptime max_streams: usize) type {
         fn armBlockedPto(self: *Self, now_ns: i64) void {
             if (self.pto_deadline_ns != null) return;
             const pto = self.loss.rtt.ptoBase(self.cached_max_ack_delay_ns) *|
-                (@as(u64, 1) << @intCast(@min(self.loss.pto_count, 5)));
+                (@as(u64, 1) << self.ptoShift());
             self.pto_deadline_ns = now_ns +| @as(i64, @intCast(@min(pto, std.math.maxInt(i64))));
         }
 
@@ -1658,6 +1667,12 @@ pub fn Connection(comptime max_streams: usize) type {
                 }
             }
             if (meta.epoch < self.firstLossEpoch()) return;
+            // RFC 9002 §6.4: the client leaves the Initial space with its first
+            // Handshake packet, and the PTO backoff starts again.
+            if (!self.config.is_server and meta.epoch == 1 and !self.sent_handshake_packet) {
+                self.sent_handshake_packet = true;
+                self.loss.resetPtoCount();
+            }
             if (meta.ack_eliciting) self.recoverEvicted(meta.pn, meta.epoch);
             self.loss.onPacketSent(meta.pn, meta.epoch, meta.size, meta.ack_eliciting, now_ns, meta.queued_ns, meta.frame_info);
             for (meta.frame_info.frames[0..meta.frame_info.count]) |fi| {
@@ -1914,7 +1929,7 @@ pub fn Connection(comptime max_streams: usize) type {
                             // deadline-in-the-past stalls.
                             {
                                 const pto_base = self.loss.rtt.ptoBase(self.cached_max_ack_delay_ns);
-                                const shift: u6 = @intCast(@min(self.loss.pto_count, 5));
+                                const shift: u6 = self.ptoShift();
                                 const backoff: u64 = pto_base *| (@as(u64, 1) << shift);
                                 const max_i64: u64 = @as(u64, std.math.maxInt(i64));
                                 self.pto_deadline_ns = self.current_time_ns +| @as(i64, @intCast(@min(backoff, max_i64)));
@@ -3915,7 +3930,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 self.hot.state != .idle and self.hot.state != .closed)
             {
                 const pto = self.loss.rtt.ptoBase(max_ack_delay_ns);
-                const shift: u6 = @intCast(@min(self.loss.pto_count, 5));
+                const shift: u6 = self.ptoShift();
                 const backoff: u64 = pto *| (@as(u64, 1) << shift);
                 const max_i64: u64 = @as(u64, std.math.maxInt(i64));
                 self.pto_deadline_ns = self.current_time_ns +| @as(i64, @intCast(@min(backoff, max_i64)));
@@ -3981,7 +3996,7 @@ pub fn Connection(comptime max_streams: usize) type {
 
         fn nextPtoFromNow(self: *const Self) i64 {
             const backoff = self.loss.rtt.ptoBase(self.cached_max_ack_delay_ns) *|
-                (@as(u64, 1) << @intCast(@min(self.loss.pto_count, 5)));
+                (@as(u64, 1) << self.ptoShift());
             return self.current_time_ns +| @as(i64, @intCast(@min(backoff, std.math.maxInt(i64))));
         }
 

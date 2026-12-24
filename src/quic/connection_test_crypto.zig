@@ -2504,7 +2504,7 @@ test "crypto retransmit: a client with its ClientHello acknowledged probes with 
     try std.testing.expect(client.loss.sent.frame_info[idx].frames[0] == .ping);
 }
 
-test "crypto retransmit: a client's Initial PINGs to a peer that only acknowledges stay bounded" {
+test "crypto retransmit: a client's Initial PINGs use the resend budget" {
     var client = try Connection(16).connect(.{
         .insecure_skip_server_verification = true,
         .idle_timeout_ns = 0,
@@ -2516,13 +2516,13 @@ test "crypto retransmit: a client's Initial PINGs to a peer that only acknowledg
     var next_pn: u64 = 0;
     while (now < 62_000 * ms and !client.isClosed()) : (now += ms) {
         client.tick(now);
-        while (next_pn < client.hot.tx_pn[0]) : (next_pn += 1) try ackPacket(&client, @intCast(next_pn), 0);
         while (client.send(&out, now) != 0) datagrams += 1;
+        while (next_pn < client.hot.tx_pn[0]) : (next_pn += 1) try ackPacket(&client, @intCast(next_pn), 0);
     }
     try std.testing.expect(client.isClosed());
     // The ClientHello, 64 KiB of PINGs counted as 1200 bytes each, then one
     // per second.
-    try std.testing.expect(datagrams <= 1 + 55 + 60);
+    try std.testing.expect(datagrams > 55 and datagrams <= 1 + 55 + 60);
 }
 
 test "handshake: a client does not reset its PTO backoff on an Initial ACK" {
@@ -2533,6 +2533,62 @@ test "handshake: a client does not reset its PTO backoff on an Initial ACK" {
     _ = drainSendQueue(&client);
     try ackPacket(&client, @intCast(client.hot.tx_pn[0] - 1), 0);
     try std.testing.expectEqual(@as(u32, 1), client.loss.pto_count);
+}
+
+test "handshake: the PTO backoff stops at 8x until the handshake is confirmed" {
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, std.testing.io);
+    client.current_time_ns = 1_000_000_000;
+    _ = drainSendQueue(&client);
+
+    // A PTO that fires.
+    client.loss.pto_count = 5;
+    const fired_ns = client.pto_deadline_ns.?;
+    client.tick(fired_ns);
+    var pto: i64 = @intCast(client.loss.rtt.ptoBase(client.cached_max_ack_delay_ns));
+    try std.testing.expectEqual(fired_ns + 8 * pto, client.pto_deadline_ns.?);
+
+    // A PTO set with nothing in flight.
+    _ = drainSendQueue(&client);
+    var pn: u62 = 0;
+    while (pn < client.hot.tx_pn[0]) : (pn += 1) try ackPacket(&client, pn, 0);
+    try std.testing.expectEqual(@as(u64, 0), client.loss.bytes_in_flight);
+    pto = @intCast(client.loss.rtt.ptoBase(client.cached_max_ack_delay_ns));
+    try std.testing.expectEqual(client.current_time_ns + 8 * pto, client.pto_deadline_ns.?);
+}
+
+test "handshake: a server resets its PTO backoff on an Initial ACK" {
+    const io = std.testing.io;
+    var server = try Connection(16).accept(.{}, io);
+    defer server.deinit();
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
+    defer client.deinit();
+    var out: [1500]u8 = undefined;
+    const now: i64 = 1_000_000_000;
+    while (true) {
+        const n = client.send(&out, now);
+        if (n == 0) break;
+        try server.receive(out[0..n], .{ .v4 = .{ .addr = .{ 127, 0, 0, 1 }, .port = 1000 } }, now, 0, io);
+    }
+    while (server.send(&out, now) != 0) {}
+    server.loss.pto_count = 1;
+    try ackPacket(&server, 0, 0);
+    try std.testing.expectEqual(@as(u32, 0), server.loss.pto_count);
+}
+
+test "handshake: an Initial is not padded in a buffer under 1200 bytes" {
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, std.testing.io);
+    client.current_time_ns = 1_000_000_000;
+    _ = drainSendQueue(&client);
+    try ackPacket(&client, 0, 0);
+    client.tick(client.pto_deadline_ns.?);
+    var out: [600]u8 = undefined;
+    const n = client.send(&out, client.current_time_ns);
+    try std.testing.expect(n > 0 and n < out.len);
+}
+
+test "handshake: a close by the peer or the idle timer is not a handshake timeout" {
+    const closed: Event = .{ .connection_closed = .{ .error_code = 0, .is_app = false } };
+    try std.testing.expect(!closed.connection_closed.handshake_timed_out);
 }
 
 test "handshake: the time limit is reported apart from a close" {

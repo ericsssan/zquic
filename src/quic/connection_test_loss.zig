@@ -545,6 +545,7 @@ fn blockedServer(io: std.Io, case: Blocked) !*Receiver {
     errdefer r.destroy();
     const c = &r.conn;
     c.pmtud_next_probe_ns = std.math.maxInt(i64);
+    c.handshake_confirmed = true;
     try r.deliver(0, &.{.ping}, io);
     try c.streamSend(0, &@as([1000]u8, @splat(5)), true);
     var out: [1500]u8 = undefined;
