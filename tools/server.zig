@@ -155,6 +155,14 @@ const FileTransfer = struct {
     h3_headers_sent: bool = false,
 };
 
+/// Join the web root and a request path. Returns null unless the request path
+/// starts with '/' and is free of "..", and if the result does not fit `buf`.
+fn requestFilePath(buf: []u8, www: []const u8, req_path: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, req_path, "/")) return null;
+    if (std.mem.indexOf(u8, req_path, "..") != null) return null;
+    return std.fmt.bufPrint(buf, "{s}{s}", .{ www, req_path }) catch null;
+}
+
 /// Extract the DCID from a QUIC packet's first few bytes.
 /// Returns null if the packet is malformed or too short.
 fn extractDcid(data: []const u8) ?[CID_LEN]u8 {
@@ -941,16 +949,9 @@ fn startTransfer(slot: *ConnSlot, stream_id: u62, www: []const u8, io: std.Io) v
     };
     const path = req[4..eol]; // e.g. "/index.html"
 
-    // Reject path traversal: any component containing ".." is forbidden.
-    if (std.mem.indexOf(u8, path, "..") != null) {
-        consumeFn(st, is_inline, req.len);
-        conn.streamSend(stream_id, &.{}, true) catch {};
-        return;
-    }
-
     // Build full path, then release borrow (path copied to full_path_buf).
     var full_path_buf: [512]u8 = undefined;
-    const full_path = std.fmt.bufPrint(&full_path_buf, "{s}{s}", .{ www, path }) catch {
+    const full_path = requestFilePath(&full_path_buf, www, path) orelse {
         consumeFn(st, is_inline, req.len);
         conn.streamSend(stream_id, &.{}, true) catch {};
         return;
@@ -1254,15 +1255,13 @@ fn startTransferH3(slot: *ConnSlot, stream_id: u62, www: []const u8, io: std.Io)
         release(st, is_inline, req_data.len);
         return;
     };
-    if (std.mem.indexOf(u8, req_path, "..") != null) {
-        release(st, is_inline, req_data.len);
-        return;
-    }
-
     // Build filesystem path, then release ring buffer.
     var full_path_buf: [512]u8 = undefined;
-    const full_path = std.fmt.bufPrint(&full_path_buf, "{s}{s}", .{ www, req_path }) catch {
+    const full_path = requestFilePath(&full_path_buf, www, req_path) orelse {
         release(st, is_inline, req_data.len);
+        var hdr_buf: [128]u8 = undefined;
+        const hdr_len = buildH3Headers(&hdr_buf, 404);
+        conn.streamSend(stream_id, hdr_buf[0..hdr_len], true) catch {};
         return;
     };
     release(st, is_inline, req_data.len);
@@ -1643,6 +1642,72 @@ test "server: retired CID no longer maps to the connection slot" {
     try std.testing.expect(findConnByDcid(&slots, alternate, true) == null);
     try std.testing.expect(isRetiredDcid(&slots, alternate));
     try std.testing.expect(!isRetiredDcid(&slots, primary));
+}
+
+/// Deliver `request` on stream 0 of an established connection and pass it to
+/// `start`. With a `file_path`, check the transfer it created. Without one, check
+/// that no transfer was created and that the stream ended after `response`.
+fn expectRequest(
+    start: *const fn (*ConnSlot, u62, []const u8, std.Io) void,
+    request: []const u8,
+    file_path: ?[]const u8,
+    response: []const u8,
+) !void {
+    var slots: [MAX_CONNS]?*ConnSlot = @splat(null);
+    const slot = try allocateSlot(&slots, .{}, std.testing.io);
+    defer freeSlot(&slots[0], std.testing.io);
+    const keys: quic.crypto.PacketKeys = .{ .key = @splat(1), .iv = @splat(2), .hp = @splat(3), .suite = .aes_128_gcm };
+    slot.conn.app_keys = .{ .client = keys, .server = keys };
+    slot.conn.hot.state = .established;
+    const st = (try slot.conn.streams.getOrCreate(0)).?;
+    try st.receiveData(0, request, true);
+    start(slot, 0, "/www", std.testing.io);
+    const t = &slot.transfers[0];
+    if (file_path) |path| {
+        try std.testing.expect(t.active);
+        try std.testing.expectEqualStrings(path, t.path[0..t.path_len]);
+        try std.testing.expect(!st.send_fin);
+    } else {
+        try std.testing.expect(!t.active);
+        try std.testing.expect(st.send_fin);
+        var sent: [128]u8 = undefined;
+        const sent_len = st.getSendData(0, &sent);
+        try std.testing.expectEqualSlices(u8, response, sent[0..sent_len]);
+    }
+}
+
+/// A request path too long for the file path buffer.
+const long_request_path: [513]u8 = "/".* ++ @as([512]u8, @splat('a'));
+
+test "server: HTTP/0.9 serves an absolute path and ends the stream of a refused one" {
+    try expectRequest(startTransfer, "GET /file\r\n", "/www/file", "");
+    const refused = [_][]const u8{ "file", "", "/../file", &long_request_path };
+    for (refused) |path| {
+        var buf: [600]u8 = undefined;
+        const request = try std.fmt.bufPrint(&buf, "GET {s}\r\n", .{path});
+        try expectRequest(startTransfer, request, null, "");
+    }
+}
+
+test "server: HTTP/3 serves an absolute path and answers a refused one with 404" {
+    var response: [128]u8 = undefined;
+    const response_len = buildH3Headers(&response, 404);
+    const cases = [_]struct { path: []const u8, file_path: ?[]const u8 }{
+        .{ .path = "/file", .file_path = "/www/file" },
+        .{ .path = "file", .file_path = null },
+        .{ .path = "", .file_path = null },
+        .{ .path = "/../file", .file_path = null },
+        .{ .path = &long_request_path, .file_path = null },
+    };
+    for (cases) |case| {
+        var block: [600]u8 = undefined;
+        const fields = [_]qpack.Field{.{ .name = ":path", .value = case.path }};
+        const block_len = try qpack.encoder.encode(&fields, &block, null);
+        var request: [640]u8 = undefined;
+        const header_len = try http3.frame.writeHeader(&request, http3.FrameType.headers, block_len);
+        @memcpy(request[header_len..][0..block_len], block[0..block_len]);
+        try expectRequest(startTransferH3, request[0 .. header_len + block_len], case.file_path, response[0..response_len]);
+    }
 }
 
 test "server: ipToSocketAddr maps IPv4 address to v4 socket addr" {
