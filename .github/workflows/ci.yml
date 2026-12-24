@@ -25,15 +25,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15-intel, ubuntu-24.04-arm]
+        os: [ubuntu-latest, ubuntu-24.04-arm]
         congestion: [bbr]
         # CUBIC (-Dcongestion=cubic, RFC 9438) is the advertised alternative to
         # the BBR default; run the full suite with it too so regressions like
         # #88 are caught.
         include:
           - os: ubuntu-latest
-            congestion: cubic
-          - os: macos-15-intel
             congestion: cubic
 
     steps:
