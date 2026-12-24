@@ -884,7 +884,7 @@ fn finishH3Headers(d: *Download) void {
     if (d.h3_hdr_block_overflow) return;
     var fields: [64]qpack.Field = undefined;
     var strings: [2048]u8 = undefined;
-    const fc = qpack.decoder.decode(d.h3_hdr_block[0..d.h3_hdr_block_len], &fields, &strings, null, 0) catch return;
+    const fc = qpack.decoder.decode(d.h3_hdr_block[0..d.h3_hdr_block_len], &fields, &strings, null) catch return;
     for (fields[0..fc]) |f| {
         if (std.mem.eql(u8, f.name, ":status")) {
             d.status = std.fmt.parseInt(u16, f.value, 10) catch null;

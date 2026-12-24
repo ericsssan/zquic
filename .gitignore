@@ -9,3 +9,4 @@ certs/
 # Bounded-fuzz job scratch (zig fuzzer log dir + captured output)
 tmp/
 fuzz.log
+zig-pkg/
