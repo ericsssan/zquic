@@ -31,6 +31,8 @@ pub const NetSimConfig = struct {
     delay_ns: i64 = 25_000_000, // 25ms → 50ms RTT
     /// Packet loss probability [0..100].
     loss_pct: u8 = 0,
+    /// Probability for server to client packets instead of `loss_pct`.
+    s2c_loss_pct: ?u8 = null,
     /// Byte corruption probability [0..100].
     corruption_pct: u8 = 0,
     /// Reorder probability [0..100]. Affected packets get 2× extra delay.
@@ -71,9 +73,10 @@ pub const NetSim = struct {
         if (self.now_ns >= self.config.outage_from_ns and self.now_ns < self.config.outage_until_ns) return;
 
         // Loss: randomly drop the packet
-        if (self.config.loss_pct > 0) {
+        const loss_pct = if (dir == .s2c) self.config.s2c_loss_pct orelse self.config.loss_pct else self.config.loss_pct;
+        if (loss_pct > 0) {
             const roll = self.prng.random().intRangeAtMost(u8, 0, 99);
-            if (roll < self.config.loss_pct) return;
+            if (roll < loss_pct) return;
         }
 
         var pkt = &self.queue[self.queue_len];

@@ -2324,6 +2324,126 @@ test "crypto retransmit: a Handshake packet counts its size against the budget" 
     try std.testing.expectEqual(@as(u32, @intCast(sent)), server.crypto_resent_bytes);
 }
 
+test "crypto retransmit: an ACK releases budget for data it is the first to acknowledge" {
+    var conn = try Connection(16).accept(.{}, std.testing.io);
+    conn.current_time_ns = 1_000_000_000;
+    // Two messages of one Initial packet each.
+    var server_hello: [1000]u8 = @splat(0xab);
+    server_hello[0] = 0x02;
+    std.mem.writeInt(u24, server_hello[1..4], server_hello.len - 4, .big);
+    try conn.queueTlsOutput(&server_hello);
+    try conn.queueTlsOutput(&server_hello);
+    try std.testing.expectEqual(@as(usize, 2), drainSendQueue(&conn));
+    for (0..100) |_| {
+        conn.retransmitCryptoSaved(0);
+        _ = drainSendQueue(&conn);
+    }
+    conn.retransmitCryptoSaved(0);
+    try std.testing.expectEqual(@as(usize, 0), drainSendQueue(&conn));
+
+    try ackPacket(&conn, 0, 0);
+    const released = conn.crypto_released_bytes;
+    try std.testing.expectEqual(@as(u32, 8 * server_hello.len), released);
+    conn.retransmitCryptoSaved(0);
+    try std.testing.expect(drainSendQueue(&conn) > 0);
+
+    // The same packet again releases nothing.
+    try ackPacket(&conn, 0, 0);
+    try std.testing.expectEqual(released, conn.crypto_released_bytes);
+
+    try ackPacket(&conn, 1, 0);
+    try std.testing.expectEqual(@as(u32, 16 * server_hello.len), conn.crypto_released_bytes);
+    // Neither does another packet with the same data, or one that was not sent.
+    try ackPacket(&conn, 2, 0);
+    try std.testing.expectError(error.ProtocolViolation, ackPacket(&conn, @intCast(conn.hot.tx_pn[0]), 0));
+    try std.testing.expectEqual(@as(u32, 16 * server_hello.len), conn.crypto_released_bytes);
+}
+
+/// The leaf and one more entry of `extra` bytes.
+fn testChain(buf: []u8, comptime extra: usize) []u8 {
+    const leaf = @embedFile("testdata/pki/leaf.der");
+    const len = 3 + leaf.len + 2 + 3 + extra + 2;
+    @memset(buf[0..len], 0);
+    std.mem.writeInt(u24, buf[0..3], leaf.len, .big);
+    @memcpy(buf[3..][0..leaf.len], leaf);
+    std.mem.writeInt(u24, buf[3 + leaf.len + 2 ..][0..3], extra, .big);
+    return buf[0..len];
+}
+
+fn testChainConfig(chain: []u8) Config {
+    return .{
+        .cert_der = @embedFile("testdata/pki/leaf.der"),
+        .cert_seed = @embedFile("testdata/pki/leaf.scalar").*,
+        .cert_key_algorithm = .p256,
+        .cert_chain = chain,
+    };
+}
+
+test "crypto retransmit: output to a peer that only acknowledges stays bounded" {
+    const io = std.testing.io;
+    var chain: [10000]u8 = undefined;
+    var server = try Connection(16).accept(testChainConfig(testChain(&chain, 9000)), io);
+    defer server.deinit();
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
+    defer client.deinit();
+    var out: [1500]u8 = undefined;
+    const ms = 1_000_000;
+    var now: i64 = 1000 * ms;
+    while (true) {
+        const n = client.send(&out, now);
+        if (n == 0) break;
+        try server.receive(out[0..n], .{ .v4 = .{ .addr = .{ 127, 0, 0, 1 }, .port = 1000 } }, now, 0, io);
+    }
+    server.path_validated = true;
+
+    var sent: usize = 0;
+    var next_pn: [2]u64 = .{ 0, 0 };
+    while (now < 61_000 * ms and !server.isClosed()) : (now += ms) {
+        server.tick(now);
+        while (true) {
+            const n = server.send(&out, now);
+            if (n == 0) break;
+            sent += n;
+        }
+        // Acknowledge each packet on its own, but none with the start of the data.
+        for (0..2) |epoch| {
+            while (next_pn[epoch] < server.hot.tx_pn[epoch]) : (next_pn[epoch] += 1) {
+                const pn = next_pn[epoch];
+                if (server.loss.sent.get(pn, @intCast(epoch)) == null) continue;
+                const fi = server.loss.sent.frame_info[loss_recovery_mod.SentPacketTable.slotIndex(pn, @intCast(epoch))];
+                for (fi.frames[0..fi.count]) |f| {
+                    if (f != .crypto_frame or f.crypto_frame.offset == 0) continue;
+                    try ackPacket(&server, @intCast(pn), @intCast(epoch));
+                    break;
+                }
+            }
+        }
+    }
+    const saved = @as(usize, server.crypto_send_saved_len[0]) + server.crypto_send_saved_len[1];
+    try std.testing.expect(server.crypto_released_bytes > 0);
+    try std.testing.expect(server.crypto_released_bytes <= 8 * saved);
+    // The first flight, the budget, what was released, and one packet per
+    // second in each epoch after that.
+    try std.testing.expect(sent <= saved + @max(8 * saved, 64 * 1024) + 8 * saved + 2 * 61 * 1200);
+}
+
+test "crypto retransmit: a handshake completes with most server packets lost" {
+    const testing = std.testing;
+    const io = testing.io;
+    var chain: [7000]u8 = undefined;
+    const config = testChainConfig(testChain(&chain, 6000));
+    const sim = try testing.allocator.create(NetSim);
+    defer testing.allocator.destroy(sim);
+    for ([_]u64{ 108, 117, 253, 290 }) |seed| {
+        sim.* = NetSim.init(.{ .delay_ns = 5_000_000, .s2c_loss_pct = 80, .seed = seed });
+        var server = try Connection(16).accept(config, io);
+        defer server.deinit();
+        var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
+        defer client.deinit();
+        try testing.expect(try sim.runPairHandshake(&client, &server, io));
+    }
+}
+
 /// Complete a handshake although every packet of `outage` is lost, after one
 /// side has used up its CRYPTO resend budget.
 fn expectHandshakeAfterOutage(server_config: Config, delay_ns: i64, from_ns: i64, len_ns: i64, budget_of_server: bool) !void {

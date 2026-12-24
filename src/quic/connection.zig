@@ -182,8 +182,11 @@ const MIN_RETX_DATA = 1200 - 60;
 /// A handshake's budget for sending saved CRYPTO data again: this many times
 /// the saved length, or CRYPTO_RESEND_MIN bytes if that is more. A packet counts
 /// its size, an Initial no less than the 1200 bytes it is padded to. With the
-/// budget used up, each epoch sends one such packet per CRYPTO_SLOW_INTERVAL_NS.
+/// budget used up, each epoch sends one such packet per CRYPTO_SLOW_INTERVAL_NS,
+/// which does not use budget. An ACK releases CRYPTO_RELEASE_FACTOR bytes of
+/// budget for each byte of saved data that it is the first to acknowledge.
 const CRYPTO_RESEND_FACTOR = 8;
+const CRYPTO_RELEASE_FACTOR = 8;
 const CRYPTO_RESEND_MIN = 64 * 1024;
 const CRYPTO_SLOW_INTERVAL_NS = 1_000_000_000;
 
@@ -195,8 +198,16 @@ const AckedCrypto = struct {
     ranges: [16]Range = undefined,
     count: u8 = 0,
 
-    fn add(self: *AckedCrypto, start: u32, end: u32) void {
-        if (start >= end) return;
+    fn total(self: *const AckedCrypto) u32 {
+        var bytes: u32 = 0;
+        for (self.ranges[0..self.count]) |r| bytes += r.end - r.start;
+        return bytes;
+    }
+
+    /// Returns how many bytes are recorded that were not before.
+    fn add(self: *AckedCrypto, start: u32, end: u32) u32 {
+        if (start >= end) return 0;
+        const before = self.total();
         var merged: Range = .{ .start = start, .end = end };
         var first: usize = 0;
         while (first < self.count and self.ranges[first].end < merged.start) first += 1;
@@ -207,7 +218,7 @@ const AckedCrypto = struct {
         }
         const count: usize = self.count;
         const new_count = count - (last - first) + 1;
-        if (new_count > self.ranges.len) return;
+        if (new_count > self.ranges.len) return 0;
         if (last == first) {
             std.mem.copyBackwards(Range, self.ranges[first + 1 .. new_count], self.ranges[first..count]);
         } else {
@@ -215,6 +226,7 @@ const AckedCrypto = struct {
         }
         self.ranges[first] = merged;
         self.count = @intCast(new_count);
+        return self.total() - before;
     }
 
     /// The first part of [from, to) that is not acknowledged.
@@ -766,6 +778,8 @@ pub fn Connection(comptime max_streams: usize) type {
         crypto_acked: [2]AckedCrypto = .{ .{}, .{} },
         /// What this handshake has used of its CRYPTO resend budget.
         crypto_resent_bytes: u32 = 0,
+        /// Budget that acknowledgements of saved CRYPTO data released.
+        crypto_released_bytes: u32 = 0,
         /// When saved CRYPTO data of each epoch was last sent again.
         crypto_resent_ns: [2]?i64 = .{ null, null },
         /// When a connection whose handshake is not confirmed is closed.
@@ -3904,21 +3918,31 @@ pub fn Connection(comptime max_streams: usize) type {
             for (result.acked_frames[0..result.acked_frame_count]) |fi| {
                 for (fi.frames[0..fi.count]) |f| {
                     if (f != .crypto_frame) continue;
-                    const start: u32 = @intCast(@min(f.crypto_frame.offset, self.crypto_send_saved[epoch].len));
-                    self.crypto_acked[epoch].add(start, start + f.crypto_frame.len);
+                    const saved_len: u64 = self.crypto_send_saved_len[epoch];
+                    const offset: u64 = f.crypto_frame.offset;
+                    const start: u32 = @intCast(@min(offset, saved_len));
+                    const end: u32 = @intCast(@min(offset + f.crypto_frame.len, saved_len));
+                    const newly = self.crypto_acked[epoch].add(start, end);
+                    self.crypto_released_bytes +|= newly * CRYPTO_RELEASE_FACTOR;
                 }
             }
         }
 
         fn noteCryptoResent(self: *Self, epoch: u8, size: usize) void {
-            self.crypto_resent_bytes +|= @intCast(if (epoch == 0) @max(size, 1200) else size);
+            if (self.hasCryptoBudget())
+                self.crypto_resent_bytes +|= @intCast(if (epoch == 0) @max(size, 1200) else size);
             self.crypto_resent_ns[epoch] = self.current_time_ns;
+        }
+
+        fn hasCryptoBudget(self: *const Self) bool {
+            const saved: u32 = @as(u32, self.crypto_send_saved_len[0]) + self.crypto_send_saved_len[1];
+            const budget = @max(saved * CRYPTO_RESEND_FACTOR, CRYPTO_RESEND_MIN) +| self.crypto_released_bytes;
+            return self.crypto_resent_bytes < budget;
         }
 
         /// True while saved CRYPTO data may still be sent again.
         fn mayResendCrypto(self: *const Self, epoch: u8) bool {
-            const saved: u32 = @as(u32, self.crypto_send_saved_len[0]) + self.crypto_send_saved_len[1];
-            if (self.crypto_resent_bytes < @max(saved * CRYPTO_RESEND_FACTOR, CRYPTO_RESEND_MIN)) return true;
+            if (self.hasCryptoBudget()) return true;
             const last = self.crypto_resent_ns[epoch] orelse return true;
             return self.current_time_ns -| last >= CRYPTO_SLOW_INTERVAL_NS;
         }
@@ -6567,22 +6591,24 @@ test "stateless reset: the token of a server with an empty connection ID is kept
 
 test "connection: acknowledged CRYPTO ranges merge and leave the rest to send" {
     var acked: AckedCrypto = .{};
-    acked.add(100, 200);
-    acked.add(300, 400);
-    acked.add(0, 50);
+    _ = acked.add(100, 200);
+    _ = acked.add(300, 400);
+    _ = acked.add(0, 50);
     try std.testing.expectEqual(@as(u8, 3), acked.count);
     try std.testing.expectEqual(@as(usize, 50), acked.unacked(0, 500).?.start);
     try std.testing.expectEqual(@as(usize, 100), acked.unacked(0, 500).?.end);
     try std.testing.expectEqual(@as(usize, 400), acked.unacked(300, 500).?.start);
     try std.testing.expect(acked.unacked(110, 190) == null);
-    acked.add(50, 320);
+    try std.testing.expectEqual(@as(u32, 150), acked.add(50, 320));
+    try std.testing.expectEqual(@as(u32, 0), acked.add(60, 300));
     try std.testing.expectEqual(@as(u8, 1), acked.count);
     try std.testing.expectEqual(@as(usize, 400), acked.unacked(0, 500).?.start);
 
     var full: AckedCrypto = .{};
-    for (0..20) |i| full.add(@intCast(i * 10), @intCast(i * 10 + 5));
+    for (0..20) |i| _ = full.add(@intCast(i * 10), @intCast(i * 10 + 5));
     try std.testing.expectEqual(@as(u8, 16), full.count);
-    full.add(5, 10);
+    try std.testing.expectEqual(@as(u32, 0), full.add(500, 510));
+    try std.testing.expectEqual(@as(u32, 5), full.add(5, 10));
     try std.testing.expectEqual(@as(u8, 15), full.count);
     try std.testing.expectEqual(@as(usize, 15), full.unacked(0, 500).?.start);
 }
