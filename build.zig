@@ -47,17 +47,8 @@ pub fn build(b: *std.Build) void {
 
     // zhttp3 dependency (HTTP/3 + QPACK)
     const zhttp3_dep = b.dependency("zhttp3", .{ .target = target, .optimize = optimize });
-    const qpack_mod = b.createModule(.{
-        .root_source_file = zhttp3_dep.path("src/qpack/root.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const http3_mod = b.createModule(.{
-        .root_source_file = zhttp3_dep.path("src/http3/root.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    http3_mod.addImport("qpack", qpack_mod);
+    const qpack_mod = zhttp3_dep.module("qpack");
+    const http3_mod = zhttp3_dep.module("http3");
 
     // Interop server
     const server_mod = b.createModule(.{

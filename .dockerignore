@@ -5,3 +5,4 @@ zig-out
 .github
 .claude
 .serena
+zig-pkg
