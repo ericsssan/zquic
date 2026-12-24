@@ -74,7 +74,9 @@ pub const EVENT_QUEUE_DEPTH = 256;
 pub const Event = union(enum) {
     stream_data: struct { stream_id: u62 },
     stream_reset: struct { stream_id: u62, error_code: u62 },
-    connection_closed: struct { error_code: u62, is_app: bool },
+    /// `handshake_timed_out`: closed by Config.handshake_timeout_ns, without a
+    /// CONNECTION_CLOSE from either side.
+    connection_closed: struct { error_code: u62, is_app: bool, handshake_timed_out: bool = false },
     connected,
     stop_sending: struct { stream_id: u62, error_code: u62 },
     /// `peer_addr` changed: receive() followed the peer to a new address or back to
@@ -184,7 +186,8 @@ const MIN_RETX_DATA = 1200 - 60;
 /// its size, an Initial no less than the 1200 bytes it is padded to. With the
 /// budget used up, each epoch sends one such packet per CRYPTO_SLOW_INTERVAL_NS,
 /// which does not use budget. An ACK releases CRYPTO_RELEASE_FACTOR bytes of
-/// budget for each byte of saved data that it is the first to acknowledge.
+/// budget for each byte of saved data that it is the first to acknowledge. The
+/// Initial PINGs a client probes with use the same budget.
 const CRYPTO_RESEND_FACTOR = 8;
 const CRYPTO_RELEASE_FACTOR = 8;
 const CRYPTO_RESEND_MIN = 64 * 1024;
@@ -1417,7 +1420,8 @@ pub fn Connection(comptime max_streams: usize) type {
             var total = @min(slot.len, out.len);
             // RFC 9000 §14.1: datagrams carrying ack-eliciting Initial packets
             // MUST be at least 1200 bytes.
-            const min_len: usize = if (meta.epoch == 0 and meta.ack_eliciting and out.len >= 1200) 1200 else 0;
+            // A coalesced packet can raise it.
+            var min_len: usize = if (meta.epoch == 0 and meta.ack_eliciting and out.len >= 1200) 1200 else 0;
             // RFC 9000 §8.1: the whole datagram counts against the limit of an
             // unvalidated address. One that does not fit stays queued.
             const limited = !self.path_validated and self.bytes_unvalidated_recv > 0 and
@@ -1452,8 +1456,10 @@ pub fn Connection(comptime max_streams: usize) type {
                     const next_slot = &self.sq[self.sq_head & mask];
                     if (total + next_slot.len > out.len) break;
                     const counted = charged + next_meta.charged;
-                    if (limited and @max(total + next_slot.len, min_len) -| counted > room) break;
+                    const next_min_len: usize = if (next_meta.epoch == 0 and next_meta.ack_eliciting and out.len >= 1200) 1200 else min_len;
+                    if (limited and @max(total + next_slot.len, next_min_len) -| counted > room) break;
                     charged = counted;
+                    min_len = next_min_len;
                     @memcpy(out[total..][0..next_slot.len], next_slot.buf[0..next_slot.len]);
                     self.recordSent(next_meta, now_ns);
                     if (next_meta.ack_eliciting) {
@@ -1506,7 +1512,7 @@ pub fn Connection(comptime max_streams: usize) type {
             self.tls_pending_hs_offset = 0;
             self.idle_deadline_ns = null;
             self.disarmLossTimers();
-            self.events.push(.{ .connection_closed = .{ .error_code = 0, .is_app = false } });
+            self.events.push(.{ .connection_closed = .{ .error_code = 0, .is_app = false, .handshake_timed_out = true } });
         }
 
         /// The anti-amplification limit blocks the head of the send queue. The next
@@ -1896,9 +1902,10 @@ pub fn Connection(comptime max_streams: usize) type {
                             // ClientHello probes with an Initial PING, so that a
                             // server at its limit can go on.
                             if (!self.config.is_server and !client_has_sh and initial == 0 and
-                                self.txHsKeys() == null and self.crypto_send_saved_len[0] > 0)
+                                self.txHsKeys() == null and self.crypto_send_saved_len[0] > 0 and
+                                self.mayResendCrypto(0))
                             {
-                                self.queueInitialPing() catch {};
+                                if (self.queueInitialPing()) |_| self.noteCryptoResent(0, 1200) else |_| {}
                             }
                             // Schedule next PTO from current time with exponential backoff.
                             // We can't use ptoDeadline() here because last_ack_eliciting_ns
@@ -3854,7 +3861,9 @@ pub fn Connection(comptime max_streams: usize) type {
                     result.largest_acked_sent_ns,
                     self.current_time_ns,
                 );
-                self.loss.resetPtoCount();
+                // RFC 9002 §6.2.1: an Initial ACK does not tell a client that the
+                // server has validated its address, so its backoff stays.
+                if (self.config.is_server or epoch != 0) self.loss.resetPtoCount();
             }
 
             // One congestion event per loss detection (RFC 9438 §5.6)
