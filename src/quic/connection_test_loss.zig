@@ -1296,6 +1296,8 @@ test "timer: a waiting PATH_CHALLENGE is repeated by the backoff only" {
     for (1..201) |pn| {
         r.now += 10_000_000;
         try r.deliver(@intCast(pn), &.{.ping}, io);
+        // Answers to the datagram: the ACK goes with the challenge, not counted here.
+        while (c.send(&out, r.now) > 0) {}
         if (c.nextTimeout().? <= r.now) c.tick(r.now);
         while (c.sq_head != c.sq_tail) {
             const is_challenge = c.sq_meta[c.sq_head & mask].path_frame == .challenge;

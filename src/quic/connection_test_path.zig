@@ -1011,6 +1011,91 @@ fn deliverAll(p: *Pair, addr: SocketAddr, total: usize, io: std.Io) !void {
     return error.TransferStalled;
 }
 
+/// The peer moves to `addr` and sends a 5-byte request, and the endpoint under test
+/// answers with `size` bytes. Bit n of a mask loses the nth datagram of that side.
+/// No keep-alive: the peer sends only what recovery makes it send.
+fn lossyRebind(role: Role, addr: SocketAddr, size: usize, drop_out: u64, drop_in: u64, io: std.Io) !bool {
+    const p = try Pair.established(role, io);
+    defer p.destroy();
+    const r = p.rx();
+    const t = p.tx();
+    const from = if (role == .server) SERVER_ADDR else CLIENT_ADDR;
+    if (role == .client) {
+        try r.streamSend(0, "x", false);
+        try p.sim.runPairIdle(&p.client, &p.server, io);
+        var one: [1]u8 = undefined;
+        try testing.expectEqual(@as(usize, 1), t.streamRecv(0, &one));
+        p.now = p.sim.now_ns;
+    }
+    r.congestion.cwnd = 1 << 24;
+    try t.streamSend(0, "GET /", false);
+    const data: [1000]u8 = @splat(0x61);
+    var asked = false;
+    var queued: usize = 0;
+    var got: usize = 0;
+    var out: usize = 0;
+    var in: usize = 0;
+    var buf: [4096]u8 = undefined;
+    const end = p.now + 40_000 * MS;
+    while (p.now < end) {
+        var moved = false;
+        while (true) {
+            const n = r.send(&buf, p.now);
+            if (n == 0) break;
+            moved = true;
+            const lost = out < 64 and (drop_out >> @intCast(out)) & 1 != 0;
+            out += 1;
+            if (!lost and r.sendAddr().eql(addr)) try t.receive(buf[0..n], from, p.now, 0, io);
+        }
+        while (true) {
+            const n = t.send(&buf, p.now);
+            if (n == 0) break;
+            moved = true;
+            const lost = in < 64 and (drop_in >> @intCast(in)) & 1 != 0;
+            in += 1;
+            if (!lost) try p.deliver(buf[0..n], addr, 0, io);
+        }
+        while (r.streamRecv(0, &buf) > 0) asked = true;
+        while (asked and queued < size) {
+            const len = @min(size - queued, data.len);
+            r.streamSend(0, data[0..len], false) catch break;
+            queued += len;
+            moved = true;
+        }
+        while (true) {
+            const n = t.streamRecv(0, &buf);
+            if (n == 0) break;
+            got += n;
+        }
+        if (got == size) return true;
+        if (r.isClosed() or t.isClosed()) return false;
+        var next = end;
+        for ([_]*Conn{ r, t }) |c| {
+            if (c.nextTimeout()) |d| next = @min(next, d);
+        }
+        p.now = if (moved) p.now + MS else @max(p.now + MS, next);
+        for ([_]*Conn{ r, t }) |c| c.tick(p.now);
+    }
+    return false;
+}
+
+test "path: a transfer survives lost datagrams after an address change" {
+    const io = testing.io;
+    for (ROLES) |role| {
+        var rebound = if (role == .server) CLIENT_ADDR else SERVER_ADDR;
+        rebound.v4.port += 1;
+        for ([_]SocketAddr{ rebound, NEW_ADDR }) |addr| {
+            for ([_]usize{ 500, 20_000 }) |size| {
+                for (0..64) |mask| {
+                    errdefer std.debug.print("{s} port {} size {} mask {b}\n", .{ @tagName(role), addr.v4.port, size, mask });
+                    try testing.expect(try lossyRebind(role, addr, size, mask, 0, io));
+                    try testing.expect(try lossyRebind(role, addr, size, 0, mask, io));
+                }
+            }
+        }
+    }
+}
+
 test "path: queued packets count against the limit of a new address" {
     const io = testing.io;
     const p = try Pair.established(.server, io);
@@ -1034,6 +1119,7 @@ test "path: queued packets count against the limit of a new port" {
     const sent = sentTo(p, rebound);
     try testing.expect(sent > 0);
     try testing.expect(sent <= 3 * len);
+    try testing.expectError(error.AmplificationLimitExceeded, r.streamSend(1, &@as([1000]u8, @splat(0)), false));
     try deliverAll(p, rebound, 30 * 1000, io);
     try testing.expect(r.path_validated);
 }
@@ -1645,4 +1731,30 @@ test "handshake: lost CRYPTO data is sent again within the congestion window" {
     s.drainPendingCryptoRetx();
     try testing.expectEqual(@as(usize, 1), s.sendQueueLen());
     try testing.expectEqual(@as(u8, 0), s.crypto_pending_retx_count);
+}
+
+test "path: CONNECTION_CLOSE reaches a new port once the peer adds to its limit" {
+    const io = testing.io;
+    for ([_]usize{ 0, 30 }) |queued| {
+        const p = try Pair.established(.server, io);
+        defer p.destroy();
+        const r = p.rx();
+        try queueData(r, queued, 1000);
+        var rebound = CLIENT_ADDR;
+        rebound.v4.port += 1;
+        _ = try p.sendFrames(&.{.ping}, rebound, 0, io);
+        _ = sentTo(p, rebound); // the limit is used up
+        try r.close(0, true, "a reason that does not fit in what is left of the limit");
+        var buf: [1500]u8 = undefined;
+        for (0..3) |_| {
+            if (p.tx().hot.state == .draining) break;
+            _ = try p.sendFrames(&.{.ping}, rebound, 0, io);
+            while (true) {
+                const n = r.send(&buf, p.now);
+                if (n == 0) break;
+                try p.tx().receive(buf[0..n], SERVER_ADDR, p.now, 0, io);
+            }
+        }
+        try testing.expectEqual(.draining, p.tx().hot.state);
+    }
 }
