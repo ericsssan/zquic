@@ -2057,6 +2057,12 @@ pub fn Connection(comptime max_streams: usize) type {
         }
 
         /// Buffer stream data for sending and queue a packet.
+        ///
+        /// error.StreamNotWritable also means that the stream takes no more data:
+        /// after a STOP_SENDING of the peer (see the stop_sending event), after a
+        /// reset by either end (see stream_reset), and once the slot is freed. After
+        /// a reset by the peer, call resetStream() to end our direction, or the slot
+        /// stays in use and the peer gets no new stream for it.
         pub fn streamSend(self: *Self, stream_id: u62, data: []const u8, fin: bool) !void {
             // A stream whose slot was freed is not opened again.
             if (self.streams.get(stream_id) == null and self.streams.wasClosed(stream_id)) return error.StreamNotWritable;
@@ -2067,7 +2073,8 @@ pub fn Connection(comptime max_streams: usize) type {
                 // ~1ms, so emit STREAM_DATA_BLOCKED only once per distinct blocked
                 // limit, then re-send at most once per PTO interval (so a lost
                 // frame still gets through) instead of flooding ~1000 packets/sec.
-                if (self.hot.state == .established) {
+                // Not for a stream that was reset: no more data follows on it.
+                if (self.hot.state == .established and !st.send_reset and st.state != .reset) {
                     const now = self.current_time_ns;
                     const pto: i64 = @intCast(@min(self.loss.rtt.ptoBase(self.cached_max_ack_delay_ns), @as(u64, std.math.maxInt(i64))));
                     if (st.send_max != st.blocked_sdb_max or now -| st.blocked_sdb_sent_ns >= pto) {
@@ -2095,7 +2102,8 @@ pub fn Connection(comptime max_streams: usize) type {
 
         /// Read received data from a stream into `out`. Returns the number of bytes read.
         /// The call can free the stream, once both directions have ended and all data
-        /// is read: do not use a pointer from `streams.get()` afterwards.
+        /// is read: do not use a pointer from `streams.get()` afterwards. Freeing a
+        /// stream the peer opened queues a MAX_STREAMS, so send() may have a packet.
         /// Handles both inline-borrowed data (zero-copy from recv buffer) and ring buffer.
         /// Advances the stream's flow control window so the peer can send more.
         pub fn streamRecv(self: *Self, stream_id: u62, out: []u8) usize {
@@ -2109,6 +2117,7 @@ pub fn Connection(comptime max_streams: usize) type {
             // Read from ring buffer (updates flow control window)
             const n = st.read(out);
             self.closeIfDone(st);
+            self.flushStreamCredit();
             return n;
         }
 
@@ -2120,7 +2129,8 @@ pub fn Connection(comptime max_streams: usize) type {
 
         /// Returns true if the stream has received FIN and all data before it, some of
         /// which may still be unread. Also true after the slot of such a stream is
-        /// freed, for the newest 1024 closed streams of its type.
+        /// freed, for the newest 1024 closed streams of its type. False after a
+        /// RESET_STREAM of the peer unless its FIN and all data were received.
         pub fn streamFinished(self: *Self, stream_id: u62) bool {
             const st = self.streams.get(stream_id) orelse return self.streams.wasFinished(stream_id);
             return st.isFinished();
@@ -2222,7 +2232,10 @@ pub fn Connection(comptime max_streams: usize) type {
         /// and so is what still arrives. Otherwise the slot stays in use until that
         /// data is read.
         /// The call can free the stream: do not use a pointer from `streams.get()`
-        /// afterwards.
+        /// afterwards. Returns error.StreamNotFound once the slot is freed.
+        ///
+        /// Also needed after a RESET_STREAM of the peer on a stream we can still
+        /// send on: the slot is not freed until our direction has ended.
         pub fn resetStream(self: *Self, stream_id: u62, error_code: u62) !void {
             const st = self.streams.get(stream_id) orelse return error.StreamNotFound;
             if (st.pending_reset == null) self.pending_reset_count +|= 1;
@@ -2235,6 +2248,14 @@ pub fn Connection(comptime max_streams: usize) type {
                 st.consumeRecv(st.recv_buf.readable());
             }
             try self.flushPendingResets();
+            self.flushStreamCredit();
+        }
+
+        /// Queue the MAX_STREAMS of a stream that was freed outside receive() and
+        /// tick(): no timer is due that would send it later.
+        fn flushStreamCredit(self: *Self) void {
+            if (self.pending_max_streams_bidi == null and self.pending_max_streams_uni == null) return;
+            if (self.hot.state == .established) self.flushControlFrames() catch {};
         }
 
         // -----------------------------------------------------------------------
@@ -3163,6 +3184,7 @@ pub fn Connection(comptime max_streams: usize) type {
                         }
                     },
                     .reset_stream => |rs| {
+                        try self.openResetStream(rs.stream_id);
                         if (self.streams.get(rs.stream_id)) |st| {
                             // RFC 9000 §4.5: bytes promised by the sender (up to final_size)
                             // must be charged against the connection-level flow control window
@@ -3725,14 +3747,17 @@ pub fn Connection(comptime max_streams: usize) type {
                 // send-only — the server must not send STREAM frames on them.
                 if (f.stream_id & 3 == 2) return error.StreamStateError;
             }
-            // RFC 9000 §4.6: reject streams that exceed the advertised stream limit.
-            const stream_num = f.stream_id >> 2;
-            if ((f.stream_id >> 1) & 1 == 0) {
-                // Client-initiated bidirectional (type bits = 0b00)
-                if (stream_num >= self.local_max_streams_bidi) return error.StreamLimitError;
-            } else {
-                // Client-initiated unidirectional (type bits = 0b10)
-                if (stream_num >= self.local_max_streams_uni) return error.StreamLimitError;
+            if (!self.openedByPeer(f.stream_id)) {
+                // RFC 9000 §19.8: the peer cannot send on a stream of ours that we
+                // have not opened. A frame for one that is older than the closed
+                // window is late, and ignored.
+                if (self.streams.get(f.stream_id) == null and !self.streams.wasClosed(f.stream_id)) {
+                    if (self.streams.beforeClosedWindow(f.stream_id)) return;
+                    return error.StreamStateError;
+                }
+            } else if (!self.withinStreamLimit(f.stream_id)) {
+                // RFC 9000 §4.6: reject streams that exceed the advertised stream limit.
+                return error.StreamLimitError;
             }
             // RFC 9000 §4.1: connection-level flow control tracks the sum of per-stream
             // high-water marks, not raw bytes per frame. Only charge for bytes that advance
@@ -3796,6 +3821,26 @@ pub fn Connection(comptime max_streams: usize) type {
                 if (dropped) return; // nothing to read, so no event
             }
             self.events.push(.{ .stream_data = .{ .stream_id = f.stream_id } });
+        }
+
+        fn openedByPeer(self: *const Self, stream_id: u62) bool {
+            return (stream_id & 1 == 0) == self.config.is_server;
+        }
+
+        /// Whether a stream of the peer is within the limit we advertise for its type.
+        fn withinStreamLimit(self: *const Self, stream_id: u62) bool {
+            const limit = if (stream_id & 2 == 0) self.local_max_streams_bidi else self.local_max_streams_uni;
+            return stream_id >> 2 < limit;
+        }
+
+        /// A RESET_STREAM can arrive before any data of its stream, and then it opens
+        /// the stream (RFC 9000 §3.2). It is not sent again once acknowledged.
+        fn openResetStream(self: *Self, stream_id: u62) !void {
+            if (!self.openedByPeer(stream_id) or !self.withinStreamLimit(stream_id)) return;
+            if (self.streams.get(stream_id) != null or self.streams.wasClosed(stream_id) or
+                self.streams.beforeClosedWindow(stream_id)) return;
+            const st = (try self.streams.getOrCreate(stream_id)) orelse return error.TooManyStreams;
+            if (stream_id & 2 == 0) st.send_max = self.peer_max_stream_data_bidi_local;
         }
 
         /// Charge `bytes` to the connection receive window, and grow it when 75% is

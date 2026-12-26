@@ -859,6 +859,11 @@ pub fn StreamTable(comptime capacity: usize) type {
             return self.closed[@intCast(id & 3)].contains(id >> 2);
         }
 
+        /// Whether the stream is too old for the table to tell whether it was closed.
+        pub fn beforeClosedWindow(self: *const Self, id: u62) bool {
+            return (id >> 2) + ClosedStreams.SIZE < self.closed[@intCast(id & 3)].end;
+        }
+
         /// Whether a closed stream had received the peer's FIN and all data.
         pub fn wasFinished(self: *const Self, id: u62) bool {
             return self.closed[@intCast(id & 3)].containsFinished(id >> 2);

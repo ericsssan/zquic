@@ -1199,6 +1199,125 @@ test "stream lifetime: one-way streams are freed" {
     try testing.expectEqual(limit + 2, c.local_max_streams_uni);
 }
 
+test "stream lifetime: more requests than the stream limit, one after another" {
+    const io = testing.io;
+    var sim = NetSim.init(.{ .seed = 1, .delay_ns = 10_000_000 });
+    var client = try Conn.connect(.{ .insecure_skip_server_verification = true, .initial_max_streams_bidi = 8 }, io);
+    defer client.deinit();
+    var server = try Conn.accept(.{ .initial_max_streams_bidi = 8 }, io);
+    defer server.deinit();
+    try testing.expect(try sim.runPairHandshake(&client, &server, io));
+    try sim.runPairIdle(&client, &server, io);
+    var buf: [16]u8 = undefined;
+    for (0..30) |n| {
+        errdefer std.debug.print("request {d}\n", .{n});
+        const id: u62 = @intCast(4 * n);
+        try client.streamSend(id, "request", true);
+        try sim.runPairIdle(&client, &server, io);
+        try testing.expectEqual(@as(usize, 7), server.streamRecv(id, &buf));
+        try server.streamSend(id, "reply", true);
+        try sim.runPairIdle(&client, &server, io);
+        try testing.expect(!client.isClosed() and !server.isClosed());
+        try testing.expectEqual(@as(usize, 5), client.streamRecv(id, &buf));
+        try testing.expect(client.streamFinished(id));
+        try sim.runPairIdle(&client, &server, io);
+        try testing.expectEqual(@as(usize, 0), client.streams.count);
+        try testing.expectEqual(@as(usize, 0), server.streams.count);
+    }
+}
+
+test "stream lifetime: data on a stream of ours that was never opened is an error" {
+    const io = testing.io;
+    const r = try Receiver.createAs(.client, io);
+    defer r.destroy();
+    try r.deliverBad(0, 0x05, &.{streamFrame(0, 0, "abc", false)}, io);
+}
+
+test "stream lifetime: a very late frame for a stream of ours is ignored" {
+    const io = testing.io;
+    const r = try Receiver.createAs(.client, io);
+    defer r.destroy();
+    const c = &r.conn;
+    // Stream 0 is older than what the table remembers about closed streams.
+    c.streams.closed[0].end = 5000;
+    try r.deliver(0, &.{streamFrame(0, 0, "abc", false)}, io);
+    try testing.expectEqual(@as(usize, 0), c.streams.count);
+    try testing.expectEqual(@as(u64, 0), c.conn_flow.recv_total);
+}
+
+test "stream lifetime: reading or resetting a stream sends the MAX_STREAMS it frees" {
+    const io = testing.io;
+    const Freed = enum { read, reset };
+    for (std.enums.values(Freed)) |how| {
+        errdefer std.debug.print("{t}\n", .{how});
+        const r = try Receiver.create(io);
+        defer r.destroy();
+        const c = &r.conn;
+        const id: u62 = if (how == .read) 2 else 0;
+        const first = c.hot.tx_pn[2];
+        try r.deliver(0, &.{streamFrame(id, 0, "abc", true)}, io);
+        if (how == .reset) {
+            try c.streamSend(id, "x", true);
+            try ackAll(r, first);
+        }
+        try testing.expectEqual(@as(usize, 1), c.streams.count);
+        const sent = c.hot.tx_pn[2];
+        if (how == .read) try expectUnread(c, id, "abc") else try c.resetStream(id, 5);
+        try testing.expectEqual(@as(usize, 0), c.streams.count);
+        try testing.expect(c.pending_max_streams_uni == null and c.pending_max_streams_bidi == null);
+        // Reading queues the MAX_STREAMS, a reset the RESET_STREAM before it.
+        try testing.expectEqual(sent + @as(u64, if (how == .read) 1 else 2), c.hot.tx_pn[2]);
+    }
+}
+
+test "stream lifetime: no STREAM_DATA_BLOCKED for a reset stream" {
+    const io = testing.io;
+    for ([_]bool{ false, true }) |by_peer| {
+        errdefer std.debug.print("reset by the peer: {}\n", .{by_peer});
+        const r = try Receiver.create(io);
+        defer r.destroy();
+        const c = &r.conn;
+        try r.deliver(0, &.{streamFrame(0, 0, "abc", false)}, io);
+        try r.deliver(1, &.{if (by_peer)
+            resetFrame(0, 3)
+        else
+            .{ .stop_sending = .{ .stream_id = 0, .error_code = 1 } }}, io);
+        const sent = c.hot.tx_pn[2];
+        try testing.expectError(error.StreamNotWritable, c.streamSend(0, "x", false));
+        try testing.expectEqual(sent, c.hot.tx_pn[2]);
+    }
+}
+
+test "stream lifetime: a RESET_STREAM before any data opens the stream" {
+    const io = testing.io;
+    const r = try Receiver.create(io);
+    defer r.destroy();
+    const c = &r.conn;
+    const uni_limit = c.local_max_streams_uni;
+    const bidi_limit = c.local_max_streams_bidi;
+    // Receive-only: freed at once, and the data that was overtaken is ignored.
+    try r.deliver(0, &.{resetFrame(2, 3)}, io);
+    try testing.expectEqual(@as(usize, 0), c.streams.count);
+    try testing.expectEqual(uni_limit + 1, c.local_max_streams_uni);
+    try r.deliver(1, &.{streamFrame(2, 0, "abc", true)}, io);
+    try testing.expectEqual(@as(usize, 0), c.streams.count);
+    // Bidirectional: our direction is still open.
+    try r.deliver(2, &.{resetFrame(0, 3)}, io);
+    try r.deliver(3, &.{streamFrame(0, 0, "abc", false)}, io);
+    try testing.expectEqual(@as(usize, 1), c.streams.count);
+    try expectUnread(c, 0, "abc");
+    try testing.expect(!c.streamFinished(0));
+    try testing.expectError(error.StreamNotWritable, c.streamSend(0, "x", true));
+    try c.resetStream(0, 5);
+    try testing.expectEqual(@as(usize, 0), c.streams.count);
+    try testing.expectEqual(bidi_limit + 1, c.local_max_streams_bidi);
+    try testing.expectEqual(@as(u64, 6), c.conn_flow.recv_total);
+    // Not for a stream over the limit, one of ours, or one too old to tell.
+    c.streams.closed[2].end = 5000;
+    try r.deliver(4, &.{ resetFrame(6, 3), resetFrame(1, 3), resetFrame(4 * 1000, 3) }, io);
+    try testing.expectEqual(@as(usize, 0), c.streams.count);
+}
+
 /// What can happen to a stream on which the peer sends 3000 bytes. The first 1000
 /// arrive at the start.
 const Step = enum { fin, fin_acked, reset, middle, peer_fin, peer_reset };
