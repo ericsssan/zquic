@@ -805,17 +805,27 @@ pub const Stream = struct {
 
 const SlotState = enum(u8) { empty, occupied, tombstone };
 
-/// Which of the newest `SIZE` streams of one type are closed.
+/// Which streams of one type are closed: the newest `SIZE` stream numbers, and the
+/// last `OLD` streams that closed far behind the newest one.
 const ClosedStreams = struct {
     const SIZE = 1024;
+    const OLD = 64;
     /// One past the highest closed stream number.
     end: u64 = 0,
     /// Bit `number % SIZE`, for the numbers in [end - SIZE, end).
     bits: std.StaticBitSet(SIZE) = .empty,
     /// The closed streams that had received the peer's FIN and all data before it.
     finished: std.StaticBitSet(SIZE) = .empty,
+    /// Streams more than SIZE / 2 behind `end` when they closed. The window drops
+    /// them soon or does not cover them at all, however recently they closed.
+    old: [OLD]?struct { number: u64, finished: bool } = @splat(null),
+    old_next: usize = 0,
 
     fn add(self: *ClosedStreams, number: u64, finished: bool) void {
+        if (number + SIZE / 2 < self.end) {
+            self.old[self.old_next] = .{ .number = number, .finished = finished };
+            self.old_next = (self.old_next + 1) % OLD;
+        }
         if (number + SIZE < self.end) return;
         if (number >= self.end) {
             if (number - self.end >= SIZE) self.bits = .empty else {
@@ -828,12 +838,24 @@ const ClosedStreams = struct {
         self.finished.setValue(@intCast(number % SIZE), finished);
     }
 
-    fn contains(self: *const ClosedStreams, number: u64) bool {
+    fn inWindow(self: *const ClosedStreams, number: u64) bool {
         return number < self.end and number + SIZE >= self.end and self.bits.isSet(@intCast(number % SIZE));
     }
 
+    fn contains(self: *const ClosedStreams, number: u64) bool {
+        if (self.inWindow(number)) return true;
+        for (self.old) |entry| {
+            if (entry) |old| if (old.number == number) return true;
+        }
+        return false;
+    }
+
     fn containsFinished(self: *const ClosedStreams, number: u64) bool {
-        return self.contains(number) and self.finished.isSet(@intCast(number % SIZE));
+        if (self.inWindow(number)) return self.finished.isSet(@intCast(number % SIZE));
+        for (self.old) |entry| {
+            if (entry) |old| if (old.number == number) return old.finished;
+        }
+        return false;
     }
 };
 
@@ -1468,8 +1490,13 @@ test "stream_table: closed streams are remembered within a fixed window" {
     try testing.expect(!t.contains(2 + ClosedStreams.SIZE));
     t.add(10_000, false);
     try testing.expect(!t.contains(5) and t.contains(10_000) and !t.contains(9_999));
-    t.add(3, false); // older than the window
-    try testing.expect(!t.contains(3));
+    // A stream that closes far behind the newest one is remembered too.
+    t.add(3, true);
+    t.add(4, false);
+    try testing.expect(t.containsFinished(3));
+    try testing.expect(t.contains(4) and !t.containsFinished(4));
+    for (0..ClosedStreams.OLD - 1) |n| t.add(100 + n, false);
+    try testing.expect(!t.contains(3) and t.contains(4));
 }
 
 test "stream_table: tombstone slot is recycled on insert" {

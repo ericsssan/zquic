@@ -2129,8 +2129,10 @@ pub fn Connection(comptime max_streams: usize) type {
 
         /// Returns true if the stream has received FIN and all data before it, some of
         /// which may still be unread. Also true after the slot of such a stream is
-        /// freed, for the newest 1024 closed streams of its type. False after a
-        /// RESET_STREAM of the peer unless its FIN and all data were received.
+        /// freed, while the stream is remembered: within 1024 stream numbers of the
+        /// highest closed one of its type, or among the last 64 that closed more than
+        /// 512 numbers behind it. False after a RESET_STREAM of the peer unless its
+        /// FIN and all data were received.
         pub fn streamFinished(self: *Self, stream_id: u62) bool {
             const st = self.streams.get(stream_id) orelse return self.streams.wasFinished(stream_id);
             return st.isFinished();

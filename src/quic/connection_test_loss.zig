@@ -1318,6 +1318,31 @@ test "stream lifetime: a RESET_STREAM before any data opens the stream" {
     try testing.expectEqual(@as(usize, 0), c.streams.count);
 }
 
+test "stream lifetime: a stream that closes after many newer ones stays closed" {
+    const io = testing.io;
+    const r = try Receiver.create(io);
+    defer r.destroy();
+    const c = &r.conn;
+    try r.deliver(0, &.{streamFrame(2, 0, "abc", false)}, io);
+    try expectUnread(c, 2, "abc");
+    var pn: u32 = 1;
+    for (1..1100) |n| {
+        const id: u62 = @intCast(4 * n + 2);
+        try r.deliver(pn, &.{streamFrame(id, 0, "abc", true)}, io);
+        try expectUnread(c, id, "abc");
+        while (c.pollEvent()) |_| {}
+        pn += 1;
+    }
+    try r.deliver(pn, &.{streamFrame(2, 3, "def", true)}, io);
+    try expectUnread(c, 2, "def");
+    try testing.expectEqual(@as(usize, 0), c.streams.count);
+    try testing.expect(c.streamFinished(2));
+    const limit = c.local_max_streams_uni;
+    try r.deliver(pn + 1, &.{streamFrame(2, 3, "def", true)}, io);
+    try testing.expectEqual(@as(usize, 0), c.streams.count);
+    try testing.expectEqual(limit, c.local_max_streams_uni);
+}
+
 /// What can happen to a stream on which the peer sends 3000 bytes. The first 1000
 /// arrive at the start.
 const Step = enum { fin, fin_acked, reset, middle, peer_fin, peer_reset };
