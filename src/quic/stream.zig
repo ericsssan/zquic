@@ -410,11 +410,12 @@ pub const Stream = struct {
     final_size: ?u64 = null,
     /// A FIN of the peer was received; data before it may still be missing.
     fin_received: bool = false,
-    /// We reset the stream after our FIN, while the peer was still sending. The slot
-    /// stays in use until the peer ends its side, like that of any open stream.
-    cut_short: bool = false,
-    /// We reset the stream after our FIN: unread data is dropped from here on, but
-    /// still counted. Never cleared.
+    /// We reset our sending side: nothing more is sent on the stream.
+    send_reset: bool = false,
+    /// The peer reset its sending side with RESET_STREAM.
+    peer_reset: bool = false,
+    /// We reset the stream after our FIN or after the peer's reset: unread data is
+    /// dropped from here on, but still counted. Never cleared.
     drop_unread: bool = false,
     /// Last recv_max value advertised to the peer via MAX_STREAM_DATA.
     /// When recv_max grows beyond this, a new MAX_STREAM_DATA frame is needed.
@@ -539,7 +540,8 @@ pub const Stream = struct {
     }
 
     pub fn canSend(self: *const Stream, bytes: u64) bool {
-        if (self.state == .half_closed_local or
+        if (self.send_reset or
+            self.state == .half_closed_local or
             self.state == .closed or
             self.state == .reset) return false;
         // Use checked addition to prevent wrap-around bypassing flow control.
@@ -594,6 +596,9 @@ pub const Stream = struct {
     /// Whether the peer's FIN and all data before it were received, or both sides
     /// have ended. A RESET_STREAM of the peer alone does not count.
     pub fn isFinished(self: *const Stream) bool {
+        // After a reset the state does not tell whether the peer's data is complete.
+        if (self.peer_reset or self.send_reset)
+            return self.fin_received and self.recv_offset >= self.final_size.?;
         return switch (self.state) {
             .half_closed_remote, .closed => true,
             .reset => self.fin_received and self.recv_offset >= self.final_size.?,
@@ -606,7 +611,6 @@ pub const Stream = struct {
         if (self.fin_recv_offset) |fro| {
             if (self.recv_offset >= fro) {
                 self.fin_recv_offset = null;
-                self.cut_short = false;
                 switch (self.state) {
                     .open => self.state = .half_closed_remote,
                     .half_closed_local => self.state = .closed,
@@ -762,7 +766,7 @@ pub const Stream = struct {
         try self.checkFinalSize(final_size);
         self.final_size = final_size;
         self.fin_recv_offset = null; // missing data no longer matters
-        self.cut_short = false;
+        self.peer_reset = true;
         switch (self.state) {
             .open, .half_closed_remote => self.state = .reset,
             .half_closed_local => self.state = .closed,
@@ -772,6 +776,7 @@ pub const Stream = struct {
 
     /// Handle an incoming STOP_SENDING frame — we respond by resetting the stream.
     pub fn onStopSendingReceived(self: *Stream, error_code: u62) void {
+        self.send_reset = true;
         self.pending_reset = .{
             .error_code = error_code,
             .final_size = @intCast(self.send_offset),
@@ -780,18 +785,15 @@ pub const Stream = struct {
 
     /// Initiate a local reset of this stream.
     pub fn initiateReset(self: *Stream, error_code: u62) void {
-        if (self.send_fin) self.drop_unread = true;
+        if (self.send_fin or self.peer_reset) self.drop_unread = true;
+        self.send_reset = true;
         self.pending_reset = .{
             .error_code = error_code,
             .final_size = @intCast(self.send_offset),
         };
         switch (self.state) {
             .open, .half_closed_remote => self.state = .reset,
-            .half_closed_local => {
-                self.state = .closed;
-                // The peer sends nothing on a unidirectional stream we opened.
-                self.cut_short = self.id & 2 == 0;
-            },
+            .half_closed_local => self.state = .closed,
             .closed, .reset => {},
         }
     }
@@ -810,8 +812,10 @@ const ClosedStreams = struct {
     end: u64 = 0,
     /// Bit `number % SIZE`, for the numbers in [end - SIZE, end).
     bits: std.StaticBitSet(SIZE) = .empty,
+    /// The closed streams that had received the peer's FIN and all data before it.
+    finished: std.StaticBitSet(SIZE) = .empty,
 
-    fn add(self: *ClosedStreams, number: u64) void {
+    fn add(self: *ClosedStreams, number: u64, finished: bool) void {
         if (number + SIZE < self.end) return;
         if (number >= self.end) {
             if (number - self.end >= SIZE) self.bits = .empty else {
@@ -821,10 +825,15 @@ const ClosedStreams = struct {
             self.end = number + 1;
         }
         self.bits.set(@intCast(number % SIZE));
+        self.finished.setValue(@intCast(number % SIZE), finished);
     }
 
     fn contains(self: *const ClosedStreams, number: u64) bool {
         return number < self.end and number + SIZE >= self.end and self.bits.isSet(@intCast(number % SIZE));
+    }
+
+    fn containsFinished(self: *const ClosedStreams, number: u64) bool {
+        return self.contains(number) and self.finished.isSet(@intCast(number % SIZE));
     }
 };
 
@@ -848,6 +857,11 @@ pub fn StreamTable(comptime capacity: usize) type {
         /// Whether the stream was closed. Its late frames are ignored.
         pub fn wasClosed(self: *const Self, id: u62) bool {
             return self.closed[@intCast(id & 3)].contains(id >> 2);
+        }
+
+        /// Whether a closed stream had received the peer's FIN and all data.
+        pub fn wasFinished(self: *const Self, id: u62) bool {
+            return self.closed[@intCast(id & 3)].containsFinished(id >> 2);
         }
 
         /// Return true if slot i holds a live stream.
@@ -940,10 +954,11 @@ pub fn StreamTable(comptime capacity: usize) type {
                 switch (self.states[i]) {
                     .occupied => {
                         if (self.ids[i] == id) {
+                            const finished = self.streams[i].isFinished();
                             self.streams[i].deinit();
                             self.states[i] = .tombstone;
                             self.count -= 1;
-                            self.closed[@intCast(id & 3)].add(id >> 2);
+                            self.closed[@intCast(id & 3)].add(id >> 2, finished);
                             return;
                         }
                     },
@@ -1038,7 +1053,6 @@ test "stream: data that arrives after both sides ended keeps the state" {
         try testing.expectEqual(@as(?u64, null), s.fin_recv_offset);
         try s.receiveData(0, "abc", false);
         try testing.expectEqual(StreamState.closed, s.state);
-        try testing.expect(!s.cut_short);
     }
     // A stream we reset before the FIN of the peer stays reset.
     var s = try Stream.init(0, SEND_BUF_SIZE);
@@ -1440,16 +1454,16 @@ test "stream_table: getOrCreate after close still finds correct stream" {
 test "stream_table: closed streams are remembered within a fixed window" {
     const testing = std.testing;
     var t: ClosedStreams = .{};
-    t.add(5);
-    t.add(2);
+    t.add(5, false);
+    t.add(2, false);
     for (0..8) |n| try testing.expectEqual(n == 5 or n == 2, t.contains(n));
-    t.add(5 + ClosedStreams.SIZE - 1);
+    t.add(5 + ClosedStreams.SIZE - 1, false);
     try testing.expect(t.contains(5));
     try testing.expect(!t.contains(2));
     try testing.expect(!t.contains(2 + ClosedStreams.SIZE));
-    t.add(10_000);
+    t.add(10_000, false);
     try testing.expect(!t.contains(5) and t.contains(10_000) and !t.contains(9_999));
-    t.add(3); // older than the window
+    t.add(3, false); // older than the window
     try testing.expect(!t.contains(3));
 }
 
