@@ -320,6 +320,7 @@ test "CID rotation: a queued PATH_RESPONSE is sent to the new ID" {
     defer p.destroy();
     try p.client.sendPathChallenge(@splat(0x5a));
     p.client.path_validated = false;
+    p.client.bytes_unvalidated_recv = 1 << 16; // room under the address limit
     try p.clientToServer(CLIENT_ADDR, io);
     try p.rotate(1, 8, CLIENT_ADDR, io);
     var buf: [1500]u8 = undefined;
@@ -600,31 +601,21 @@ test "path validation: several port changes before the next send" {
     try p.serverStream(1, 2_000, 100);
     try changePorts(p, &challenges, io);
 
-    // One PATH_CHALLENGE per path, newest first, then the rest in queue order.
+    // The newest PATH_CHALLENGE is first. The older paths are abandoned, so theirs
+    // are not sent again when the queue is rebuilt for the limit of the newest.
+    const meta = p.server.sq_meta[p.server.sq_head & (conn_mod.SEND_QUEUE_DEPTH - 1)];
+    try testing.expectEqualSlices(u8, &challenges[challenges.len - 1], &meta.path_frame.challenge);
     var buf: [1500]u8 = undefined;
-    for (0..challenges.len) |i| {
-        const meta = p.server.sq_meta[p.server.sq_head & (conn_mod.SEND_QUEUE_DEPTH - 1)];
-        try testing.expectEqualSlices(u8, &challenges[challenges.len - 1 - i], &meta.path_frame.challenge);
-        const n = p.server.send(&buf, p.now);
-        try testing.expect(try p.read(buf[0..n]));
-        try p.client.receive(buf[0..n], SERVER_ADDR, p.now, 0, io);
-    }
-    var last_pn: ?u64 = null;
-    var pos = p.server.sq_head;
-    while (pos != p.server.sq_tail) : (pos +%= 1) {
-        const meta = p.server.sq_meta[pos & (conn_mod.SEND_QUEUE_DEPTH - 1)];
-        try testing.expect(meta.path_frame == .none);
-        if (last_pn) |pn| try testing.expect(meta.pn > pn);
-        last_pn = meta.pn;
-    }
-    try testing.expect(last_pn != null);
-    try p.drain();
-    try p.expectStream(1, 2_000);
+    const n = p.server.send(&buf, p.now);
+    try testing.expect(try p.read(buf[0..n]));
+    try p.client.receive(buf[0..n], SERVER_ADDR, p.now, 0, io);
 
     var src = CLIENT_ADDR;
     src.v4.port = 20_000 + challenges.len - 1;
     try p.clientToServer(src, io);
     try testing.expectEqual(@as(?[8]u8, null), p.server.pending_path_challenge);
+    try p.drain();
+    try p.expectStream(1, 2_000);
 }
 
 test "CID rotation: only the newest queued PATH_CHALLENGE is sent to the new ID" {

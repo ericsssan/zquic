@@ -467,11 +467,12 @@ test "path: a port-only change takes a single packet and keeps the recovery stat
         rebound.v4.port += 1;
         const len = try p.sendFrames(&.{.ping}, rebound, 0, io);
         try testing.expect(r.peer_addr.eql(rebound));
-        try testing.expect(r.path_validated);
+        try testing.expect(!r.path_validated);
         try testing.expect(r.pending_path_challenge != null);
         try testing.expectEqual(rtt.smoothed_rtt, r.loss.rtt.smoothed_rtt);
         try testing.expectEqual(@as(u64, len), r.bytes_unvalidated_recv);
         try p.exchange(rebound, io);
+        try testing.expect(r.path_validated);
         try testing.expect(r.validated_peer_addr.?.eql(rebound));
     }
 }
@@ -1021,6 +1022,22 @@ test "path: queued packets count against the limit of a new address" {
     try testing.expect(sent <= 3 * len);
 }
 
+test "path: queued packets count against the limit of a new port" {
+    const io = testing.io;
+    const p = try Pair.established(.server, io);
+    defer p.destroy();
+    const r = p.rx();
+    try queueData(r, 30, 1000);
+    var rebound = CLIENT_ADDR;
+    rebound.v4.port += 1;
+    const len = try p.sendFrames(&.{.ping}, rebound, 0, io);
+    const sent = sentTo(p, rebound);
+    try testing.expect(sent > 0);
+    try testing.expect(sent <= 3 * len);
+    try deliverAll(p, rebound, 30 * 1000, io);
+    try testing.expect(r.path_validated);
+}
+
 test "path: the PATH_CHALLENGE goes out when the send queue is full" {
     const io = testing.io;
     const p = try Pair.established(.server, io);
@@ -1098,6 +1115,23 @@ test "path: queued packets count after a preferred address migration" {
     const sent = sentTo(p, CLIENT_ADDR);
     try testing.expect(sent > 0);
     try testing.expect(sent <= 300);
+}
+
+test "path: a preferred address migration with nothing received allows nothing" {
+    const io = testing.io;
+    const p = try Pair.established(.server, io);
+    defer p.destroy();
+    const r = p.rx();
+    try queueData(r, 30, 1000);
+    try r.notePreferredAddressMigration(0, io);
+    try testing.expectEqual(@as(usize, 0), sentTo(p, CLIENT_ADDR));
+    // The next datagram of the peer gives a budget, and the transfer goes on.
+    const len = try p.sendFrames(&.{.ping}, CLIENT_ADDR, 0, io);
+    const sent = sentTo(p, CLIENT_ADDR);
+    try testing.expect(sent > 0);
+    try testing.expect(sent <= 3 * len);
+    try deliverAll(p, CLIENT_ADDR, 30 * 1000, io);
+    try testing.expect(r.path_validated);
 }
 
 test "path: a lost PATH_CHALLENGE is resent after a preferred address migration" {

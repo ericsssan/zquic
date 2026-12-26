@@ -1426,7 +1426,7 @@ pub fn Connection(comptime max_streams: usize) type {
             var min_len: usize = if (meta.epoch == 0 and meta.ack_eliciting and out.len >= 1200) 1200 else 0;
             // RFC 9000 §8.1: the whole datagram counts against the limit of an
             // unvalidated address. One that does not fit stays queued.
-            const limited = !self.path_validated and self.bytes_unvalidated_recv > 0 and
+            const limited = self.addressLimited() and
                 (meta.dest == null or meta.dest.?.eql(self.peer_addr));
             const room = (self.bytes_unvalidated_recv *| 3) -| self.bytes_unvalidated_sent;
             var charged: usize = meta.charged;
@@ -4506,6 +4506,13 @@ pub fn Connection(comptime max_streams: usize) type {
             return self.sq_tail -% self.sq_head;
         }
 
+        /// True when the anti-amplification limit applies to the peer address. It
+        /// does not before anything was received from a peer or validated.
+        fn addressLimited(self: *const Self) bool {
+            return !self.path_validated and
+                (self.bytes_unvalidated_recv > 0 or self.validated_peer_addr != null);
+        }
+
         /// Reserve the next send queue slot for zero-copy writes.
         /// Returns a pointer to the slot's buffer.  The caller writes
         /// directly into it (e.g. header encoding + AEAD encryption),
@@ -4523,7 +4530,7 @@ pub fn Connection(comptime max_streams: usize) type {
             }
 
             var charged: usize = 0;
-            if (!self.path_validated and self.bytes_unvalidated_recv > 0) {
+            if (self.addressLimited()) {
                 const new_sent = self.bytes_unvalidated_sent +| size;
                 if (new_sent > self.bytes_unvalidated_recv *| 3) {
                     return error.AmplificationLimitExceeded;
@@ -4562,7 +4569,7 @@ pub fn Connection(comptime max_streams: usize) type {
         /// Room for a CRYPTO packet of `epoch`: its data gets this less
         /// cryptoOverhead(). 0 when the anti-amplification limit allows none.
         fn cryptoPacketRoom(self: *const Self, epoch: u8) usize {
-            if (self.path_validated or self.bytes_unvalidated_recv == 0) return MAX_SEND_PACKET_SIZE;
+            if (!self.addressLimited()) return MAX_SEND_PACKET_SIZE;
             // The reservation also has the frame header and the AEAD tag on top of
             // the data and the overhead.
             const framing = 32;
@@ -6270,17 +6277,14 @@ pub fn Connection(comptime max_streams: usize) type {
                 if (validated.eql(src)) return self.returnToValidatedAddr(src);
             }
 
-            // §9.4: a port-only change is usually a NAT rebinding. It keeps the
-            // recovery state and path_validated, but the new port is still challenged.
-            const port_only = SocketAddr.isPortOnlyChange(self.peer_addr, src);
             var challenge: [8]u8 = undefined;
             (io orelse return).random(&challenge);
             // Read before the RTT estimate restarts.
             const old_pto = self.loss.rtt.ptoBase(self.cached_max_ack_delay_ns);
-            if (!port_only) {
-                self.resetPathRecovery();
-                self.path_validated = false;
-            }
+            // §9.4: a port-only change is usually a NAT rebinding and keeps the
+            // recovery state. The new port is an unvalidated address all the same.
+            if (!SocketAddr.isPortOnlyChange(self.peer_addr, src)) self.resetPathRecovery();
+            self.path_validated = false;
             self.prev_peer_addr = self.peer_addr;
             self.peer_addr = src;
             // The budget of the new address starts with this datagram (§8, §9.3.1).
