@@ -72,6 +72,13 @@ pub const SessionTicket = struct {
     /// parameters.  Stored so the client can open streams as 0-RTT early data
     /// before the new handshake completes (RFC 9001 §4.6.1 / RFC 9000 §7.4.1).
     max_streams_bidi: u64 = 0,
+    /// The other limits of the previous session on what the client sends, which
+    /// apply to 0-RTT early data (RFC 9000 §7.4.1).
+    max_streams_uni: u64 = 0,
+    max_data: u64 = 0,
+    max_stream_data_bidi_local: u64 = 0,
+    max_stream_data_bidi_remote: u64 = 0,
+    max_stream_data_uni: u64 = 0,
     /// Server name of the session that issued the ticket, and whether that
     /// session authenticated the server (certificate verified, or resumed from a
     /// verified ticket). A resumed handshake has no Certificate, so the ticket is
@@ -1084,6 +1091,11 @@ pub const TlsClient = struct {
             .cipher = self.negotiated_cipher,
             .received_ns = self.ticket_received_ns,
             .max_streams_bidi = self.peer_transport_params.initial_max_streams_bidi,
+            .max_streams_uni = self.peer_transport_params.initial_max_streams_uni,
+            .max_data = self.peer_transport_params.initial_max_data,
+            .max_stream_data_bidi_local = self.peer_transport_params.initial_max_stream_data_bidi_local,
+            .max_stream_data_bidi_remote = self.peer_transport_params.initial_max_stream_data_bidi_remote,
+            .max_stream_data_uni = self.peer_transport_params.initial_max_stream_data_uni,
         };
     }
 

@@ -154,6 +154,9 @@ const Receiver = struct {
         r.conn.app_keys = .{ .client = keys, .server = keys };
         r.conn.path_validated = true;
         r.conn.peer_addr = CLIENT_ADDR;
+        // No handshake, so no transport parameters of a peer.
+        r.conn.peer_max_streams_bidi = 100;
+        r.conn.peer_max_streams_uni = 100;
         return r;
     }
 
@@ -1381,6 +1384,7 @@ const Orders = struct {
         const id = o.number * 4 + o.kind;
         o.number += 1;
         c.local_max_streams_bidi = std.math.maxInt(u32);
+        c.peer_max_streams_bidi = std.math.maxInt(u32);
         const ours = (o.kind & 1 == 0) != c.config.is_server;
         const charged = c.conn_flow.recv_total;
         const first = c.hot.tx_pn[2];
