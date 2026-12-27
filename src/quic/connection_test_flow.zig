@@ -168,6 +168,58 @@ test "flow control send: we open no more streams than the peer allows" {
     try s.conn.streamSend(7, "a", false);
 }
 
+test "stream receive: the peer sends on a bidirectional stream we opened" {
+    const s = try Server.create(.{}, .{});
+    defer s.destroy();
+    try s.conn.streamSend(1, "request", false);
+    while (s.conn.pollEvent()) |_| {}
+    try s.deliver(.{ .stream = .{ .stream_id = 1, .offset = 0, .fin = true, .data = "reply" } });
+    try testing.expectEqual(@as(u62, 1), s.conn.pollEvent().?.stream_data.stream_id);
+    try testing.expect(s.conn.streamFinished(1));
+    var out: [16]u8 = undefined;
+    try testing.expectEqualStrings("reply", out[0..s.conn.streamRecv(1, &out)]);
+    try testing.expect(s.conn.isEstablished());
+}
+
+test "stream receive: opening a stream opens those with lower numbers" {
+    const s = try Server.create(.{}, .{});
+    defer s.destroy();
+    try s.conn.streamSend(13, "a", false);
+    try s.deliver(streamData(1, 0, "data"));
+    try s.deliver(.{ .max_stream_data = .{ .stream_id = 5, .max_data = 1 << 19 } });
+    try testing.expectEqual(@as(u64, 1 << 19), s.conn.streamSendCredit(5));
+    try s.deliver(.{ .reset_stream = .{ .stream_id = 9, .error_code = 0, .final_size = 10 } });
+    try testing.expectEqual(@as(u64, 14), s.conn.conn_flow.recv_total);
+    // Streams 1, 5, 9 and 13.
+    try testing.expectEqual(@as(usize, 4), s.conn.streams.count);
+    try testing.expectError(error.StreamStateError, s.deliver(streamData(17, 0, "data")));
+}
+
+test "stream receive: data for a stream we have not opened is refused" {
+    // Server-initiated bidirectional and unidirectional streams, with and without
+    // another stream of ours open.
+    for ([_]u62{ 1, 5, 3, 7 }) |id| {
+        for ([_]?u62{ null, 1, 3 }) |open| {
+            const s = try Server.create(.{}, .{});
+            defer s.destroy();
+            if (open) |o| try s.conn.streamSend(o, "a", false);
+            // A bidirectional stream takes data once we have opened it.
+            if (open == id and id & 2 == 0) continue;
+            try testing.expectError(error.StreamStateError, s.deliver(streamData(id, 0, "data")));
+        }
+    }
+}
+
+test "stream receive: a full table delays data for a stream of ours" {
+    const s = try Server.create(.{}, .{});
+    defer s.destroy();
+    for (0..16) |i| try s.conn.streamSend(@intCast(65 - 4 * i), "a", false);
+    try s.deliver(streamData(1, 0, "data")); // not recorded, and no error
+    try testing.expect(s.conn.streams.get(1) == null);
+    try testing.expectEqual(@as(u64, 0), s.conn.conn_flow.recv_total);
+    try testing.expect(s.conn.isEstablished());
+}
+
 test "flow control receive: the advertised MAX_DATA covers all streams" {
     const s = try Server.create(.{ .initial_max_data = 600 }, .{});
     defer s.destroy();
@@ -251,6 +303,33 @@ fn transfer(sim: *NetSim, client: *Conn, server: *Conn, from_client: bool, total
         if (received == total) return;
     }
     return error.Stalled;
+}
+
+test "stream receive: both sides send on a server-initiated bidirectional stream" {
+    const io = testing.io;
+    var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 1680 });
+    const server = try testing.allocator.create(Conn);
+    defer testing.allocator.destroy(server);
+    server.* = try Conn.accept(.{}, io);
+    defer server.deinit();
+    server.current_time_ns = sim.now_ns;
+    const client = try testing.allocator.create(Conn);
+    defer testing.allocator.destroy(client);
+    client.* = try Conn.connect(.{ .insecure_skip_server_verification = true }, io);
+    defer client.deinit();
+    client.current_time_ns = sim.now_ns;
+    try testing.expect(try sim.runPairHandshake(client, server, io));
+    try sim.runPairIdle(client, server, io);
+
+    var out: [16]u8 = undefined;
+    try server.streamSend(1, "request", true);
+    try sim.runPairIdle(client, server, io);
+    try testing.expectEqualStrings("request", out[0..client.streamRecv(1, &out)]);
+    try client.streamSend(1, "reply", true);
+    try sim.runPairIdle(client, server, io);
+    try testing.expectEqualStrings("reply", out[0..server.streamRecv(1, &out)]);
+    try testing.expect(server.streamFinished(1));
+    try testing.expect(server.isEstablished() and client.isEstablished());
 }
 
 test "flow control: transfers larger than MAX_DATA complete in both directions" {
