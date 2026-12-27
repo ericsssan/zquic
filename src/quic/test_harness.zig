@@ -54,6 +54,8 @@ pub const TestClient = struct {
     received_close: bool,
     /// Error code from the received CONNECTION_CLOSE frame.
     close_error_code: u62,
+    /// Reason phrase length of the CONNECTION_CLOSE received in an Initial packet.
+    initial_close_reason_len: ?usize,
 
     pub fn init(server_dcid_bytes: [CID_LEN]u8, io: std.Io) TestClient {
         var client_scid: [CID_LEN]u8 = undefined;
@@ -87,6 +89,7 @@ pub const TestClient = struct {
             })),
             .received_close = false,
             .close_error_code = 0,
+            .initial_close_reason_len = null,
         };
     }
 
@@ -395,6 +398,7 @@ pub const TestClient = struct {
                 .connection_close => |cc| {
                     self.received_close = true;
                     self.close_error_code = cc.error_code;
+                    if (pkt_type == .initial) self.initial_close_reason_len = cc.reason.len;
                 },
                 else => {},
             }
@@ -437,7 +441,7 @@ pub const TestClient = struct {
     // Encryption helpers
     // -----------------------------------------------------------------------
 
-    fn encryptInitial(self: *TestClient, out: []u8, plaintext: []const u8) usize {
+    pub fn encryptInitial(self: *TestClient, out: []u8, plaintext: []const u8) usize {
         const pn = self.tx_pn[0];
         self.tx_pn[0] += 1;
         const ct_len = plaintext.len + 16;
@@ -459,7 +463,7 @@ pub const TestClient = struct {
         return hdr_len + ct_len;
     }
 
-    fn encryptHandshake(self: *TestClient, out: []u8, plaintext: []const u8) usize {
+    pub fn encryptHandshake(self: *TestClient, out: []u8, plaintext: []const u8) usize {
         const pn = self.tx_pn[1];
         self.tx_pn[1] += 1;
         const ct_len = plaintext.len + 16;

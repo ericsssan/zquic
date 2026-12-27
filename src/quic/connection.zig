@@ -555,6 +555,8 @@ pub fn Connection(comptime max_streams: usize) type {
         // Connection close
         closing_frame_buf: [128]u8,
         closing_frame_len: usize,
+        /// Datagrams received while closing.
+        closing_recv_count: u64,
 
         // Scratch buffer for frame serialisation (plaintext before encryption).
         // Safe to share because send helpers are never called re-entrantly.
@@ -956,6 +958,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 .events = .{},
                 .closing_frame_buf = undefined,
                 .closing_frame_len = 0,
+                .closing_recv_count = 0,
                 .pkt_scratch = undefined,
                 // rx_hp_buf and rx_plaintext removed (in-place decrypt)
                 .inline_borrow_stream = null,
@@ -1169,6 +1172,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 .events = .{},
                 .closing_frame_buf = undefined,
                 .closing_frame_len = 0,
+                .closing_recv_count = 0,
                 .pkt_scratch = undefined,
                 .inline_borrow_stream = null,
                 .idle_ping_count = 0,
@@ -1279,11 +1283,14 @@ pub fn Connection(comptime max_streams: usize) type {
             self.rx = .{ .src = src, .len = data.len, .ecn_bits = ecn_bits };
             defer self.rx = .{};
 
-            // Closing: retransmit CONNECTION_CLOSE, do not process the datagram.
+            // Closing: answer with CONNECTION_CLOSE, do not process the datagram.
+            // Only the 1st, 2nd, 4th, 8th, ... datagram is answered (RFC 9000
+            // §10.2.1), so two closing endpoints do not keep answering each other.
             if (self.hot.state == .closing) {
                 // It still adds to what an unvalidated peer address may be sent.
                 if (!self.path_validated and self.peer_addr.eql(src)) self.bytes_unvalidated_recv +|= data.len;
-                self.queueConnectionClose() catch {};
+                self.closing_recv_count +|= 1;
+                if (std.math.isPowerOfTwo(self.closing_recv_count)) self.queueConnectionClose() catch {};
                 return;
             }
 
@@ -2171,7 +2178,8 @@ pub fn Connection(comptime max_streams: usize) type {
         }
 
         /// Initiate a connection close.  Transitions to closing, queues a CONNECTION_CLOSE,
-        /// and arms the drain timer.
+        /// and arms the drain timer. A `reason` that does not fit the frame buffer is
+        /// truncated at a UTF-8 character boundary.
         pub fn close(self: *Self, error_code: u62, is_app: bool, reason: []const u8) !void {
             if (self.hot.state == .closing or
                 self.hot.state == .draining or
@@ -2179,11 +2187,16 @@ pub fn Connection(comptime max_streams: usize) type {
             self.hot.state = .closing;
             self.disarmLossTimers();
 
-            // Serialize CONNECTION_CLOSE into the persistent frame buffer.
+            // Serialize CONNECTION_CLOSE into the persistent frame buffer. The other
+            // fields of the frame take at most 12 bytes.
+            var reason_len = @min(reason.len, self.closing_frame_buf.len - 12);
+            if (reason_len < reason.len) {
+                while (reason_len > 0 and reason[reason_len] & 0xc0 == 0x80) reason_len -= 1;
+            }
             const cc_frame: frame.Frame = .{ .connection_close = .{
                 .error_code = error_code,
                 .frame_type = 0,
-                .reason = reason,
+                .reason = reason[0..reason_len],
                 .is_app = is_app,
             } };
             self.closing_frame_len = frame.encodeFrame(&self.closing_frame_buf, cc_frame);
@@ -2650,6 +2663,9 @@ pub fn Connection(comptime max_streams: usize) type {
                     self.pkts_recv += 1;
 
                     // Process frames from in-place decrypted plaintext (zero copy).
+                    // Initial packets are not authenticated, so a bad frame in one
+                    // does not close the connection (RFC 9000 §10.2.3). A failure of
+                    // the TLS handshake does (deliverCryptoChunk).
                     try self.processFrames(data[payload_start..][0..pt_len], 0, io);
 
                     return result.consumed;
@@ -2678,7 +2694,11 @@ pub fn Connection(comptime max_streams: usize) type {
                     self.markPnReceived(1, pn);
                     self.onPacketAccepted(1);
                     self.validateOnHandshakePacket();
-                    try self.processFrames(data[payload_start..][0..pt_len], 1, io);
+                    self.processFrames(data[payload_start..][0..pt_len], 1, io) catch |err| {
+                        // Does nothing if the TLS handshake already closed with its alert.
+                        self.close(transportErrorCode(err), false, "") catch {};
+                        return err;
+                    };
                     return result.consumed;
                 },
                 .zero_rtt => {
@@ -2704,7 +2724,7 @@ pub fn Connection(comptime max_streams: usize) type {
                     self.bytes_recv += result.consumed;
                     self.pkts_recv += 1;
                     self.processFramesZeroRtt(data[payload_start..][0..pt_len], io, raw_dcid) catch |err| {
-                        self.close(frameErrorCode(err), false, "") catch {};
+                        self.close(transportErrorCode(err), false, "") catch {};
                     };
                     return result.consumed;
                 },
@@ -3003,7 +3023,7 @@ pub fn Connection(comptime max_streams: usize) type {
             }
             // Process frames from in-place decrypted plaintext (zero copy).
             self.processFramesInner(data[payload_start..][0..pt_len], 2, io, false, data[1..][0..our_scid_len]) catch |err| {
-                self.close(frameErrorCode(err), false, "") catch {};
+                self.close(transportErrorCode(err), false, "") catch {};
             };
             return data.len;
         }
@@ -3024,19 +3044,6 @@ pub fn Connection(comptime max_streams: usize) type {
                 3 => self.ecn_ce_recv[epoch] +|= 1,
                 else => {},
             }
-        }
-
-        fn frameErrorCode(err: anyerror) u62 {
-            return switch (err) {
-                error.FlowControlViolation => 0x03,
-                error.StreamLimitError => 0x04,
-                error.StreamStateError => 0x05,
-                error.FinalSizeError => 0x06,
-                error.FrameEncodingError => 0x07,
-                error.ConnectionIdLimitError => 0x09,
-                error.OutOfMemory => 0x01,
-                else => 0x0a,
-            };
         }
 
         /// RFC 9000 §10.3: check if the last 16 bytes of a received packet match any
@@ -3576,16 +3583,31 @@ pub fn Connection(comptime max_streams: usize) type {
             }
         }
 
-        /// Map a fatal handshake error to its QUIC error code: TRANSPORT_PARAMETER_ERROR
-        /// (0x08) for transport-parameter problems, otherwise CRYPTO_ERROR
-        /// 0x0100 + TLS alert (RFC 9001 §4.8).
-        pub fn handshakeErrorCode(err: anyerror) u62 {
+        /// The QUIC error code of an error with a code of its own: a transport code
+        /// (RFC 9000 §20.1), or CRYPTO_ERROR 0x0100 + TLS alert (RFC 9001 §4.8).
+        fn knownErrorCode(err: anyerror) ?u62 {
             const alert: u8 = switch (err) {
+                // Local limits and resources.
+                error.OutOfMemory,
+                error.MmapFailed,
+                error.TooManyStreams,
+                error.SendQueueFull,
+                error.PacketTooLarge,
+                => return 0x01, // INTERNAL_ERROR
+                error.FlowControlViolation => return 0x03, // FLOW_CONTROL_ERROR
+                error.StreamLimitError => return 0x04, // STREAM_LIMIT_ERROR
+                error.StreamStateError => return 0x05, // STREAM_STATE_ERROR
+                error.FinalSizeError => return 0x06, // FINAL_SIZE_ERROR
+                // FRAME_ENCODING_ERROR
+                error.FrameEncodingError, error.InvalidFrame, error.BufferTooShort, error.OffsetOverflow => return 0x07,
+                // TRANSPORT_PARAMETER_ERROR
                 error.TransportParameterError, error.InvalidParams, error.DuplicateParam => return 0x08,
+                error.ConnectionIdLimitError => return 0x09, // CONNECTION_ID_LIMIT_ERROR
+                error.ProtocolViolation => return 0x0a, // PROTOCOL_VIOLATION
                 error.CryptoDataTooLarge, error.BufferOverflow => return 0x0d, // CRYPTO_BUFFER_EXCEEDED
                 error.UnexpectedMessage, error.UnexpectedState => 10, // unexpected_message
                 error.BadCertificate, error.CertificateHostMismatch => 42, // bad_certificate
-                error.CertificateExpired => 45, // certificate_expired
+                error.CertificateExpired, error.CertificateNotYetValid => 45, // certificate_expired
                 error.CertificateUnknown => 46, // certificate_unknown
                 error.IllegalParameter => 47, // illegal_parameter
                 error.UnknownCa => 48, // unknown_ca
@@ -3593,9 +3615,21 @@ pub fn Connection(comptime max_streams: usize) type {
                 error.CertVerifyFailed, error.BadFinished => 51, // decrypt_error
                 error.MissingExtension => 109, // missing_extension
                 error.AlpnMismatch => 120, // no_application_protocol
-                else => 40, // handshake_failure
+                else => return null,
             };
             return 0x100 + @as(u62, alert);
+        }
+
+        /// The CONNECTION_CLOSE error code for a fatal error in a received frame.
+        /// An error without a code of its own is PROTOCOL_VIOLATION.
+        pub fn transportErrorCode(err: anyerror) u62 {
+            return knownErrorCode(err) orelse 0x0a;
+        }
+
+        /// The same for an error of the TLS handshake, where an error without a
+        /// code of its own is the handshake_failure alert.
+        pub fn handshakeErrorCode(err: anyerror) u62 {
+            return knownErrorCode(err) orelse (0x100 + 40);
         }
 
         /// A fatal TLS / transport-parameter error during the handshake: close the
@@ -3740,7 +3774,10 @@ pub fn Connection(comptime max_streams: usize) type {
 
             // Server sends HANDSHAKE_DONE; client does not.
             if (self.config.is_server) {
-                try self.queueHandshakeDone(false);
+                // With a full send queue it goes out later.
+                self.queueHandshakeDone(false) catch {
+                    self.pending_handshake_done = true;
+                };
             }
         }
 
@@ -5840,36 +5877,44 @@ pub fn Connection(comptime max_streams: usize) type {
             }
         }
 
-        /// Encrypt and enqueue the pre-serialized CONNECTION_CLOSE frame.
+        /// Encrypt and enqueue the pre-serialized CONNECTION_CLOSE frame at every
+        /// level the peer may be able to read (RFC 9000 §10.2.3): 1-RTT once those
+        /// keys exist and, until the handshake is confirmed, also Handshake. A
+        /// server that has no 1-RTT keys yet sends it in an Initial packet too, until
+        /// it has accepted a Handshake packet (RFC 9001 §4.9.1).
         fn queueConnectionClose(self: *Self) !void {
             if (self.closing_frame_len == 0) return;
-            if (self.app_keys == null) return self.queueHandshakeConnectionClose();
+            if (self.app_keys == null) {
+                const has_hs = self.hs_keys != null;
+                const initial = if (self.config.is_server) !self.hot.rx_pn_valid[1] else !has_hs;
+                if (initial) try self.queueLongConnectionClose(.initial);
+                if (has_hs) try self.queueLongConnectionClose(.handshake);
+                return;
+            }
+            if (!self.handshake_confirmed and self.hs_keys != null) {
+                try self.queueLongConnectionClose(.handshake);
+            }
             @memcpy(self.pkt_scratch[0..self.closing_frame_len], self.closing_frame_buf[0..self.closing_frame_len]);
             // Not tracked for retransmission — closing state re-sends on every receive().
             _ = self.sendShortHeaderPacket(self.closing_frame_len, null, false) catch return;
         }
 
-        /// RFC 9000 §10.2.3: before 1-RTT keys exist, CONNECTION_CLOSE goes in a
-        /// Handshake packet if we have Handshake keys, otherwise in an Initial packet,
-        /// so the peer learns why the handshake was aborted (e.g. 0x08 for a
-        /// transport-parameter failure). An application close (0x1d) must not be
-        /// sent in these packets; it is converted to APPLICATION_ERROR (0x0c).
-        fn queueHandshakeConnectionClose(self: *Self) !void {
-            var fpos: usize = 0;
-            if (self.closing_frame_buf[0] == 0x1d) {
-                fpos = frame.encodeFrame(&self.pkt_scratch, .{ .connection_close = .{
-                    .error_code = 0x0c,
-                    .frame_type = 0,
-                    .reason = "",
-                    .is_app = false,
-                } });
-            } else {
-                @memcpy(self.pkt_scratch[0..self.closing_frame_len], self.closing_frame_buf[0..self.closing_frame_len]);
-                fpos = self.closing_frame_len;
-            }
+        /// CONNECTION_CLOSE in an Initial or Handshake packet. An application close
+        /// (0x1d) must not be sent in these packets; it is converted to
+        /// APPLICATION_ERROR (0x0c) without its reason. An Initial packet carries no
+        /// reason phrase.
+        fn queueLongConnectionClose(self: *Self, level: enum { initial, handshake }) !void {
+            const stored = try frame.parseFrame(self.closing_frame_buf[0..self.closing_frame_len]);
+            const cc = stored.frame.connection_close;
+            var fpos: usize = frame.encodeFrame(&self.pkt_scratch, .{ .connection_close = .{
+                .error_code = if (cc.is_app) 0x0c else cc.error_code,
+                .frame_type = 0,
+                .reason = if (cc.is_app or level == .initial) "" else cc.reason,
+                .is_app = false,
+            } });
 
-            const use_hs = self.txHsKeys() != null;
-            const keys = if (self.txHsKeys()) |hk| hk else blk: {
+            const use_hs = level == .handshake;
+            const keys = if (use_hs) self.txHsKeys() orelse return else blk: {
                 if (self.quic_version == packet.QUIC_VERSION_2) {
                     const derived = crypto.deriveInitialKeys(self.first_initial_dcid[0..self.first_initial_dcid_len], packet.QUIC_VERSION_2);
                     break :blk if (self.config.is_server) derived.server else derived.client;
@@ -6101,7 +6146,7 @@ pub fn Connection(comptime max_streams: usize) type {
         /// Apply a peer CID announcement outside the packet parser. Closes the
         /// connection when the announcement is invalid.
         pub fn processNewConnectionId(self: *Self, ncid: frame.NewConnectionIdFrame) void {
-            self.applyNewConnectionId(ncid) catch |err| self.close(frameErrorCode(err), false, "") catch {};
+            self.applyNewConnectionId(ncid) catch |err| self.close(transportErrorCode(err), false, "") catch {};
         }
 
         fn applyNewConnectionId(self: *Self, ncid: frame.NewConnectionIdFrame) !void {
