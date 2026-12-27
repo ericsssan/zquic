@@ -297,8 +297,8 @@ const RxDatagram = struct {
     src: ?SocketAddr = null,
     len: usize = 0,
     ecn_bits: u2 = 0,
-    /// Bytes queued in reply to `src` while it is not the peer address.
-    replied: usize = 0,
+    /// A PATH_RESPONSE is queued for this datagram.
+    responded: bool = false,
     /// A PATH_CHALLENGE queued for this datagram carries its 1-RTT ACK.
     acked: bool = false,
 };
@@ -317,8 +317,9 @@ const SentChallenge = struct { data: [8]u8, expanded: bool };
 /// Longest wait before a PATH_CHALLENGE is sent again.
 const PATH_CHALLENGE_MAX_INTERVAL_NS = 1_000_000_000;
 
-/// Number of sent PATH_CHALLENGEs a PATH_RESPONSE can still answer.
-const SENT_CHALLENGES = 16;
+/// Number of sent PATH_CHALLENGEs a PATH_RESPONSE can still answer. At a small
+/// RTT, PTOs send one about every 32 ms, so this covers a 3 s validation period.
+const SENT_CHALLENGES = 128;
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -6679,17 +6680,20 @@ pub fn Connection(comptime max_streams: usize) type {
         }
 
         /// The PATH_RESPONSE goes to the address the challenge came from (RFC 9000
-        /// §8.2.2). When that is not the peer address, the replies to one datagram
-        /// stay within three times its size (§8, §9.3.1).
+        /// §8.2.2). One datagram gets one, for its first PATH_CHALLENGE. When the
+        /// address is not the peer address, the reply stays within three times the
+        /// size of the datagram (§8, §9.3.1).
         fn answerPathChallenge(self: *Self, data: [8]u8) !void {
+            if (self.rx.responded) return;
             const src = self.rx.src orelse self.peer_addr;
-            if (src.eql(self.peer_addr)) return self.queuePathResponse(data, src, .within_limit) catch {};
-            const limit = self.rx.len *| 3;
-            const expand = self.rx.replied + PATH_DATAGRAM_SIZE <= limit;
-            const size = if (expand) PATH_DATAGRAM_SIZE else 1 + @as(usize, self.peer_scid_len) + 4 + 9 + 16;
-            if (self.rx.replied + size > limit) return;
-            self.queuePathResponse(data, src, if (expand) .always else .never) catch return;
-            self.rx.replied += size;
+            var expand: Expand = .within_limit;
+            if (!src.eql(self.peer_addr)) {
+                const limit = self.rx.len *| 3;
+                expand = if (PATH_DATAGRAM_SIZE <= limit) .always else .never;
+                if (expand == .never and 1 + @as(usize, self.peer_scid_len) + 4 + 9 + 16 > limit) return;
+            }
+            self.queuePathResponse(data, src, expand) catch return;
+            self.rx.responded = true;
         }
 
         fn returnToValidatedAddr(self: *Self, addr: SocketAddr) void {
