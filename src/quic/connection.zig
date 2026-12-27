@@ -607,6 +607,10 @@ pub fn Connection(comptime max_streams: usize) type {
         local_max_streams_bidi: u62,
         local_max_streams_uni: u62,
 
+        /// One past the highest stream number of the bidirectional streams we have
+        /// opened. All streams below it are open too (RFC 9000 §3.2).
+        local_bidi_opened: u64 = 0,
+
         // Pending MAX_STREAMS frames to send when slots become available (RFC 9000 §4.6)
         pending_max_streams_bidi: ?u62 = null,
         pending_max_streams_uni: ?u62 = null,
@@ -3240,7 +3244,10 @@ pub fn Connection(comptime max_streams: usize) type {
                     },
                     .max_data => |v| self.conn_flow.updateSendMax(v),
                     .max_stream_data => |f| {
-                        if (f.stream_id & 2 == 0) try self.openPeerStream(f.stream_id);
+                        if (f.stream_id & 2 == 0) self.openNamedStream(f.stream_id) catch |err| switch (err) {
+                            error.BufferFull => self.noteUnrecorded(epoch),
+                            else => return err,
+                        };
                         if (self.streams.get(f.stream_id)) |st| {
                             // RFC 9000 §4.2: flow control limits are monotonically increasing.
                             const new_max: u64 = f.max_data;
@@ -3276,7 +3283,13 @@ pub fn Connection(comptime max_streams: usize) type {
                         }
                     },
                     .reset_stream => |rs| {
-                        try self.openPeerStream(rs.stream_id);
+                        self.openNamedStream(rs.stream_id) catch |err| switch (err) {
+                            error.BufferFull => {
+                                self.noteUnrecorded(epoch);
+                                continue;
+                            },
+                            else => return err,
+                        };
                         if (self.streams.get(rs.stream_id)) |st| {
                             // RFC 9000 §4.5: bytes promised by the sender (up to final_size)
                             // must be charged against the connection-level flow control window
@@ -3863,32 +3876,31 @@ pub fn Connection(comptime max_streams: usize) type {
             if (self.streams.get(stream_id)) |st| return st;
             const st = (try self.streams.getOrCreate(stream_id)) orelse return null;
             st.send_max = self.initialSendMax(stream_id);
+            if (!self.openedByPeer(stream_id) and stream_id & 2 == 0)
+                self.local_bidi_opened = @max(self.local_bidi_opened, (stream_id >> 2) + 1);
             return st;
+        }
+
+        /// Whether `stream_id` is a bidirectional stream of ours that we have opened,
+        /// by using it or one with a higher number (RFC 9000 §3.2).
+        fn openedByUs(self: *const Self, stream_id: u62) bool {
+            return !self.openedByPeer(stream_id) and stream_id & 2 == 0 and
+                stream_id >> 2 < self.local_bidi_opened;
         }
 
         pub fn processStreamFrame(self: *Self, f: frame.StreamFrame) !void {
             // RFC 9000 §12.4: STREAM frames are only valid in 1-RTT (established) state.
             // Exception: allow STREAM in handshake state when accepting 0-RTT data.
             if (self.hot.state != .established and !self.accepting_early_data) return error.ProtocolViolation;
-            // Validate stream direction: each endpoint must only receive STREAM frames
-            // on peer-initiated streams (or bidi streams opened by either side).
-            if (self.config.is_server) {
-                // Server only receives on client-initiated streams (even IDs).
-                if (f.stream_id & 1 != 0) return error.StreamStateError;
-            } else {
-                // Client can receive on server-initiated streams (odd IDs) and
-                // client-initiated bidirectional streams (ID & 3 == 0). Only
-                // client-initiated unidirectional streams (ID & 3 == 2) are
-                // send-only — the server must not send STREAM frames on them.
-                if (f.stream_id & 3 == 2) return error.StreamStateError;
-            }
+            // The peer cannot send on a unidirectional stream of ours.
+            if (f.stream_id & 2 != 0 and !self.openedByPeer(f.stream_id)) return error.StreamStateError;
             if (!self.openedByPeer(f.stream_id)) {
                 // RFC 9000 §19.8: the peer cannot send on a stream of ours that we
                 // have not opened. A frame for one that is older than the closed
                 // window is late, and ignored.
                 if (self.streams.get(f.stream_id) == null and !self.streams.wasClosed(f.stream_id)) {
                     if (self.streams.beforeClosedWindow(f.stream_id)) return;
-                    return error.StreamStateError;
+                    if (!self.openedByUs(f.stream_id)) return error.StreamStateError;
                 }
             } else if (!self.withinStreamLimit(f.stream_id)) {
                 // RFC 9000 §4.6: reject streams that exceed the advertised stream limit.
@@ -3911,7 +3923,10 @@ pub fn Connection(comptime max_streams: usize) type {
             // this, a receive-only client never resets the counter and may exhaust its
             // probe budget before a stateless reset can be elicited (#42).
             if (fc_delta > 0) self.idle_ping_count = 0;
-            const st = (try self.openStream(f.stream_id)) orelse return error.TooManyStreams;
+            // With the table full, a stream of ours that has no slot yet waits for
+            // one: the peer is within its rights, and sends the data again.
+            const st = (try self.openStream(f.stream_id)) orelse
+                return if (self.openedByPeer(f.stream_id)) error.TooManyStreams else error.BufferFull;
             // Inline borrow: if data is in-order (offset == recv_offset) and there's
             // no existing inline borrow, skip the ring buffer entirely.  The app gets
             // a direct slice into the recv buffer — zero copies.
@@ -3961,12 +3976,18 @@ pub fn Connection(comptime max_streams: usize) type {
         }
 
         /// A RESET_STREAM or MAX_STREAM_DATA can arrive before any data of its stream,
-        /// and then it opens the stream (RFC 9000 §3.2).
-        fn openPeerStream(self: *Self, stream_id: u62) !void {
-            if (!self.openedByPeer(stream_id) or !self.withinStreamLimit(stream_id)) return;
+        /// and then it opens the stream (RFC 9000 §3.2). So can one for a stream of
+        /// ours that is open because we opened a higher-numbered one. Returns
+        /// error.BufferFull when the table has no slot for such a stream of ours.
+        fn openNamedStream(self: *Self, stream_id: u62) !void {
+            const peer = self.openedByPeer(stream_id);
+            if (peer) {
+                if (!self.withinStreamLimit(stream_id)) return;
+            } else if (!self.openedByUs(stream_id)) return;
             if (self.streams.get(stream_id) != null or self.streams.wasClosed(stream_id) or
                 self.streams.beforeClosedWindow(stream_id)) return;
-            _ = (try self.openStream(stream_id)) orelse return error.TooManyStreams;
+            _ = (try self.openStream(stream_id)) orelse
+                return if (peer) error.TooManyStreams else error.BufferFull;
         }
 
         /// Charge `bytes` to the connection receive window, and grow it when 75% is

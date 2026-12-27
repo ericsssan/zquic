@@ -794,8 +794,8 @@ test "stream_reset: processFrames handles RESET_STREAM and pushes event" {
     }
 }
 
-test "security: processStreamFrame rejects server-initiated stream ID" {
-    // A server-side connection must reject STREAM frames with server-initiated IDs (bit 0 = 1).
+test "security: processStreamFrame rejects a server-initiated stream that is not open" {
+    // A server must reject STREAM frames on a stream of its own that it has not opened.
     const testing = std.testing;
     const io = std.testing.io;
     var conn = try Connection(16).accept(.{}, io);
@@ -804,7 +804,7 @@ test "security: processStreamFrame rejects server-initiated stream ID" {
     var buf: [32]u8 = undefined;
     const n = frame.encodeFrame(&buf, .{
         .stream = .{
-            .stream_id = 1, // bit 0 = 1 → server-initiated, invalid for received frames
+            .stream_id = 1, // server-initiated, and the server has not opened it
             .offset = 0,
             .fin = false,
             .data = "hi",

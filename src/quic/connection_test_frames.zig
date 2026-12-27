@@ -1560,8 +1560,8 @@ test "flow control: pending_max_streams_bidi preserved when packet full" {
 
 // Bug I: StreamStateError must map to QUIC error code 0x05 (STREAM_STATE_ERROR).
 
-test "connection: server-initiated stream ID in STREAM frame closes with STREAM_STATE_ERROR" {
-    // The server must reject a STREAM frame with bit 0=1 (server-initiated stream ID)
+test "connection: STREAM frame on a stream we have not opened closes with STREAM_STATE_ERROR" {
+    // The server must reject a STREAM frame on a server-initiated stream it has not opened
     // with connection error 0x05 STREAM_STATE_ERROR (RFC 9000 §20.1), not 0x0a.
     const testing = std.testing;
     const io = std.testing.io;
@@ -1577,7 +1577,7 @@ test "connection: server-initiated stream ID in STREAM frame closes with STREAM_
     };
     conn.peer_cid = conn.local_cid;
 
-    // stream_id=1 → bit 0=1 → server-initiated stream (invalid from client).
+    // stream_id=1 → server-initiated, and the server has not opened it.
     var pt: [64]u8 = undefined;
     const pt_len = frame.encodeFrame(&pt, .{ .stream = .{ .stream_id = 1, .offset = 0, .fin = false, .data = "x" } });
     const ct_len = pt_len + 16;
