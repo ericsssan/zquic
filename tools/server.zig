@@ -181,6 +181,33 @@ fn extractDcid(data: []const u8) ?[CID_LEN]u8 {
     }
 }
 
+/// A short header with 4 unpredictable bytes and the 16-byte token (RFC 9000 §10.3).
+const MIN_STATELESS_RESET = 21;
+/// A datagram of up to 43 bytes gets a reset one byte shorter (RFC 9000 §10.3.3).
+const MAX_STATELESS_RESET = 43;
+
+/// Write the stateless reset that answers a `trigger_len`-byte datagram for
+/// `dcid`. It is smaller than that datagram (RFC 9000 §10.3.3); null when no
+/// stateless reset can be.
+fn buildStatelessReset(
+    buf: *[MAX_STATELESS_RESET]u8,
+    trigger_len: usize,
+    dcid: [CID_LEN]u8,
+    key: [32]u8,
+    io: std.Io,
+) ?[]u8 {
+    const len = @min(trigger_len -| 1, MAX_STATELESS_RESET);
+    if (len < MIN_STATELESS_RESET) return null;
+    const out = buf[0..len];
+    io.random(out);
+    out[0] = (out[0] | 0x40) & 0x7f; // fixed bit=1, long-header bit=0
+    const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
+    var mac: [Hmac.mac_length]u8 = undefined;
+    Hmac.create(&mac, &dcid, &key);
+    @memcpy(out[len - 16 ..], mac[0..16]);
+    return out;
+}
+
 /// Find a connection slot by its local DCID.
 /// Also checks first_initial_dcid so that retransmitted client Initials
 /// (which use the original random DCID, not the server's SCID) are routed
@@ -722,15 +749,9 @@ fn processPacket(
             if (dcid) |d| {
                 if (!isRetiredDcid(conn_slots, d)) {
                     const key = config.reset_key.?;
-                    var hmac_out: [std.crypto.auth.hmac.sha2.HmacSha256.mac_length]u8 = undefined;
-                    std.crypto.auth.hmac.sha2.HmacSha256.create(&hmac_out, &d, &key);
-                    // Stateless reset: ≥21 bytes, first byte has fixed-bit (0x40) set
-                    // and the packet-type bits cleared, last 16 bytes = token.
-                    var srst: [32]u8 = undefined;
-                    io.random(&srst);
-                    srst[0] = (srst[0] | 0x40) & 0x7f; // fixed bit=1, long-header bit=0
-                    @memcpy(srst[16..32], hmac_out[0..16]);
-                    var msg = [1]net.OutgoingMessage{.{ .address = &from, .data_ptr = &srst, .data_len = srst.len }};
+                    var reset_buf: [MAX_STATELESS_RESET]u8 = undefined;
+                    const srst = buildStatelessReset(&reset_buf, data.len, d, key, io) orelse return;
+                    var msg = [1]net.OutgoingMessage{.{ .address = &from, .data_ptr = srst.ptr, .data_len = srst.len }};
                     sock.sendMany(io, &msg, .{}) catch {};
                     std.debug.print("[SRST] stateless reset sent for unknown CID\n", .{});
                 }
@@ -1795,4 +1816,18 @@ test "server: startTransfer n==0 guard returns without sending FIN" {
         break :blk false;
     };
     try std.testing.expect(guard_works);
+}
+
+test "server: a stateless reset is smaller than the datagram it answers" {
+    const dcid: [CID_LEN]u8 = @splat(3);
+    const key: [32]u8 = @splat(9);
+    var buf: [MAX_STATELESS_RESET]u8 = undefined;
+    for (0..MIN_STATELESS_RESET + 1) |len| {
+        try std.testing.expect(buildStatelessReset(&buf, len, dcid, key, std.testing.io) == null);
+    }
+    for (MIN_STATELESS_RESET + 1..1500) |len| {
+        const srst = buildStatelessReset(&buf, len, dcid, key, std.testing.io).?;
+        try std.testing.expectEqual(@min(len - 1, MAX_STATELESS_RESET), srst.len);
+        try std.testing.expectEqual(@as(u8, 0x40), srst[0] & 0xc0);
+    }
 }

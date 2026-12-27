@@ -105,6 +105,20 @@ const Pair = struct {
         }
     }
 
+    /// The challenges above did not fit in 1200 bytes, so a second one follows
+    /// the validation (RFC 9000 §8.2.1).
+    fn answerMtuCheck(p: *Pair, src: SocketAddr, io: std.Io) !void {
+        try testing.expect(p.server.path_validated);
+        var buf: [1500]u8 = undefined;
+        while (true) {
+            const n = p.server.send(&buf, p.now);
+            if (n == 0) break;
+            if (!try p.read(buf[0..n])) continue;
+            try p.client.receive(buf[0..n], SERVER_ADDR, p.now, 0, io);
+        }
+        try p.clientToServer(src, io);
+    }
+
     fn serverStream(p: *Pair, id: u62, len: usize, chunk: usize) !void {
         const st = (try p.server.streams.getOrCreate(id)).?;
         st.send_max = MAX_BYTES;
@@ -613,6 +627,7 @@ test "path validation: several port changes before the next send" {
     var src = CLIENT_ADDR;
     src.v4.port = 20_000 + challenges.len - 1;
     try p.clientToServer(src, io);
+    try p.answerMtuCheck(src, io);
     try testing.expectEqual(@as(?[8]u8, null), p.server.pending_path_challenge);
     try p.drain();
     try p.expectStream(1, 2_000);
@@ -641,5 +656,6 @@ test "CID rotation: only the newest queued PATH_CHALLENGE is sent to the new ID"
     }
     try testing.expectEqual(@as(usize, 1), sent);
     try p.clientToServer(src, io);
+    try p.answerMtuCheck(src, io);
     try testing.expectEqual(@as(?[8]u8, null), p.server.pending_path_challenge);
 }
