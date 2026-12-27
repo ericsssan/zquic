@@ -73,22 +73,22 @@ unset also disables output.
 | connectionmigration | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | — | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | ecn | — | ✅ | — | — | — | ✅ | — | ✅ | — | — | — | ❌ | ✅ | ✅ | — | ✅ |
 | handshake | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| handshakecorruption | ❌ | ✅ | ❌ | ❌ | ✅ | ✅ | ✅ | ❌ | ✅ | — | ✅ | ❌ | ✅ | ❌ | — | ❌ |
+| handshakecorruption | ❌ | ✅ | ❌ | ❌ | ✅ | ✅ | ✅ | ❌ | ✅ | — | ✅ | ❌ | ❌ | ❌ | — | ❌ |
 | handshakeloss | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ✅ | ❌ | ✅ | — | ✅ | ❌ | ✅ | ❌ | — | ❌ |
 | http3 | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ |
 | ipv6 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | keyupdate | ✅ | ✅ | — | — | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | — | ✅ | — | ✅ | ✅ |
 | longrtt | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| multiplexing | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
+| multiplexing | ✅ | ✅ | ❌ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | — | ✅ | ❌ | ❌ | ✅ | ✅ | ✅ |
 | rebind-addr | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| rebind-port | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| rebind-port | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ |
 | resumption | ✅ | ✅ | — | ❌ | ✅ | ❌ | ❌ | ❌ | ✅ | — | ✅ | ❌ | ✅ | ❌ | — | ✅ |
 | retry | ✅ | ✅ | — | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | — | ❌ | ❌ | ❌ | ❌ | — | ❌ |
 | transfer | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | transfercorruption | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | transferloss | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | v2 | — | ✅ | — | — | ✅ | ✅ | ✅ | ✅ | ✅ | — | — | ✅ | ❌ | — | — | ✅ |
-| zerortt | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | — | ✅ | ❌ | ❌ | — | — | ❌ |
+| zerortt | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | — | ✅ | ❌ | ❌ | — | — | ❌ |
 <!-- INTEROP_END -->
 
 Open a run under [Actions → Interop](https://github.com/ericsssan/zquic/actions/workflows/interop.yml) and download the `interop-logs-<client>` artifact from its **Artifacts** section. Newly uploaded log artifacts are kept for 30 days from upload. The log artifacts from the December 20 run linked above keep their original seven-day expiration.
