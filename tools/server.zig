@@ -1128,7 +1128,19 @@ fn advanceTransferGeneric(conn: *Conn, t: *FileTransfer, io: std.Io, is_h3: bool
     // Read file data. H3 needs room for DATA frame header (≤8 bytes).
     const DATA_HDR_MAX: usize = if (is_h3) 8 else 0;
     var data_buf: [SEND_CHUNK]u8 = undefined;
-    const read_limit = SEND_CHUNK - DATA_HDR_MAX;
+    // No more than the peer's flow control limits take, or nothing would be sent.
+    const credit: usize = @intCast(@min(conn.streamSendCredit(t.stream_id), SEND_CHUNK));
+    const read_limit = credit -| DATA_HDR_MAX;
+    if (read_limit == 0) {
+        // The FIN needs no credit.
+        var probe: [1]u8 = undefined;
+        if ((file.readPositionalAll(io, &probe, t.offset) catch 0) != 0) return false;
+        conn.streamSend(t.stream_id, &.{}, true) catch return false;
+        file.close(io);
+        t.file = null;
+        t.active = false;
+        return true;
+    }
     const r = file.readPositionalAll(io, data_buf[0..read_limit], t.offset) catch {
         file.close(io);
         t.file = null;

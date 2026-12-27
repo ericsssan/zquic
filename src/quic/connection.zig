@@ -616,6 +616,12 @@ pub fn Connection(comptime max_streams: usize) type {
         // (= how many bytes we allow them to send on client-initiated bidi streams).
         // Used to initialize stream.send_max when a new stream is created.
         peer_max_stream_data_bidi_local: u64,
+        /// The same for the bidirectional and unidirectional streams we initiate.
+        peer_max_stream_data_bidi_remote: u64,
+        peer_max_stream_data_uni: u64,
+        /// DATA_BLOCKED throttle: the limit last reported, and when.
+        blocked_data_max: u64 = std.math.maxInt(u64),
+        blocked_data_sent_ns: i64 = 0,
 
         // Peer connection ID table (NEW_CONNECTION_ID)
         peer_cid_table: [PEER_CID_LIMIT]PeerCidEntry = @splat(.{}),
@@ -994,6 +1000,8 @@ pub fn Connection(comptime max_streams: usize) type {
                 .local_max_streams_bidi = @min(config.initial_max_streams_bidi, @as(u64, std.math.maxInt(u62))),
                 .local_max_streams_uni = @min(config.initial_max_streams_uni, @as(u64, std.math.maxInt(u62))),
                 .peer_max_stream_data_bidi_local = flow_control.DEFAULT_MAX_STREAM_DATA,
+                .peer_max_stream_data_bidi_remote = stream_mod.STREAM_BUF_SIZE,
+                .peer_max_stream_data_uni = stream_mod.STREAM_BUF_SIZE,
                 .path_validated = false,
                 .bytes_unvalidated_recv = 0,
                 .bytes_unvalidated_sent = 0,
@@ -1122,6 +1130,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 .initial_max_stream_data_bidi_local = stream_buf,
                 .initial_max_stream_data_bidi_remote = stream_buf,
                 .initial_max_stream_data_uni = stream_buf,
+                .initial_max_data = @min(config.initial_max_data, @as(u64, std.math.maxInt(u62))),
             };
             // RFC 9369: version_information — advertise supported versions for negotiation.
             {
@@ -1208,6 +1217,8 @@ pub fn Connection(comptime max_streams: usize) type {
                 .local_max_streams_bidi = @min(config.initial_max_streams_bidi, @as(u64, std.math.maxInt(u62))),
                 .local_max_streams_uni = @min(config.initial_max_streams_uni, @as(u64, std.math.maxInt(u62))),
                 .peer_max_stream_data_bidi_local = flow_control.DEFAULT_MAX_STREAM_DATA,
+                .peer_max_stream_data_bidi_remote = stream_mod.STREAM_BUF_SIZE,
+                .peer_max_stream_data_uni = stream_mod.STREAM_BUF_SIZE,
                 .path_validated = true, // Client is not amplification-limited
                 .bytes_unvalidated_recv = 0,
                 .bytes_unvalidated_sent = 0,
@@ -1274,10 +1285,14 @@ pub fn Connection(comptime max_streams: usize) type {
                 // parameters so the client can open streams as 0-RTT early data
                 // (RFC 9000 §7.4.1: 0-RTT uses params from the prior session).
                 if (config.session_ticket) |st| {
-                    if (st.max_streams_bidi > 0) {
-                        const bidi_limit = @min(st.max_streams_bidi, @as(u64, std.math.maxInt(u62)));
-                        self.peer_max_streams_bidi = @intCast(bidi_limit);
-                    }
+                    self.applyPeerSendLimits(.{
+                        .initial_max_data = st.max_data,
+                        .initial_max_stream_data_bidi_local = st.max_stream_data_bidi_local,
+                        .initial_max_stream_data_bidi_remote = st.max_stream_data_bidi_remote,
+                        .initial_max_stream_data_uni = st.max_stream_data_uni,
+                        .initial_max_streams_bidi = st.max_streams_bidi,
+                        .initial_max_streams_uni = st.max_streams_uni,
+                    });
                 }
             }
         }
@@ -2104,7 +2119,26 @@ pub fn Connection(comptime max_streams: usize) type {
             return self.events.pop();
         }
 
+        /// How many bytes streamSend() can take on `stream_id` within the peer's
+        /// flow control limits (RFC 9000 §4.1). It grows when the peer raises them.
+        /// The congestion window and the send buffer can still refuse a write.
+        pub fn streamSendCredit(self: *Self, stream_id: u62) u64 {
+            const stream_credit = if (self.streams.get(stream_id)) |st|
+                (if (st.canSend(0)) st.send_max - st.send_offset else 0)
+            else if (self.streams.wasClosed(stream_id))
+                0
+            else
+                self.initialSendMax(stream_id);
+            return @min(stream_credit, self.conn_flow.send_max -| self.conn_flow.send_total);
+        }
+
         /// Buffer stream data for sending and queue a packet.
+        ///
+        /// Data beyond the peer's flow control limits is refused as a whole with
+        /// error.StreamNotWritable: retry once the peer has raised them, or write
+        /// no more than streamSendCredit() allows.
+        /// error.TooManyStreams also means that the peer does not yet allow us to
+        /// open this stream.
         ///
         /// error.StreamNotWritable also means that the stream takes no more data:
         /// after a STOP_SENDING of the peer (see the stop_sending event), after a
@@ -2117,24 +2151,25 @@ pub fn Connection(comptime max_streams: usize) type {
         /// (RFC 9000 §8).
         pub fn streamSend(self: *Self, stream_id: u62, data: []const u8, fin: bool) !void {
             // A stream whose slot was freed is not opened again.
-            if (self.streams.get(stream_id) == null and self.streams.wasClosed(stream_id)) return error.StreamNotWritable;
-            const st = (try self.streams.getOrCreate(stream_id)) orelse return error.TooManyStreams;
-            if (!st.canSend(@intCast(data.len))) {
-                // RFC 9000 §19.13 SHOULD: signal peer to increase the flow control
-                // window. Throttle: the send loop retries a blocked stream every
-                // ~1ms, so emit STREAM_DATA_BLOCKED only once per distinct blocked
-                // limit, then re-send at most once per PTO interval (so a lost
-                // frame still gets through) instead of flooding ~1000 packets/sec.
-                // Not for a stream that was reset: no more data follows on it.
-                if (self.hot.state == .established and !st.send_reset and st.state != .reset) {
-                    const now = self.current_time_ns;
-                    const pto: i64 = @intCast(@min(self.loss.rtt.ptoBase(self.cached_max_ack_delay_ns), @as(u64, std.math.maxInt(i64))));
-                    if (st.send_max != st.blocked_sdb_max or now -| st.blocked_sdb_sent_ns >= pto) {
-                        self.queueStreamDataBlocked(stream_id, @intCast(st.send_max)) catch {};
-                        st.blocked_sdb_max = st.send_max;
-                        st.blocked_sdb_sent_ns = now;
-                    }
+            if (self.streams.get(stream_id) == null) {
+                if (self.streams.wasClosed(stream_id)) return error.StreamNotWritable;
+                // RFC 9000 §4.6: stay within the peer's limit on streams we open.
+                if (!self.openedByPeer(stream_id)) {
+                    const limit = if (stream_id & 2 == 0) self.peer_max_streams_bidi else self.peer_max_streams_uni;
+                    if (stream_id >> 2 >= limit) return error.TooManyStreams;
                 }
+            }
+            const st = (try self.openStream(stream_id)) orelse return error.TooManyStreams;
+            if (!st.canSend(@intCast(data.len))) {
+                // Not for a stream that takes no more data whatever the limit.
+                if (self.hot.state == .established and !st.send_reset and st.state != .reset and
+                    data.len > st.send_max -| st.send_offset)
+                    self.reportStreamBlocked(st);
+                return error.StreamNotWritable;
+            }
+            // RFC 9000 §4.1: and within the limit on all streams together.
+            if (data.len > self.conn_flow.send_max -| self.conn_flow.send_total) {
+                if (self.hot.state == .established) self.reportDataBlocked();
                 return error.StreamNotWritable;
             }
             // Check buffer capacity before any mutation so the operation is all-or-nothing.
@@ -3205,6 +3240,7 @@ pub fn Connection(comptime max_streams: usize) type {
                     },
                     .max_data => |v| self.conn_flow.updateSendMax(v),
                     .max_stream_data => |f| {
+                        if (f.stream_id & 2 == 0) try self.openPeerStream(f.stream_id);
                         if (self.streams.get(f.stream_id)) |st| {
                             // RFC 9000 §4.2: flow control limits are monotonically increasing.
                             const new_max: u64 = f.max_data;
@@ -3240,7 +3276,7 @@ pub fn Connection(comptime max_streams: usize) type {
                         }
                     },
                     .reset_stream => |rs| {
-                        try self.openResetStream(rs.stream_id);
+                        try self.openPeerStream(rs.stream_id);
                         if (self.streams.get(rs.stream_id)) |st| {
                             // RFC 9000 §4.5: bytes promised by the sender (up to final_size)
                             // must be charged against the connection-level flow control window
@@ -3414,6 +3450,7 @@ pub fn Connection(comptime max_streams: usize) type {
                             .initial_max_stream_data_bidi_local = stream_mod.STREAM_BUF_SIZE,
                             .initial_max_stream_data_bidi_remote = stream_mod.STREAM_BUF_SIZE,
                             .initial_max_stream_data_uni = stream_mod.STREAM_BUF_SIZE,
+                            .initial_max_data = @min(self.conn_flow.recv_max, @as(u64, std.math.maxInt(u62))),
                         };
                         // initial_source_connection_id MUST equal the SCID we sent in our Initial packet
                         // (RFC 9000 §7.3). Our wire SCID is ourScidBytes() = local_cid.bytes.
@@ -3507,6 +3544,7 @@ pub fn Connection(comptime max_streams: usize) type {
                     return err;
                 };
                 self.peer_tp_validated = true;
+                self.applyPeerSendLimits(self.tls_state.peerTransportParams());
             }
 
             // Derive Handshake keys once. After confirmation they were discarded
@@ -3752,16 +3790,8 @@ pub fn Connection(comptime max_streams: usize) type {
             self.cached_next_keys = crypto_simd.CachedKeyCtx.init(self.rxNextAppKeys().?);
 
             const params = self.tls_state.peerTransportParams();
-            self.conn_flow.updateSendMax(params.initial_max_data);
             self.cached_max_ack_delay_ns = params.max_ack_delay_ms * 1_000_000;
             self.cached_ack_delay_exp = @intCast(@min(params.ack_delay_exponent, 20));
-            self.peer_max_stream_data_bidi_local = params.initial_max_stream_data_bidi_local;
-
-            const bidi_limit = @min(params.initial_max_streams_bidi, @as(u64, std.math.maxInt(u62)));
-            const uni_limit = @min(params.initial_max_streams_uni, @as(u64, std.math.maxInt(u62)));
-            self.peer_max_streams_bidi = @intCast(bidi_limit);
-            self.peer_max_streams_uni = @intCast(uni_limit);
-
             self.peer_disable_migration = params.disable_active_migration;
 
             if (!self.config.is_server) {
@@ -3801,6 +3831,39 @@ pub fn Connection(comptime max_streams: usize) type {
                     self.pending_handshake_done = true;
                 };
             }
+        }
+
+        /// Take over the limits of the peer on what we send (RFC 9000 §4, §7.4).
+        /// They replace the ones in use, which before the handshake are those of an
+        /// earlier session.
+        fn applyPeerSendLimits(self: *Self, params: transport_params.TransportParams) void {
+            const max_varint: u64 = std.math.maxInt(u62);
+            self.conn_flow.send_max = params.initial_max_data;
+            self.peer_max_stream_data_bidi_local = params.initial_max_stream_data_bidi_local;
+            self.peer_max_stream_data_bidi_remote = params.initial_max_stream_data_bidi_remote;
+            self.peer_max_stream_data_uni = params.initial_max_stream_data_uni;
+            self.peer_max_streams_bidi = @intCast(@min(params.initial_max_streams_bidi, max_varint));
+            self.peer_max_streams_uni = @intCast(@min(params.initial_max_streams_uni, max_varint));
+            // Streams already open, which 0-RTT can have created.
+            var it = self.streams.iter();
+            while (it.next()) |st| st.send_max = self.initialSendMax(st.id);
+        }
+
+        /// The limit of the peer on a new stream, before any MAX_STREAM_DATA.
+        fn initialSendMax(self: *const Self, stream_id: u62) u64 {
+            if (stream_id & 2 != 0) return self.peer_max_stream_data_uni;
+            // The peer's "local" streams are the ones it initiates.
+            if (self.openedByPeer(stream_id)) return self.peer_max_stream_data_bidi_local;
+            return self.peer_max_stream_data_bidi_remote;
+        }
+
+        /// The stream `stream_id`, created with the peer's limit if it is new. Null
+        /// when the stream table is full.
+        fn openStream(self: *Self, stream_id: u62) !?*stream_mod.Stream {
+            if (self.streams.get(stream_id)) |st| return st;
+            const st = (try self.streams.getOrCreate(stream_id)) orelse return null;
+            st.send_max = self.initialSendMax(stream_id);
+            return st;
         }
 
         pub fn processStreamFrame(self: *Self, f: frame.StreamFrame) !void {
@@ -3848,15 +3911,7 @@ pub fn Connection(comptime max_streams: usize) type {
             // this, a receive-only client never resets the counter and may exhaust its
             // probe budget before a stateless reset can be elicited (#42).
             if (fc_delta > 0) self.idle_ping_count = 0;
-            const is_new = existing_st == null;
-            const st = (try self.streams.getOrCreate(f.stream_id)) orelse return error.TooManyStreams;
-            // Apply the peer's per-stream send limit on first access (RFC 9000 §7.3).
-            // Stream.init() defaults send_max to STREAM_BUF_SIZE; override with the negotiated value
-            // so the server is not artificially throttled below the peer's advertised window.
-            // Only applies to bidirectional streams (bit 1 == 0) since we don't send on remote-initiated uni.
-            if (is_new and (f.stream_id >> 1) & 1 == 0) {
-                st.send_max = self.peer_max_stream_data_bidi_local;
-            }
+            const st = (try self.openStream(f.stream_id)) orelse return error.TooManyStreams;
             // Inline borrow: if data is in-order (offset == recv_offset) and there's
             // no existing inline borrow, skip the ring buffer entirely.  The app gets
             // a direct slice into the recv buffer — zero copies.
@@ -3905,14 +3960,13 @@ pub fn Connection(comptime max_streams: usize) type {
             return stream_id >> 2 < limit;
         }
 
-        /// A RESET_STREAM can arrive before any data of its stream, and then it opens
-        /// the stream (RFC 9000 §3.2). It is not sent again once acknowledged.
-        fn openResetStream(self: *Self, stream_id: u62) !void {
+        /// A RESET_STREAM or MAX_STREAM_DATA can arrive before any data of its stream,
+        /// and then it opens the stream (RFC 9000 §3.2).
+        fn openPeerStream(self: *Self, stream_id: u62) !void {
             if (!self.openedByPeer(stream_id) or !self.withinStreamLimit(stream_id)) return;
             if (self.streams.get(stream_id) != null or self.streams.wasClosed(stream_id) or
                 self.streams.beforeClosedWindow(stream_id)) return;
-            const st = (try self.streams.getOrCreate(stream_id)) orelse return error.TooManyStreams;
-            if (stream_id & 2 == 0) st.send_max = self.peer_max_stream_data_bidi_local;
+            _ = (try self.openStream(stream_id)) orelse return error.TooManyStreams;
         }
 
         /// Charge `bytes` to the connection receive window, and grow it when 75% is
@@ -5893,6 +5947,8 @@ pub fn Connection(comptime max_streams: usize) type {
             // and advance the send offset.
             _ = st.bufferSendData(data);
             st.onSent(data.len);
+            // Counted here only: a retransmission is not new data (RFC 9000 §4.1).
+            self.conn_flow.onSent(data.len);
             // Transition stream state after successful FIN enqueue — only on first call,
             // not during retransmission (processLostFrames calls encryptAndEnqueueStreamFrame
             // directly and must not re-trigger the state transition).
@@ -6404,6 +6460,31 @@ pub fn Connection(comptime max_streams: usize) type {
             } });
             // Informational; not tracked for loss recovery.
             _ = try self.sendShortHeaderPacket(fpos, null, false);
+        }
+
+        /// A blocked write is retried often, so a limit is reported once, and again
+        /// only after a PTO in case the frame was lost.
+        fn blockedReportDue(self: *const Self, limit: u64, last_limit: u64, last_ns: i64) bool {
+            const pto: i64 = @intCast(@min(self.loss.rtt.ptoBase(self.cached_max_ack_delay_ns), @as(u64, std.math.maxInt(i64))));
+            return limit != last_limit or self.current_time_ns -| last_ns >= pto;
+        }
+
+        fn reportStreamBlocked(self: *Self, st: *stream_mod.Stream) void {
+            if (!self.blockedReportDue(st.send_max, st.blocked_sdb_max, st.blocked_sdb_sent_ns)) return;
+            self.queueStreamDataBlocked(st.id, @intCast(st.send_max)) catch {};
+            st.blocked_sdb_max = st.send_max;
+            st.blocked_sdb_sent_ns = self.current_time_ns;
+        }
+
+        /// DATA_BLOCKED (RFC 9000 §19.12).
+        fn reportDataBlocked(self: *Self) void {
+            const limit = self.conn_flow.send_max;
+            if (!self.blockedReportDue(limit, self.blocked_data_max, self.blocked_data_sent_ns)) return;
+            const len = frame.encodeFrame(&self.pkt_scratch, .{ .data_blocked = @intCast(limit) });
+            // Informational; not tracked for loss recovery.
+            _ = self.sendShortHeaderPacket(len, null, false) catch {};
+            self.blocked_data_max = limit;
+            self.blocked_data_sent_ns = self.current_time_ns;
         }
 
         /// Scan all streams and send MAX_STREAM_DATA frames for any whose recv window grew.

@@ -439,7 +439,7 @@ pub const Stream = struct {
     /// emits one STREAM_DATA_BLOCKED packet per retry (thousands/sec). Track the
     /// limit we last advertised as blocked and when, so we send one per distinct
     /// blocked limit and re-send at most once per PTO interval (loss resilience).
-    blocked_sdb_max: u64 = 0,
+    blocked_sdb_max: u64 = std.math.maxInt(u64),
     blocked_sdb_sent_ns: i64 = 0,
 
     /// Create a stream with a heap-allocated send buffer of `buf_cap` bytes.
@@ -764,6 +764,8 @@ pub const Stream = struct {
     pub fn onResetReceived(self: *Stream, error_code: u62, final_size: u62) !void {
         _ = error_code;
         try self.checkFinalSize(final_size);
+        // RFC 9000 §4.5: the final size counts against flow control like data.
+        if (final_size > self.recv_max) return error.FlowControlViolation;
         self.final_size = final_size;
         self.fin_recv_offset = null; // missing data no longer matters
         self.peer_reset = true;
