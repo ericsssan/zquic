@@ -2171,7 +2171,8 @@ pub fn Connection(comptime max_streams: usize) type {
         }
 
         /// Initiate a connection close.  Transitions to closing, queues a CONNECTION_CLOSE,
-        /// and arms the drain timer.
+        /// and arms the drain timer. A `reason` that does not fit the frame buffer is
+        /// truncated at a UTF-8 character boundary.
         pub fn close(self: *Self, error_code: u62, is_app: bool, reason: []const u8) !void {
             if (self.hot.state == .closing or
                 self.hot.state == .draining or
@@ -2179,11 +2180,16 @@ pub fn Connection(comptime max_streams: usize) type {
             self.hot.state = .closing;
             self.disarmLossTimers();
 
-            // Serialize CONNECTION_CLOSE into the persistent frame buffer.
+            // Serialize CONNECTION_CLOSE into the persistent frame buffer. The other
+            // fields of the frame take at most 12 bytes.
+            var reason_len = @min(reason.len, self.closing_frame_buf.len - 12);
+            if (reason_len < reason.len) {
+                while (reason_len > 0 and reason[reason_len] & 0xc0 == 0x80) reason_len -= 1;
+            }
             const cc_frame: frame.Frame = .{ .connection_close = .{
                 .error_code = error_code,
                 .frame_type = 0,
-                .reason = reason,
+                .reason = reason[0..reason_len],
                 .is_app = is_app,
             } };
             self.closing_frame_len = frame.encodeFrame(&self.closing_frame_buf, cc_frame);

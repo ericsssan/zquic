@@ -226,3 +226,17 @@ test "close: a client with unconfirmed handshake closes in Handshake and 1-RTT p
     // The server reads the Handshake packet: APPLICATION_ERROR.
     try testing.expectEqual(@as(?u62, 0x0c), closeCode(&server));
 }
+
+test "close: a reason longer than the frame buffer is truncated" {
+    const io = std.testing.io;
+    var server = try Connection(16).accept(.{}, io);
+    defer server.deinit();
+    var client: TestClient = undefined;
+    try serverInHandshake(&server, &client, io);
+
+    const reason: [500]u8 = @splat('x');
+    try server.close(7, false, &reason);
+    _ = try drainToClient(&server, &client);
+    try testing.expect(client.received_close);
+    try testing.expectEqual(@as(u62, 7), client.close_error_code);
+}
