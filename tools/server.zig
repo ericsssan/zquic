@@ -999,6 +999,7 @@ fn flushTransfers(slot: *ConnSlot, www: []const u8, io: std.Io, send_sock: *cons
     const conn = &slot.conn;
     const transfers = &slot.transfers;
     _ = www;
+    dropCancelledTransfers(conn, transfers, io);
     // Activate any parsed requests that were deferred because all slots were occupied.
     while (slot.pending_count > 0) {
         var has_free = false;
@@ -1037,6 +1038,26 @@ fn flushTransfers(slot: *ConnSlot, www: []const u8, io: std.Io, send_sock: *cons
     // this, those packets are stranded when all transfers are blocked
     // (buffer full, amplification limit), causing path validation to stall.
     drainSend(slot, send_sock, io, dest, send_bufs);
+}
+
+/// Whether the peer cancelled the request: with STOP_SENDING, or by resetting its
+/// side, which ends ours too.
+fn transferCancelled(conn: *Conn, stream_id: u62) bool {
+    const st = conn.streams.get(stream_id) orelse return conn.streams.wasClosed(stream_id);
+    if (st.send_reset) return true;
+    if (st.state != .reset) return false;
+    // Frees the stream. A RESET_STREAM that cannot be queued is sent on a later tick.
+    conn.resetStream(stream_id, 0) catch {};
+    return true;
+}
+
+fn dropCancelledTransfers(conn: *Conn, transfers: *[MAX_TRANSFERS]FileTransfer, io: std.Io) void {
+    for (transfers) |*t| {
+        if (!t.active or !transferCancelled(conn, t.stream_id)) continue;
+        if (t.file) |file| file.close(io);
+        t.file = null;
+        t.active = false;
+    }
 }
 
 /// Send exactly one chunk from the transfer. Returns true if progress was made.
@@ -1707,6 +1728,29 @@ test "server: HTTP/3 serves an absolute path and answers a refused one with 404"
         const header_len = try http3.frame.writeHeader(&request, http3.FrameType.headers, block_len);
         @memcpy(request[header_len..][0..block_len], block[0..block_len]);
         try expectRequest(startTransferH3, request[0 .. header_len + block_len], case.file_path, response[0..response_len]);
+    }
+}
+
+test "server: a transfer the peer cancels is dropped" {
+    const Cancel = enum { stop_sending, reset };
+    for (std.enums.values(Cancel)) |cancel| {
+        errdefer std.debug.print("{t}\n", .{cancel});
+        var slots: [MAX_CONNS]?*ConnSlot = @splat(null);
+        const slot = try allocateSlot(&slots, .{}, std.testing.io);
+        defer freeSlot(&slots[0], std.testing.io);
+        const keys: quic.crypto.PacketKeys = .{ .key = @splat(1), .iv = @splat(2), .hp = @splat(3), .suite = .aes_128_gcm };
+        slot.conn.app_keys = .{ .client = keys, .server = keys };
+        slot.conn.hot.state = .established;
+        const st = (try slot.conn.streams.getOrCreate(0)).?;
+        try st.receiveData(0, "GET /file\r\n", true);
+        startTransfer(slot, 0, "/www", std.testing.io);
+        try std.testing.expect(slot.transfers[0].active);
+        switch (cancel) {
+            .stop_sending => st.onStopSendingReceived(1),
+            .reset => try st.onResetReceived(1, @intCast(st.recv_offset)),
+        }
+        dropCancelledTransfers(&slot.conn, &slot.transfers, std.testing.io);
+        try std.testing.expect(!slot.transfers[0].active);
     }
 }
 
