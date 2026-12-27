@@ -14,6 +14,7 @@ const frame = @import("frame.zig");
 const packet = @import("packet.zig");
 
 const CLIENT_ADDR: SocketAddr = .{ .v4 = .{ .addr = .{ 127, 0, 0, 1 }, .port = 12345 } };
+const SERVER_ADDR: SocketAddr = .{ .v4 = .{ .addr = .{ 127, 0, 0, 1 }, .port = 4433 } };
 const NOW: i64 = 1_000_000_000;
 
 fn closeCode(conn: *Connection(16)) ?u62 {
@@ -25,6 +26,23 @@ fn closeCode(conn: *Connection(16)) ?u62 {
         else => {},
     };
     return code;
+}
+
+/// Run the handshake until the client has 1-RTT keys, before HANDSHAKE_DONE
+/// reaches it.
+fn runUntilClientHasAppKeys(sim: *NetSim, client: *Connection(16), server: *Connection(16), io: std.Io) !void {
+    sim.drainEndpointSend(client, .c2s);
+    while (client.app_keys == null) {
+        sim.advanceTo(sim.nextDeliveryTime().?);
+        const pkt = sim.deliver() orelse continue;
+        switch (pkt.dir) {
+            .c2s => {
+                try server.receive(pkt.data, CLIENT_ADDR, sim.now_ns, 0, io);
+                sim.drainEndpointSend(server, .s2c);
+            },
+            .s2c => try client.receive(pkt.data, SERVER_ADDR, sim.now_ns, 0, io),
+        }
+    }
 }
 
 /// What the server sent: the number of packets of each long-header type, and
@@ -80,9 +98,9 @@ test "close: a bad client Finished is CRYPTO_ERROR decrypt_error (0x133)" {
     try testing.expectError(error.BadFinished, server.receive(buf[0..n], CLIENT_ADDR, NOW, 0, io));
     try testing.expectEqual(conn_mod.ConnState.closing, server.hot.state);
 
-    // Without 1-RTT keys the close goes in a Handshake and an Initial packet.
+    // The Finished was in a Handshake packet, so Initial packets are over.
     const sent = try drainToClient(&server, &client);
-    try testing.expectEqual(Sent{ .initial = 1, .handshake = 1 }, sent);
+    try testing.expectEqual(Sent{ .initial = 0, .handshake = 1 }, sent);
     try testing.expect(client.received_close);
     try testing.expectEqual(@as(u62, 0x133), client.close_error_code);
 }
@@ -195,19 +213,7 @@ test "close: a client with unconfirmed handshake closes in Handshake and 1-RTT p
     var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     defer client.deinit();
     client.current_time_ns = sim.now_ns;
-    sim.drainEndpointSend(&client, .c2s);
-    // Run until the client has 1-RTT keys, before HANDSHAKE_DONE reaches it.
-    while (client.app_keys == null) {
-        sim.advanceTo(sim.nextDeliveryTime().?);
-        const pkt = sim.deliver() orelse continue;
-        switch (pkt.dir) {
-            .c2s => {
-                try server.receive(pkt.data, CLIENT_ADDR, sim.now_ns, 0, io);
-                sim.drainEndpointSend(&server, .s2c);
-            },
-            .s2c => try client.receive(pkt.data, .{ .v4 = .{ .addr = .{ 127, 0, 0, 1 }, .port = 4433 } }, sim.now_ns, 0, io),
-        }
-    }
+    try runUntilClientHasAppKeys(&sim, &client, &server, io);
     try testing.expect(!client.handshake_confirmed);
     var buf: [1500]u8 = undefined;
     while (client.send(&buf, sim.now_ns) != 0) {} // the Finished is lost
@@ -239,4 +245,84 @@ test "close: a reason longer than the frame buffer is truncated" {
     _ = try drainToClient(&server, &client);
     try testing.expect(client.received_close);
     try testing.expectEqual(@as(u62, 7), client.close_error_code);
+}
+
+test "close: before a Handshake packet, the reason goes only in the Handshake packet" {
+    const io = std.testing.io;
+    var server = try Connection(16).accept(.{}, io);
+    defer server.deinit();
+    var client: TestClient = undefined;
+    try serverInHandshake(&server, &client, io);
+
+    try server.close(7, false, "why");
+    const sent = try drainToClient(&server, &client);
+    try testing.expectEqual(Sent{ .initial = 1, .handshake = 1 }, sent);
+    try testing.expectEqual(@as(?usize, 0), client.initial_close_reason_len);
+}
+
+test "close: a truncated frame is FRAME_ENCODING_ERROR (0x07)" {
+    try testing.expectEqual(@as(u62, 0x07), Connection(16).transportErrorCode(error.BufferTooShort));
+}
+
+test "close: a full send queue at handshake completion delays HANDSHAKE_DONE" {
+    const io = std.testing.io;
+    var server = try Connection(16).accept(.{}, io);
+    defer server.deinit();
+    var client: TestClient = undefined;
+    try serverInHandshake(&server, &client, io);
+
+    var buf: [1500]u8 = undefined;
+    const n = client.buildHandshakeWithFinished(&buf);
+    server.sq_tail = server.sq_head +% conn_mod.SEND_QUEUE_DEPTH;
+    try server.receive(buf[0..n], CLIENT_ADDR, NOW, 0, io);
+    try testing.expectEqual(conn_mod.ConnState.established, server.hot.state);
+    try testing.expect(server.pending_handshake_done);
+
+    server.sq_tail = server.sq_head;
+    server.tick(NOW);
+    try testing.expect(!server.pending_handshake_done);
+}
+
+test "close: both ends closing send a bounded number of datagrams" {
+    const io = std.testing.io;
+    for ([_]bool{ false, true }) |confirmed| {
+        var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 93 });
+        var server = try Connection(16).accept(.{}, io);
+        defer server.deinit();
+        server.current_time_ns = sim.now_ns;
+        var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
+        defer client.deinit();
+        client.current_time_ns = sim.now_ns;
+        if (confirmed) {
+            try testing.expect(try sim.runPairHandshake(&client, &server, io));
+            try sim.runPairIdle(&client, &server, io);
+        } else {
+            try runUntilClientHasAppKeys(&sim, &client, &server, io);
+        }
+        try testing.expectEqual(confirmed, client.handshake_confirmed);
+        var buf: [1500]u8 = undefined;
+        while (client.send(&buf, sim.now_ns) != 0) {}
+        while (server.send(&buf, sim.now_ns) != 0) {}
+
+        try client.close(0, true, "");
+        try server.close(0, true, "");
+        var datagrams: usize = 0;
+        var moved = true;
+        while (moved and datagrams <= 32) {
+            moved = false;
+            var n = client.send(&buf, sim.now_ns);
+            if (n != 0) {
+                try server.receive(buf[0..n], CLIENT_ADDR, sim.now_ns, 0, io);
+                datagrams += 1;
+                moved = true;
+            }
+            n = server.send(&buf, sim.now_ns);
+            if (n != 0) {
+                try client.receive(buf[0..n], SERVER_ADDR, sim.now_ns, 0, io);
+                datagrams += 1;
+                moved = true;
+            }
+        }
+        try testing.expect(datagrams <= 16);
+    }
 }

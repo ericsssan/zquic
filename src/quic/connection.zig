@@ -555,6 +555,8 @@ pub fn Connection(comptime max_streams: usize) type {
         // Connection close
         closing_frame_buf: [128]u8,
         closing_frame_len: usize,
+        /// Datagrams received while closing.
+        closing_recv_count: u64,
 
         // Scratch buffer for frame serialisation (plaintext before encryption).
         // Safe to share because send helpers are never called re-entrantly.
@@ -956,6 +958,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 .events = .{},
                 .closing_frame_buf = undefined,
                 .closing_frame_len = 0,
+                .closing_recv_count = 0,
                 .pkt_scratch = undefined,
                 // rx_hp_buf and rx_plaintext removed (in-place decrypt)
                 .inline_borrow_stream = null,
@@ -1169,6 +1172,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 .events = .{},
                 .closing_frame_buf = undefined,
                 .closing_frame_len = 0,
+                .closing_recv_count = 0,
                 .pkt_scratch = undefined,
                 .inline_borrow_stream = null,
                 .idle_ping_count = 0,
@@ -1279,11 +1283,14 @@ pub fn Connection(comptime max_streams: usize) type {
             self.rx = .{ .src = src, .len = data.len, .ecn_bits = ecn_bits };
             defer self.rx = .{};
 
-            // Closing: retransmit CONNECTION_CLOSE, do not process the datagram.
+            // Closing: answer with CONNECTION_CLOSE, do not process the datagram.
+            // Only the 1st, 2nd, 4th, 8th, ... datagram is answered (RFC 9000
+            // §10.2.1), so two closing endpoints do not keep answering each other.
             if (self.hot.state == .closing) {
                 // It still adds to what an unvalidated peer address may be sent.
                 if (!self.path_validated and self.peer_addr.eql(src)) self.bytes_unvalidated_recv +|= data.len;
-                self.queueConnectionClose() catch {};
+                self.closing_recv_count +|= 1;
+                if (std.math.isPowerOfTwo(self.closing_recv_count)) self.queueConnectionClose() catch {};
                 return;
             }
 
@@ -3586,14 +3593,13 @@ pub fn Connection(comptime max_streams: usize) type {
                 error.TooManyStreams,
                 error.SendQueueFull,
                 error.PacketTooLarge,
-                error.BufferTooShort,
                 => return 0x01, // INTERNAL_ERROR
                 error.FlowControlViolation => return 0x03, // FLOW_CONTROL_ERROR
                 error.StreamLimitError => return 0x04, // STREAM_LIMIT_ERROR
                 error.StreamStateError => return 0x05, // STREAM_STATE_ERROR
                 error.FinalSizeError => return 0x06, // FINAL_SIZE_ERROR
                 // FRAME_ENCODING_ERROR
-                error.FrameEncodingError, error.InvalidFrame, error.OffsetOverflow => return 0x07,
+                error.FrameEncodingError, error.InvalidFrame, error.BufferTooShort, error.OffsetOverflow => return 0x07,
                 // TRANSPORT_PARAMETER_ERROR
                 error.TransportParameterError, error.InvalidParams, error.DuplicateParam => return 0x08,
                 error.ConnectionIdLimitError => return 0x09, // CONNECTION_ID_LIMIT_ERROR
@@ -3768,7 +3774,10 @@ pub fn Connection(comptime max_streams: usize) type {
 
             // Server sends HANDSHAKE_DONE; client does not.
             if (self.config.is_server) {
-                try self.queueHandshakeDone(false);
+                // With a full send queue it goes out later.
+                self.queueHandshakeDone(false) catch {
+                    self.pending_handshake_done = true;
+                };
             }
         }
 
@@ -5871,12 +5880,14 @@ pub fn Connection(comptime max_streams: usize) type {
         /// Encrypt and enqueue the pre-serialized CONNECTION_CLOSE frame at every
         /// level the peer may be able to read (RFC 9000 §10.2.3): 1-RTT once those
         /// keys exist and, until the handshake is confirmed, also Handshake. A
-        /// server that has no 1-RTT keys yet sends it in an Initial packet too.
+        /// server that has no 1-RTT keys yet sends it in an Initial packet too, until
+        /// it has accepted a Handshake packet (RFC 9001 §4.9.1).
         fn queueConnectionClose(self: *Self) !void {
             if (self.closing_frame_len == 0) return;
             if (self.app_keys == null) {
                 const has_hs = self.hs_keys != null;
-                if (!has_hs or self.config.is_server) try self.queueLongConnectionClose(.initial);
+                const initial = if (self.config.is_server) !self.hot.rx_pn_valid[1] else !has_hs;
+                if (initial) try self.queueLongConnectionClose(.initial);
                 if (has_hs) try self.queueLongConnectionClose(.handshake);
                 return;
             }
@@ -5890,20 +5901,17 @@ pub fn Connection(comptime max_streams: usize) type {
 
         /// CONNECTION_CLOSE in an Initial or Handshake packet. An application close
         /// (0x1d) must not be sent in these packets; it is converted to
-        /// APPLICATION_ERROR (0x0c).
+        /// APPLICATION_ERROR (0x0c) without its reason. An Initial packet carries no
+        /// reason phrase.
         fn queueLongConnectionClose(self: *Self, level: enum { initial, handshake }) !void {
-            var fpos: usize = 0;
-            if (self.closing_frame_buf[0] == 0x1d) {
-                fpos = frame.encodeFrame(&self.pkt_scratch, .{ .connection_close = .{
-                    .error_code = 0x0c,
-                    .frame_type = 0,
-                    .reason = "",
-                    .is_app = false,
-                } });
-            } else {
-                @memcpy(self.pkt_scratch[0..self.closing_frame_len], self.closing_frame_buf[0..self.closing_frame_len]);
-                fpos = self.closing_frame_len;
-            }
+            const stored = try frame.parseFrame(self.closing_frame_buf[0..self.closing_frame_len]);
+            const cc = stored.frame.connection_close;
+            var fpos: usize = frame.encodeFrame(&self.pkt_scratch, .{ .connection_close = .{
+                .error_code = if (cc.is_app) 0x0c else cc.error_code,
+                .frame_type = 0,
+                .reason = if (cc.is_app or level == .initial) "" else cc.reason,
+                .is_app = false,
+            } });
 
             const use_hs = level == .handshake;
             const keys = if (use_hs) self.txHsKeys() orelse return else blk: {
