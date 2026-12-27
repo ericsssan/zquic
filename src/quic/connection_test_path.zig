@@ -1096,6 +1096,60 @@ test "path: a transfer survives lost datagrams after an address change" {
     }
 }
 
+test "path: data that is not recorded stays unacknowledged when it arrives from a new port" {
+    const io = testing.io;
+    for (ROLES) |role| {
+        const p = try Pair.established(role, io);
+        defer p.destroy();
+        const r = p.rx();
+        const t = p.tx();
+        const id: u62 = if (role == .server) 0 else 1;
+        // One byte at every other offset fills the list of gaps of the stream.
+        var holes: [64]frame.Frame = undefined;
+        for (&holes, 0..) |*f, i| f.* = .{ .stream = .{ .stream_id = id, .offset = @intCast(2 * i + 1), .data = "a", .fin = false } };
+        _ = try p.sendFrames(&holes, p.txAddr(), 0, io);
+        try p.exchange(p.txAddr(), io);
+        try testing.expectEqual(@as(u64, 0), t.loss.bytes_in_flight);
+
+        var rebound = p.txAddr();
+        rebound.v4.port += 1;
+        const len = frame.encodeFrame(&t.pkt_scratch, .{ .stream = .{ .stream_id = id, .offset = 2 * holes.len + 1, .data = "b", .fin = false } });
+        const pn = try t.sendShortHeaderPacket(len, null, true);
+        const n = t.send(&p.buf, p.now);
+        try testing.expect(t.loss.sent.get(pn, 2) != null);
+        try p.deliver(p.buf[0..n], rebound, 0, io);
+        try p.exchange(rebound, io);
+        try testing.expect(r.path_validated);
+        // No ACK has taken it out of the peer's record of what is unacknowledged.
+        try testing.expect(t.loss.sent.get(pn, 2) != null);
+    }
+}
+
+test "path: an unanswered PATH_CHALLENGE is not repeated for every datagram" {
+    const io = testing.io;
+    for (ROLES) |role| {
+        const p = try Pair.established(role, io);
+        defer p.destroy();
+        const r = p.rx();
+        var rebound = p.txAddr();
+        rebound.v4.port += 1;
+        var challenges: usize = 0;
+        var buf: [1500]u8 = undefined;
+        for (0..100) |_| {
+            _ = try p.sendFrames(&.{.ping}, rebound, 0, io);
+            p.now += 9 * MS;
+            r.tick(p.now);
+            while (r.sq_head != r.sq_tail) {
+                const is_challenge = r.sq_meta[r.sq_head & (r.sq_meta.len - 1)].path_frame == .challenge;
+                if (r.send(&buf, p.now) == 0) break;
+                challenges += @intFromBool(is_challenge);
+            }
+        }
+        try testing.expect(challenges >= 2);
+        try testing.expect(challenges <= 12);
+    }
+}
+
 test "path: queued packets count against the limit of a new address" {
     const io = testing.io;
     const p = try Pair.established(.server, io);

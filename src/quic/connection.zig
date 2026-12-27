@@ -468,6 +468,9 @@ pub fn Connection(comptime max_streams: usize) type {
         /// While validation runs: when to resend the PATH_CHALLENGE, and the interval.
         path_challenge_resend_ns: i64 = 0,
         path_challenge_interval_ns: i64 = 0,
+        /// A PATH_CHALLENGE is to be sent and none has gone with an ACK yet, so the
+        /// next datagram of the peer may send it (see sendEncryptedAck).
+        path_challenge_due: bool = false,
         /// Destination of the datagram send() returned last; see sendAddr().
         last_send_addr: ?SocketAddr = null,
         /// Highest 1-RTT packet number so far among packets that are not probing
@@ -2055,7 +2058,9 @@ pub fn Connection(comptime max_streams: usize) type {
             return self.events.pop();
         }
 
-        /// Buffer stream data for sending and queue a packet.
+        /// Buffer stream data for sending and queue a packet. After the peer moves to
+        /// a new port, this can return error.AmplificationLimitExceeded until that
+        /// port is validated (RFC 9000 §8).
         pub fn streamSend(self: *Self, stream_id: u62, data: []const u8, fin: bool) !void {
             // A stream whose slot was freed is not opened again.
             if (self.streams.get(stream_id) == null and self.streams.wasClosed(stream_id)) return error.StreamNotWritable;
@@ -4639,10 +4644,25 @@ pub fn Connection(comptime max_streams: usize) type {
         /// Until a new peer address is validated, the 1-RTT ACK goes only in the
         /// datagram of a PATH_CHALLENGE. The address limit may leave no room to send
         /// the challenge again: a peer that got an ACK alone would have nothing left
-        /// to retransmit, and would send nothing that raises the limit.
+        /// to retransmit, and would send nothing that raises the limit. A datagram
+        /// of the peer does not repeat a challenge that has been sent with an ACK:
+        /// that is left to the timers, which back off (RFC 9000 §8.2.1). Then the
+        /// ACK waits for the next challenge or for the validation.
         pub fn sendEncryptedAck(self: *Self, epoch: u8) !void {
             if (epoch == 2 and !self.path_validated) {
-                if (self.pending_path_challenge) |challenge| return self.queuePathFrame(.{ .challenge = challenge }, true);
+                if (self.pending_path_challenge) |challenge| {
+                    // Without a validation timer the challenge is still spaced out.
+                    const untimed = self.path_validation_deadline_ns == null and
+                        self.current_time_ns >= self.path_challenge_resend_ns;
+                    if (!self.path_challenge_due and !untimed and !self.challengeQueued()) return;
+                    if (untimed) {
+                        const pto: i64 = @intCast(@min(self.loss.rtt.ptoBase(self.cached_max_ack_delay_ns), 1_000_000_000));
+                        const interval = @max(self.path_challenge_interval_ns, pto);
+                        self.path_challenge_resend_ns = self.current_time_ns +| interval;
+                        self.path_challenge_interval_ns = @min(interval *| 2, 1_000_000_000);
+                    }
+                    return self.queueChallenge(challenge);
+                }
             }
             const fpos = self.encodeAck(epoch, &self.pkt_scratch);
             if (fpos == 0) return;
@@ -5859,6 +5879,7 @@ pub fn Connection(comptime max_streams: usize) type {
         /// PATH_RESPONSE can be validated (RFC 9000 §9.2).
         pub fn sendPathChallenge(self: *Self, data: [8]u8) !void {
             self.pending_path_challenge = data;
+            self.path_challenge_due = true;
             self.queueChallenge(data) catch return;
         }
 
@@ -5889,9 +5910,20 @@ pub fn Connection(comptime max_streams: usize) type {
             // sends a PING, which adds to the address limit of the peer that waits.
             // A lost PATH_CHALLENGE has its own timer.
             _ = try self.sendShortHeaderPacket(fpos, null, path_frame == .response);
-            if (ack_len > 0) self.rx.acked = true;
+            if (ack_len > 0) {
+                self.rx.acked = true;
+                if (path_frame == .challenge) self.path_challenge_due = false;
+            }
             self.sq_meta[(self.sq_tail -% 1) & (SEND_QUEUE_DEPTH - 1)].path_frame = path_frame;
             if (path_frame == .challenge) self.moveLastToFront();
+        }
+
+        fn challengeQueued(self: *const Self) bool {
+            var i = self.sq_head;
+            while (i != self.sq_tail) : (i +%= 1) {
+                if (self.sq_meta[i & (SEND_QUEUE_DEPTH - 1)].path_frame == .challenge) return true;
+            }
+            return false;
         }
 
         /// Take one packet out of the full send queue to make room for a
@@ -6346,7 +6378,11 @@ pub fn Connection(comptime max_streams: usize) type {
             // The budget of the new address starts with this datagram (§8, §9.3.1).
             self.startAddressBudget(self.rx.len);
             self.startValidationTimers(old_pto);
-            self.sendPathChallenge(challenge) catch {};
+            // Without the ACK: the frames of this packet are not processed yet, so it
+            // cannot be acknowledged here. receive() does that after them.
+            self.pending_path_challenge = challenge;
+            self.path_challenge_due = true;
+            self.queuePathFrame(.{ .challenge = challenge }, false) catch {};
             self.events.push(.path_migrated);
         }
 
