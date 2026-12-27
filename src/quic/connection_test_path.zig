@@ -356,6 +356,7 @@ test "path: a normal packet from a new address changes the address" {
         try p.exchange(NEW_ADDR, io);
         try testing.expect(r.path_validated);
         try testing.expect(r.validated_peer_addr.?.eql(NEW_ADDR));
+        try p.exchange(NEW_ADDR, io); // the MTU check
         try testing.expectEqual(@as(?i64, null), r.path_validation_deadline_ns);
         try testing.expect(r.peer_addr.eql(NEW_ADDR));
     }
@@ -488,6 +489,7 @@ test "path: the peer's disable_active_migration does not stop its own address ch
         try testing.expect(p.rx().peer_addr.eql(NEW_ADDR));
         try p.exchange(NEW_ADDR, io);
         try testing.expect(p.rx().path_validated);
+        try p.exchange(NEW_ADDR, io); // the MTU check
         try testing.expectEqual(@as(?[8]u8, null), p.rx().pending_path_challenge);
     }
 }
@@ -1810,5 +1812,146 @@ test "path: CONNECTION_CLOSE reaches a new port once the peer adds to its limit"
             }
         }
         try testing.expectEqual(.draining, p.tx().hot.state);
+    }
+}
+
+/// The PATH_CHALLENGE data of the queued datagram that goes out next, and its size.
+fn sendChallenge(p: *Pair, buf: *[1500]u8) !struct { data: [8]u8, len: usize } {
+    const r = p.rx();
+    const meta = r.sq_meta[r.sq_head & (conn_mod.SEND_QUEUE_DEPTH - 1)];
+    try testing.expect(meta.path_frame == .challenge);
+    const n = r.send(buf, p.now);
+    try testing.expect(n > 0);
+    return .{ .data = meta.path_frame.challenge, .len = n };
+}
+
+test "path: datagrams with PATH_CHALLENGE and PATH_RESPONSE are 1200 bytes" {
+    const io = testing.io;
+    for (ROLES) |role| {
+        const p = try Pair.established(role, io);
+        defer p.destroy();
+        const r = p.rx();
+        // A response to a probe of 1200 bytes, to another address.
+        var data = try p.build(&p.buf, &.{ CHALLENGE, .{ .padding = 1200 } });
+        try p.deliver(data, OTHER_ADDR, 0, io);
+        var out: [1500]u8 = undefined;
+        try testing.expectEqual(@as(usize, 1200), r.send(&out, p.now));
+        try testing.expect(r.sendAddr().eql(OTHER_ADDR));
+        p.drain();
+        // The challenge to a new address whose first datagram allows 1200 bytes.
+        data = try p.build(&p.buf, &.{ .ping, .{ .padding = 500 } });
+        try p.deliver(data, NEW_ADDR, 0, io);
+        try testing.expectEqual(@as(usize, 1200), (try sendChallenge(p, &out)).len);
+    }
+}
+
+test "path: the limit keeps a datagram below 1200 bytes, then the MTU is checked" {
+    const io = testing.io;
+    for (ROLES) |role| {
+        const p = try Pair.established(role, io);
+        defer p.destroy();
+        const r = p.rx();
+        const len = try p.sendFrames(&.{CHALLENGE}, OTHER_ADDR, 0, io);
+        var out: [1500]u8 = undefined;
+        var n = r.send(&out, p.now);
+        try testing.expect(n > 0 and n <= 3 * len);
+        p.drain();
+
+        _ = try p.sendFrames(&.{.ping}, NEW_ADDR, 0, io);
+        const first = try sendChallenge(p, &out);
+        try testing.expect(first.len < 1200);
+        _ = try p.sendFrames(&.{.{ .path_response = .{ .data = first.data } }}, NEW_ADDR, 0, io);
+        try testing.expect(r.path_validated);
+        // A repeated response does not count for the second challenge.
+        _ = try p.sendFrames(&.{.{ .path_response = .{ .data = first.data } }}, NEW_ADDR, 0, io);
+        const second = try sendChallenge(p, &out);
+        n = second.len;
+        try testing.expectEqual(@as(usize, 1200), n);
+        try testing.expect(!std.mem.eql(u8, &first.data, &second.data));
+        try testing.expect(r.pending_path_challenge != null);
+        _ = try p.sendFrames(&.{.{ .path_response = .{ .data = second.data } }}, NEW_ADDR, 0, io);
+        try testing.expectEqual(@as(?[8]u8, null), r.pending_path_challenge);
+        try testing.expectEqual(@as(?i64, null), r.path_validation_deadline_ns);
+    }
+}
+
+test "path: an unanswered MTU check keeps the validated address" {
+    const io = testing.io;
+    for (ROLES) |role| {
+        const p = try Pair.established(role, io);
+        defer p.destroy();
+        const r = p.rx();
+        _ = try p.sendFrames(&.{.ping}, NEW_ADDR, 0, io);
+        var out: [1500]u8 = undefined;
+        const first = try sendChallenge(p, &out);
+        _ = try p.sendFrames(&.{.{ .path_response = .{ .data = first.data } }}, NEW_ADDR, 0, io);
+        p.now = r.path_validation_deadline_ns.?;
+        r.tick(p.now);
+        try testing.expect(r.path_validated);
+        try testing.expect(r.peer_addr.eql(NEW_ADDR));
+        try testing.expectEqual(@as(?[8]u8, null), r.pending_path_challenge);
+    }
+}
+
+test "path: each PATH_CHALLENGE sent has new data and any of them validates" {
+    const io = testing.io;
+    for (ROLES) |role| {
+        const p = try Pair.established(role, io);
+        defer p.destroy();
+        const r = p.rx();
+        _ = try p.sendFrames(&.{ .ping, .{ .padding = 1100 } }, NEW_ADDR, 0, io);
+        var out: [1500]u8 = undefined;
+        var sent: [3][8]u8 = undefined;
+        for (&sent, 0..) |*data, i| {
+            if (i > 0) {
+                p.now = r.path_challenge_resend_ns;
+                r.tick(p.now);
+            }
+            data.* = (try sendChallenge(p, &out)).data;
+            p.drain();
+            for (sent[0..i]) |old| try testing.expect(!std.mem.eql(u8, &old, data));
+        }
+        _ = try p.sendFrames(&.{.{ .path_response = .{ .data = sent[0] } }}, NEW_ADDR, 0, io);
+        try testing.expect(r.path_validated);
+        try testing.expectEqual(@as(?[8]u8, null), r.pending_path_challenge);
+    }
+}
+
+test "path: a PATH_CHALLENGE is resent at least every second" {
+    const io = testing.io;
+    const p = try Pair.established(.server, io);
+    defer p.destroy();
+    const r = p.rx();
+    _ = try p.sendFrames(&.{ .ping, .{ .padding = 1100 } }, NEW_ADDR, 0, io);
+    var resends: usize = 0;
+    while (r.path_validation_deadline_ns) |deadline| {
+        const at = r.path_challenge_resend_ns;
+        if (at >= deadline) break;
+        try testing.expect(at - p.now <= 1000 * MS);
+        p.now = at;
+        r.tick(p.now);
+        p.drain();
+        resends += 1;
+    }
+    try testing.expect(resends >= 3);
+}
+
+test "path: resent PATH_CHALLENGE data differs between connections" {
+    const io = testing.io;
+    for (ROLES) |role| {
+        var data: [2][8]u8 = undefined;
+        for (&data) |*resent| {
+            const p = try Pair.established(role, io);
+            defer p.destroy();
+            const r = p.rx();
+            _ = try p.sendFrames(&.{ .ping, .{ .padding = 1100 } }, NEW_ADDR, 0, io);
+            var out: [1500]u8 = undefined;
+            _ = try sendChallenge(p, &out);
+            p.drain();
+            p.now = r.path_challenge_resend_ns;
+            r.tick(p.now);
+            resent.* = (try sendChallenge(p, &out)).data;
+        }
+        try testing.expect(!std.mem.eql(u8, &data[0], &data[1]));
     }
 }

@@ -305,6 +305,21 @@ const RxDatagram = struct {
 
 const PathFrame = union(enum) { none, challenge: [8]u8, response: [8]u8 };
 
+/// How far queuePathFrame() may pad a datagram to 1200 bytes (RFC 9000 §8.2).
+const Expand = enum { within_limit, always, never };
+
+/// Smallest size of a datagram that validates the path MTU (RFC 9000 §14.1).
+const PATH_DATAGRAM_SIZE = 1200;
+
+/// A PATH_CHALLENGE that has left send().
+const SentChallenge = struct { data: [8]u8, expanded: bool };
+
+/// Longest wait before a PATH_CHALLENGE is sent again.
+const PATH_CHALLENGE_MAX_INTERVAL_NS = 1_000_000_000;
+
+/// Number of sent PATH_CHALLENGEs a PATH_RESPONSE can still answer.
+const SENT_CHALLENGES = 16;
+
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
@@ -471,6 +486,16 @@ pub fn Connection(comptime max_streams: usize) type {
         /// A PATH_CHALLENGE is to be sent and none has gone with an ACK yet, so the
         /// next datagram of the peer may send it (see sendEncryptedAck).
         path_challenge_due: bool = false,
+        /// Data of the PATH_CHALLENGEs sent on this path. Each one sent is new
+        /// (RFC 9000 §13.3), and a response to any of them counts.
+        sent_challenges: [SENT_CHALLENGES]SentChallenge = undefined,
+        sent_challenge_count: usize = 0,
+        /// Secret and counter the data of a resent PATH_CHALLENGE comes from.
+        path_challenge_key: [32]u8,
+        path_challenge_seq: u64 = 0,
+        /// The address is validated, but not yet with a 1200-byte datagram
+        /// (RFC 9000 §8.2.1).
+        path_mtu_check: bool = false,
         /// Destination of the datagram send() returned last; see sendAddr().
         last_send_addr: ?SocketAddr = null,
         /// Highest 1-RTT packet number so far among packets that are not probing
@@ -974,6 +999,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 .ecn_ect0_recv = .{ 0, 0, 0 },
                 .ecn_ce_recv = .{ 0, 0, 0 },
                 .pending_path_challenge = null,
+                .path_challenge_key = randomKey(io),
                 .key_update_pending = false,
                 .current_key_phase = false,
                 .next_app_keys = null,
@@ -1187,6 +1213,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 .ecn_ect0_recv = .{ 0, 0, 0 },
                 .ecn_ce_recv = .{ 0, 0, 0 },
                 .pending_path_challenge = null,
+                .path_challenge_key = randomKey(io),
                 .key_update_pending = false,
                 .current_key_phase = false,
                 .next_app_keys = null,
@@ -1455,6 +1482,10 @@ pub fn Connection(comptime max_streams: usize) type {
             @memcpy(out[0..total], slot.buf[0..total]);
             // Wire-time accounting for the first packet.
             self.recordSent(meta, now_ns);
+            switch (meta.path_frame) {
+                .challenge => |data| self.noteChallengeSent(data, total >= PATH_DATAGRAM_SIZE),
+                else => {},
+            }
             if (meta.ack_eliciting) {
                 self.bytes_queued -|= meta.size;
                 self.pto_deadline_ns = self.loss.ptoDeadline(self.cached_max_ack_delay_ns);
@@ -1763,9 +1794,9 @@ pub fn Connection(comptime max_streams: usize) type {
                 } else if (now_ns >= self.path_challenge_resend_ns) {
                     // The PTO alone does not do it: data that is still acknowledged
                     // keeps moving it forward.
-                    self.path_challenge_interval_ns *|= 2;
+                    self.path_challenge_interval_ns = @min(self.path_challenge_interval_ns *| 2, PATH_CHALLENGE_MAX_INTERVAL_NS);
                     self.path_challenge_resend_ns = now_ns +| self.path_challenge_interval_ns;
-                    if (self.pending_path_challenge) |challenge| self.sendPathChallenge(challenge) catch {};
+                    self.resendPathChallenge();
                 }
             }
 
@@ -1852,8 +1883,10 @@ pub fn Connection(comptime max_streams: usize) type {
                                 }
                             }
                             self.flushCidRetirements();
-                            if (self.pending_path_challenge) |challenge| {
-                                self.sendPathChallenge(challenge) catch {};
+                            // The MTU check of a validated address has its own timer
+                            // and does not hold back data.
+                            if (self.pending_path_challenge != null and !self.path_mtu_check) {
+                                self.resendPathChallenge();
                                 self.pto_deadline_ns = self.challengePto();
                             } else {
                                 self.drainPendingStreamRetx();
@@ -2186,6 +2219,8 @@ pub fn Connection(comptime max_streams: usize) type {
                 self.hot.state == .closed) return;
             self.hot.state = .closing;
             self.disarmLossTimers();
+            // A queued PATH_CHALLENGE would use up the limit CONNECTION_CLOSE needs.
+            self.dropQueuedChallenges();
 
             // Serialize CONNECTION_CLOSE into the persistent frame buffer. The other
             // fields of the frame take at most 12 bytes.
@@ -3239,22 +3274,8 @@ pub fn Connection(comptime max_streams: usize) type {
                     },
                     .path_challenge => |pc| try self.answerPathChallenge(pc.data),
                     .path_response => |pr| {
-                        // Validate that the response echoes our outstanding challenge (RFC 9000 §9.2).
-                        if (self.pending_path_challenge) |challenge| {
-                            if (std.mem.eql(u8, &pr.data, &challenge)) {
-                                self.pending_path_challenge = null; // challenge satisfied
-                                self.path_validated = true;
-                                self.validated_peer_addr = self.peer_addr;
-                                self.path_validation_deadline_ns = null;
-                                // PTOs only resent the challenge until now, so what they
-                                // would have probed for is due.
-                                if (self.loss.pto_count > 0) {
-                                    if (self.pto_deadline_ns) |d| self.pto_deadline_ns = @min(d, self.current_time_ns);
-                                }
-                            }
-                            // Mismatch: silently ignore (RFC 9000 §8.2.3).
-                        }
-                        // No pending challenge: silently ignore.
+                        // A response that matches no challenge is ignored (RFC 9000 §8.2.3).
+                        self.onPathResponse(pr.data);
                     },
                     .max_streams_bidi => |v| {
                         if (v > self.peer_max_streams_bidi) self.peer_max_streams_bidi = v;
@@ -4223,11 +4244,14 @@ pub fn Connection(comptime max_streams: usize) type {
                     acks[meta.epoch] = true;
                 },
                 .challenge => |data| if (self.pending_path_challenge) |pending| {
-                    if (std.mem.eql(u8, &pending, &data)) self.queueChallenge(data) catch return false;
+                    if (std.mem.eql(u8, &pending, &data)) self.queueChallenge() catch return false;
                 } else {
                     acks[meta.epoch] = true; // the packet may have carried one
                 },
-                .response => |data| self.queuePathResponse(data, meta.dest orelse self.peer_addr) catch return false,
+                .response => |data| {
+                    const expand: Expand = if (meta.size >= PATH_DATAGRAM_SIZE) .always else .never;
+                    self.queuePathResponse(data, meta.dest orelse self.peer_addr, expand) catch return false;
+                },
             }
             var stream_retx_buf: [MAX_SEND_PACKET_SIZE]u8 = undefined;
             for (meta.frame_info.frames[0..meta.frame_info.count]) |fi| {
@@ -4770,18 +4794,18 @@ pub fn Connection(comptime max_streams: usize) type {
         /// ACK waits for the next challenge or for the validation.
         pub fn sendEncryptedAck(self: *Self, epoch: u8) !void {
             if (epoch == 2 and !self.path_validated) {
-                if (self.pending_path_challenge) |challenge| {
+                if (self.pending_path_challenge != null) {
                     // Without a validation timer the challenge is still spaced out.
                     const untimed = self.path_validation_deadline_ns == null and
                         self.current_time_ns >= self.path_challenge_resend_ns;
                     if (!self.path_challenge_due and !untimed and !self.challengeQueued()) return;
                     if (untimed) {
-                        const pto: i64 = @intCast(@min(self.loss.rtt.ptoBase(self.cached_max_ack_delay_ns), 1_000_000_000));
+                        const pto: i64 = @intCast(@min(self.loss.rtt.ptoBase(self.cached_max_ack_delay_ns), PATH_CHALLENGE_MAX_INTERVAL_NS));
                         const interval = @max(self.path_challenge_interval_ns, pto);
                         self.path_challenge_resend_ns = self.current_time_ns +| interval;
-                        self.path_challenge_interval_ns = @min(interval *| 2, 1_000_000_000);
+                        self.path_challenge_interval_ns = @min(interval *| 2, PATH_CHALLENGE_MAX_INTERVAL_NS);
                     }
-                    return self.queueChallenge(challenge);
+                    return self.queueChallenge();
                 }
             }
             const fpos = self.encodeAck(epoch, &self.pkt_scratch);
@@ -5992,36 +6016,116 @@ pub fn Connection(comptime max_streams: usize) type {
         /// A lost PATH_RESPONSE is not sent again (RFC 9000 §8.2.2); one that is still
         /// queued when the peer ID is retired goes to the new ID (see queuePathFrame).
         /// It goes to `dest`, also when the peer address changes before it is sent.
-        fn queuePathResponse(self: *Self, data: [8]u8, dest: SocketAddr) !void {
-            // The budget in bytes_unvalidated_sent is that of the peer address.
+        /// `expand` applies when `dest` is not the peer address; the limit of the
+        /// peer address decides otherwise.
+        fn queuePathResponse(self: *Self, data: [8]u8, dest: SocketAddr, expand: Expand) !void {
+            // The budget fields are those of the peer address. The caller keeps the
+            // limit of any other one.
+            const recv = self.bytes_unvalidated_recv;
             const sent = self.bytes_unvalidated_sent;
             const other = !dest.eql(self.peer_addr);
-            if (other) self.bytes_unvalidated_sent = 0;
+            if (other) {
+                self.bytes_unvalidated_recv = std.math.maxInt(u64);
+                self.bytes_unvalidated_sent = 0;
+            }
             defer if (other) {
+                self.bytes_unvalidated_recv = recv;
                 self.bytes_unvalidated_sent = sent;
             };
-            try self.queuePathFrame(.{ .response = data }, false);
+            try self.queuePathFrame(.{ .response = data }, false, if (other) expand else .within_limit);
             self.sq_meta[(self.sq_tail -% 1) & (SEND_QUEUE_DEPTH - 1)].dest = dest;
         }
 
         /// Queue a PATH_CHALLENGE with `data` and record it so the peer's
-        /// PATH_RESPONSE can be validated (RFC 9000 §9.2).
+        /// PATH_RESPONSE can be validated (RFC 9000 §9.2). A resend carries new data.
         pub fn sendPathChallenge(self: *Self, data: [8]u8) !void {
             self.pending_path_challenge = data;
             self.path_challenge_due = true;
-            self.queueChallenge(data) catch return;
+            self.queueChallenge() catch return;
         }
 
-        /// A PATH_CHALLENGE carries the 1-RTT ACK while the address is unvalidated (see
-        /// sendEncryptedAck), and goes alone when the limit has no room for both.
-        fn queueChallenge(self: *Self, data: [8]u8) !void {
-            self.queuePathFrame(.{ .challenge = data }, true) catch
-                try self.queuePathFrame(.{ .challenge = data }, false);
+        fn resendPathChallenge(self: *Self) void {
+            if (self.pending_path_challenge == null) return;
+            self.path_challenge_due = true;
+            self.queueChallenge() catch return;
+        }
+
+        /// Queue the pending PATH_CHALLENGE, with new data if its data has been sent
+        /// (RFC 9000 §13.3). It carries the 1-RTT ACK while the address is
+        /// unvalidated (see sendEncryptedAck), and goes alone when the limit has no
+        /// room for both.
+        fn queueChallenge(self: *Self) !void {
+            var data = self.pending_path_challenge orelse return;
+            if (self.findSentChallenge(data) != null) {
+                data = self.nextChallengeData();
+                self.pending_path_challenge = data;
+            }
+            self.queuePathFrame(.{ .challenge = data }, true, .within_limit) catch
+                try self.queuePathFrame(.{ .challenge = data }, false, .within_limit);
+        }
+
+        fn randomKey(io: std.Io) [32]u8 {
+            var key: [32]u8 = undefined;
+            io.random(&key);
+            return key;
+        }
+
+        fn nextChallengeData(self: *Self) [8]u8 {
+            const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
+            self.path_challenge_seq +%= 1;
+            var mac: [Hmac.mac_length]u8 = undefined;
+            Hmac.create(&mac, std.mem.asBytes(&self.path_challenge_seq), &self.path_challenge_key);
+            return mac[0..8].*;
+        }
+
+        fn noteChallengeSent(self: *Self, data: [8]u8, expanded: bool) void {
+            self.sent_challenges[self.sent_challenge_count % SENT_CHALLENGES] = .{ .data = data, .expanded = expanded };
+            self.sent_challenge_count += 1;
+        }
+
+        fn findSentChallenge(self: *const Self, data: [8]u8) ?SentChallenge {
+            for (self.sent_challenges[0..@min(self.sent_challenge_count, SENT_CHALLENGES)]) |sent| {
+                if (std.mem.eql(u8, &sent.data, &data)) return sent;
+            }
+            return null;
+        }
+
+        /// Forget the challenges of a path that is no longer being validated.
+        fn resetPathChallenges(self: *Self) void {
+            self.sent_challenge_count = 0;
+            self.path_mtu_check = false;
+        }
+
+        fn onPathResponse(self: *Self, data: [8]u8) void {
+            const pending = self.pending_path_challenge orelse return;
+            const sent = self.findSentChallenge(data);
+            if (sent == null and !std.mem.eql(u8, &pending, &data)) return;
+            const expanded = if (sent) |c| c.expanded else true;
+            if (self.path_mtu_check and !expanded) return;
+            self.path_validated = true;
+            self.validated_peer_addr = self.peer_addr;
+            if (expanded) {
+                self.pending_path_challenge = null;
+                self.path_validation_deadline_ns = null;
+                self.path_mtu_check = false;
+            } else {
+                // The limit did not allow 1200 bytes. It does not apply now, so
+                // check the path MTU with a second challenge (RFC 9000 §8.2.1).
+                self.path_mtu_check = true;
+                self.pending_path_challenge = self.nextChallengeData();
+                self.startValidationTimers(self.loss.rtt.ptoBase(self.cached_max_ack_delay_ns));
+                self.resendPathChallenge();
+            }
+            // PTOs only resent the challenge until now, so what they would have
+            // probed for is due.
+            if (self.loss.pto_count > 0) {
+                if (self.pto_deadline_ns) |d| self.pto_deadline_ns = @min(d, self.current_time_ns);
+            }
         }
 
         /// Queue a path validation frame and note it in the packet's metadata, so
         /// it is sent again if the packet is discarded with a retired peer ID.
-        fn queuePathFrame(self: *Self, path_frame: PathFrame, with_ack: bool) !void {
+        fn queuePathFrame(self: *Self, path_frame: PathFrame, with_ack: bool, expand: Expand) !void {
             if (path_frame == .challenge) {
                 self.dropQueuedChallenges();
                 if (self.sendQueueLen() == SEND_QUEUE_DEPTH) self.freeSendSlot();
@@ -6035,6 +6139,20 @@ pub fn Connection(comptime max_streams: usize) type {
             var ack_len: usize = 0;
             if (with_ack and !self.path_validated) ack_len = self.encodeAck(2, self.pkt_scratch[fpos..]);
             fpos += ack_len;
+            // RFC 9000 §8.2.1, §8.2.2: expand the datagram to 1200 bytes, unless
+            // the address limit does not allow it.
+            const overhead = 1 + @as(usize, self.peer_scid_len) + 4 + 16;
+            const fits = switch (expand) {
+                .always => true,
+                .never => false,
+                .within_limit => !self.addressLimited() or
+                    self.bytes_unvalidated_sent +| PATH_DATAGRAM_SIZE <= self.bytes_unvalidated_recv *| 3,
+            };
+            if (fits and fpos + overhead < PATH_DATAGRAM_SIZE) {
+                // PADDING frames are zero bytes.
+                @memset(self.pkt_scratch[fpos .. PATH_DATAGRAM_SIZE - overhead], 0);
+                fpos = PATH_DATAGRAM_SIZE - overhead;
+            }
             // A PATH_RESPONSE is ack-eliciting (RFC 9002 §2): when it is lost, the PTO
             // sends a PING, which adds to the address limit of the peer that waits.
             // A lost PATH_CHALLENGE has its own timer.
@@ -6504,6 +6622,7 @@ pub fn Connection(comptime max_streams: usize) type {
             self.path_validated = false;
             self.prev_peer_addr = self.peer_addr;
             self.peer_addr = src;
+            self.resetPathChallenges();
             // The budget of the new address starts with this datagram (§8, §9.3.1).
             self.startAddressBudget(self.rx.len);
             self.startValidationTimers(old_pto);
@@ -6511,7 +6630,7 @@ pub fn Connection(comptime max_streams: usize) type {
             // cannot be acknowledged here. receive() does that after them.
             self.pending_path_challenge = challenge;
             self.path_challenge_due = true;
-            self.queuePathFrame(.{ .challenge = challenge }, false) catch {};
+            self.queuePathFrame(.{ .challenge = challenge }, false, .within_limit) catch {};
             self.events.push(.path_migrated);
         }
 
@@ -6523,7 +6642,7 @@ pub fn Connection(comptime max_streams: usize) type {
             const new_path: loss_recovery_mod.RttEstimator = .{ .smoothed_rtt = 333_000_000, .rtt_var = 166_500_000 };
             const pto = @max(old_pto, new_path.ptoBase(self.cached_max_ack_delay_ns));
             self.path_validation_deadline_ns = self.current_time_ns +| @as(i64, @intCast(@min(pto *| 3, std.math.maxInt(i64))));
-            self.path_challenge_interval_ns = @intCast(@min(old_pto, 1_000_000_000));
+            self.path_challenge_interval_ns = @intCast(@min(old_pto, PATH_CHALLENGE_MAX_INTERVAL_NS));
             self.path_challenge_resend_ns = self.current_time_ns +| self.path_challenge_interval_ns;
         }
 
@@ -6564,10 +6683,12 @@ pub fn Connection(comptime max_streams: usize) type {
         /// stay within three times its size (§8, §9.3.1).
         fn answerPathChallenge(self: *Self, data: [8]u8) !void {
             const src = self.rx.src orelse self.peer_addr;
-            if (src.eql(self.peer_addr)) return self.queuePathResponse(data, src) catch {};
-            const size = 1 + @as(usize, self.peer_scid_len) + 4 + 9 + 16;
-            if (self.rx.replied + size > self.rx.len *| 3) return;
-            self.queuePathResponse(data, src) catch return;
+            if (src.eql(self.peer_addr)) return self.queuePathResponse(data, src, .within_limit) catch {};
+            const limit = self.rx.len *| 3;
+            const expand = self.rx.replied + PATH_DATAGRAM_SIZE <= limit;
+            const size = if (expand) PATH_DATAGRAM_SIZE else 1 + @as(usize, self.peer_scid_len) + 4 + 9 + 16;
+            if (self.rx.replied + size > limit) return;
+            self.queuePathResponse(data, src, if (expand) .always else .never) catch return;
             self.rx.replied += size;
         }
 
@@ -6578,6 +6699,7 @@ pub fn Connection(comptime max_streams: usize) type {
             self.path_validated = true;
             self.pending_path_challenge = null;
             self.path_validation_deadline_ns = null;
+            self.resetPathChallenges();
             self.events.push(.path_migrated);
         }
 
@@ -6585,6 +6707,12 @@ pub fn Connection(comptime max_streams: usize) type {
         /// the last validated one.
         fn onPathValidationFailed(self: *Self) void {
             self.path_validation_deadline_ns = null;
+            // The address stays validated when only the MTU check times out.
+            if (self.path_mtu_check) {
+                self.path_mtu_check = false;
+                self.pending_path_challenge = null;
+                return;
+            }
             if (self.hot.state != .established or self.pending_path_challenge == null) return;
             const addr = self.validated_peer_addr orelse return;
             if (!addr.eql(self.peer_addr)) self.returnToValidatedAddr(addr);
@@ -6638,6 +6766,7 @@ pub fn Connection(comptime max_streams: usize) type {
         pub fn notePreferredAddressMigration(self: *Self, recv_bytes: usize, io: std.Io) !void {
             if (self.hot.state != .established) return;
             self.path_validated = false;
+            self.resetPathChallenges();
             self.startAddressBudget(recv_bytes);
             self.startValidationTimers(self.loss.rtt.ptoBase(self.cached_max_ack_delay_ns));
             var challenge: [8]u8 = undefined;
