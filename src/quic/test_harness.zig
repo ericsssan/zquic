@@ -437,7 +437,7 @@ pub const TestClient = struct {
     // Encryption helpers
     // -----------------------------------------------------------------------
 
-    fn encryptInitial(self: *TestClient, out: []u8, plaintext: []const u8) usize {
+    pub fn encryptInitial(self: *TestClient, out: []u8, plaintext: []const u8) usize {
         const pn = self.tx_pn[0];
         self.tx_pn[0] += 1;
         const ct_len = plaintext.len + 16;
@@ -459,7 +459,7 @@ pub const TestClient = struct {
         return hdr_len + ct_len;
     }
 
-    fn encryptHandshake(self: *TestClient, out: []u8, plaintext: []const u8) usize {
+    pub fn encryptHandshake(self: *TestClient, out: []u8, plaintext: []const u8) usize {
         const pn = self.tx_pn[1];
         self.tx_pn[1] += 1;
         const ct_len = plaintext.len + 16;

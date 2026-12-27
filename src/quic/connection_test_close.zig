@@ -1,0 +1,228 @@
+//! CONNECTION_CLOSE on fatal errors (issue #90): the error code on the wire and
+//! the packet types that carry it (RFC 9000 §10.2.3, §20.1; RFC 9001 §4.8).
+
+const std = @import("std");
+const testing = std.testing;
+const conn_mod = @import("connection.zig");
+const Connection = conn_mod.Connection;
+const SocketAddr = conn_mod.SocketAddr;
+const test_harness = @import("test_harness.zig");
+const TestClient = test_harness.TestClient;
+const netsim = @import("netsim.zig");
+const NetSim = netsim.NetSim;
+const frame = @import("frame.zig");
+const packet = @import("packet.zig");
+
+const CLIENT_ADDR: SocketAddr = .{ .v4 = .{ .addr = .{ 127, 0, 0, 1 }, .port = 12345 } };
+const NOW: i64 = 1_000_000_000;
+
+fn closeCode(conn: *Connection(16)) ?u62 {
+    var code: ?u62 = null;
+    while (conn.pollEvent()) |ev| switch (ev) {
+        .connection_closed => |cc| {
+            if (code == null) code = cc.error_code;
+        },
+        else => {},
+    };
+    return code;
+}
+
+/// What the server sent: the number of packets of each long-header type, and
+/// the datagrams read by `client`.
+const Sent = struct { initial: usize = 0, handshake: usize = 0 };
+
+fn drainToClient(server: *Connection(16), client: *TestClient) !Sent {
+    var sent: Sent = .{};
+    var buf: [1500]u8 = undefined;
+    while (true) {
+        const n = server.send(&buf, NOW);
+        if (n == 0) return sent;
+        var pos: usize = 0;
+        while (pos + 5 < n and buf[pos] & 0x80 != 0) {
+            const version = std.mem.readInt(u32, buf[pos + 1 ..][0..4], .big);
+            switch (packet.longHeaderType(buf[pos], version)) {
+                .initial => sent.initial += 1,
+                .handshake => sent.handshake += 1,
+                else => {},
+            }
+            // Header lengths here: 8-byte connection IDs, a 1-byte token length on Initial.
+            var len_pos = pos + 6 + buf[pos + 5];
+            len_pos += 1 + @as(usize, buf[len_pos]);
+            if (packet.longHeaderType(buf[pos], version) == .initial) len_pos += 1 + @as(usize, buf[len_pos]);
+            const len = @import("varint.zig").decode(buf[len_pos..n]).?;
+            pos = len_pos + len.len + @as(usize, @intCast(len.value));
+        }
+        try client.processServerDatagram(buf[0..n]);
+    }
+}
+
+/// A server that has sent its flight to `client`.
+fn serverInHandshake(server: *Connection(16), client: *TestClient, io: std.Io) !void {
+    server.current_time_ns = NOW;
+    client.* = TestClient.init(server.local_cid.bytes, io);
+    var buf: [1500]u8 = undefined;
+    const n = client.buildInitialWithClientHello(&buf);
+    try server.receive(buf[0..n], CLIENT_ADDR, NOW, 0, io);
+    _ = try drainToClient(server, client);
+    try testing.expect(server.hs_keys != null);
+}
+
+test "close: a bad client Finished is CRYPTO_ERROR decrypt_error (0x133)" {
+    const io = std.testing.io;
+    var server = try Connection(16).accept(.{}, io);
+    defer server.deinit();
+    var client: TestClient = undefined;
+    try serverInHandshake(&server, &client, io);
+
+    client.tls.client_hs_secret[0] ^= 0xff;
+    var buf: [1500]u8 = undefined;
+    const n = client.buildHandshakeWithFinished(&buf);
+    try testing.expectError(error.BadFinished, server.receive(buf[0..n], CLIENT_ADDR, NOW, 0, io));
+    try testing.expectEqual(conn_mod.ConnState.closing, server.hot.state);
+
+    // Without 1-RTT keys the close goes in a Handshake and an Initial packet.
+    const sent = try drainToClient(&server, &client);
+    try testing.expectEqual(Sent{ .initial = 1, .handshake = 1 }, sent);
+    try testing.expect(client.received_close);
+    try testing.expectEqual(@as(u62, 0x133), client.close_error_code);
+}
+
+test "close: a bad transport parameter is TRANSPORT_PARAMETER_ERROR (0x08)" {
+    const io = std.testing.io;
+    var server = try Connection(16).accept(.{}, io);
+    defer server.deinit();
+    server.current_time_ns = NOW;
+    var client = TestClient.init(server.local_cid.bytes, io);
+    client.tls.our_transport_params.ack_delay_exponent = 21; // at most 20
+
+    var buf: [1500]u8 = undefined;
+    const n = client.buildInitialWithClientHello(&buf);
+    server.receive(buf[0..n], CLIENT_ADDR, NOW, 0, io) catch {};
+    _ = try drainToClient(&server, &client);
+    try testing.expect(client.received_close);
+    try testing.expectEqual(@as(u62, 0x08), client.close_error_code);
+}
+
+test "close: a frame error in a Handshake packet closes the connection" {
+    const io = std.testing.io;
+    var server = try Connection(16).accept(.{}, io);
+    defer server.deinit();
+    var client: TestClient = undefined;
+    try serverInHandshake(&server, &client, io);
+
+    var pt: [64]u8 = undefined;
+    const pt_len = frame.encodeFrame(&pt, .{ .stream = .{ .stream_id = 0, .offset = 0, .fin = false, .data = "data" } });
+    var buf: [1500]u8 = undefined;
+    const n = client.encryptHandshake(&buf, pt[0..pt_len]);
+    try testing.expectError(error.ProtocolViolation, server.receive(buf[0..n], CLIENT_ADDR, NOW, 0, io));
+    _ = try drainToClient(&server, &client);
+    try testing.expect(client.received_close);
+    try testing.expectEqual(@as(u62, 0x0a), client.close_error_code);
+}
+
+test "close: a frame error in an Initial packet does not close the connection" {
+    const io = std.testing.io;
+    var server = try Connection(16).accept(.{}, io);
+    defer server.deinit();
+    var client: TestClient = undefined;
+    try serverInHandshake(&server, &client, io);
+
+    var pt: [1200]u8 = @splat(0); // PADDING after the frame
+    _ = frame.encodeFrame(&pt, .{ .stream = .{ .stream_id = 0, .offset = 0, .fin = false, .data = "data" } });
+    var buf: [1500]u8 = undefined;
+    const n = client.encryptInitial(&buf, &pt);
+    try testing.expectError(error.ProtocolViolation, server.receive(buf[0..n], CLIENT_ADDR, NOW, 0, io));
+    try testing.expectEqual(conn_mod.ConnState.handshake, server.hot.state);
+}
+
+test "close: a bad final size is FINAL_SIZE_ERROR (0x06)" {
+    const io = std.testing.io;
+    var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 90 });
+    var server = try Connection(16).accept(.{}, io);
+    defer server.deinit();
+    server.current_time_ns = sim.now_ns;
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
+    defer client.deinit();
+    client.current_time_ns = sim.now_ns;
+    try testing.expect(try sim.runPairHandshake(&client, &server, io));
+    try sim.runPairIdle(&client, &server, io);
+
+    // A STREAM frame ends the stream at 4 bytes, a RESET_STREAM says 2.
+    var len = frame.encodeFrame(&client.pkt_scratch, .{ .stream = .{ .stream_id = 0, .offset = 0, .fin = true, .data = "data" } });
+    len += frame.encodeFrame(client.pkt_scratch[len..], .{ .reset_stream = .{ .stream_id = 0, .error_code = 0, .final_size = 2 } });
+    _ = try client.sendShortHeaderPacket(len, null, true);
+    try sim.runPairIdle(&client, &server, io);
+
+    try testing.expectEqual(@as(?u62, 0x06), closeCode(&server));
+    try testing.expectEqual(@as(?u62, 0x06), closeCode(&client)); // as received on the wire
+}
+
+test "close: a failed handshake reaches closed without the idle timeout" {
+    const io = std.testing.io;
+    var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 91 });
+    var server = try Connection(16).accept(.{ .alpn = "h3" }, io);
+    defer server.deinit();
+    server.current_time_ns = sim.now_ns;
+    var client = try Connection(16).connect(.{ .alpn = "hq-interop", .insecure_skip_server_verification = true }, io);
+    defer client.deinit();
+    client.current_time_ns = sim.now_ns;
+    const start = sim.now_ns;
+
+    try testing.expect(!try sim.runPairHandshake(&client, &server, io));
+
+    try testing.expectEqual(conn_mod.ConnState.closed, server.hot.state);
+    try testing.expectEqual(conn_mod.ConnState.closed, client.hot.state);
+    try testing.expect(sim.now_ns - start < server.idle_timeout_i64);
+    for ([_]*Connection(16){ &server, &client }) |conn| {
+        var code: ?u62 = null;
+        while (conn.pollEvent()) |ev| switch (ev) {
+            .idle_timed_out => return error.TestUnexpectedResult,
+            .connection_closed => |cc| {
+                if (code == null) code = cc.error_code;
+            },
+            else => {},
+        };
+        try testing.expectEqual(@as(?u62, 0x100 + 120), code); // no_application_protocol
+    }
+}
+
+test "close: a client with unconfirmed handshake closes in Handshake and 1-RTT packets" {
+    const io = std.testing.io;
+    var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 92 });
+    var server = try Connection(16).accept(.{}, io);
+    defer server.deinit();
+    server.current_time_ns = sim.now_ns;
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
+    defer client.deinit();
+    client.current_time_ns = sim.now_ns;
+    sim.drainEndpointSend(&client, .c2s);
+    // Run until the client has 1-RTT keys, before HANDSHAKE_DONE reaches it.
+    while (client.app_keys == null) {
+        sim.advanceTo(sim.nextDeliveryTime().?);
+        const pkt = sim.deliver() orelse continue;
+        switch (pkt.dir) {
+            .c2s => {
+                try server.receive(pkt.data, CLIENT_ADDR, sim.now_ns, 0, io);
+                sim.drainEndpointSend(&server, .s2c);
+            },
+            .s2c => try client.receive(pkt.data, .{ .v4 = .{ .addr = .{ 127, 0, 0, 1 }, .port = 4433 } }, sim.now_ns, 0, io),
+        }
+    }
+    try testing.expect(!client.handshake_confirmed);
+    var buf: [1500]u8 = undefined;
+    while (client.send(&buf, sim.now_ns) != 0) {} // the Finished is lost
+
+    try client.close(7, true, "");
+    var long: usize = 0;
+    var short: usize = 0;
+    while (true) {
+        const n = client.send(&buf, sim.now_ns);
+        if (n == 0) break;
+        if (buf[0] & 0x80 != 0) long += 1 else short += 1;
+        server.receive(buf[0..n], CLIENT_ADDR, sim.now_ns, 0, io) catch {};
+    }
+    try testing.expectEqual(@as(usize, 1), long);
+    try testing.expectEqual(@as(usize, 1), short);
+    // The server reads the Handshake packet: APPLICATION_ERROR.
+    try testing.expectEqual(@as(?u62, 0x0c), closeCode(&server));
+}
