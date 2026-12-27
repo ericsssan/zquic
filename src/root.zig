@@ -10,6 +10,7 @@
 //!   var conn = try quic.Connection(64).accept(config, io);
 //!   // On datagram receipt:
 //!   try conn.receive(udp_payload, src_addr, now_ns, ecn_bits, io);
+//!   // receive() has copied the stream data: udp_payload can be reused.
 //!   // Drain outgoing datagrams:
 //!   while (true) {
 //!       const n = conn.send(&out_buf, now_ns);

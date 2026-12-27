@@ -428,9 +428,8 @@ pub const Stream = struct {
     /// high-water marks, not raw bytes per frame. Updated by processStreamFrame.
     highest_recv_offset: u64,
 
-    /// Inline borrow: slice into the caller's recv buffer for in-order data.
-    /// Avoids the ring buffer copy entirely for single-packet requests.
-    /// Valid only until the next receive() call overwrites the recv buffer.
+    /// Inline borrow: slice of the packet holding in-order data that is not yet in
+    /// recv_buf. Connection.receive() copies it to recv_buf before it returns.
     /// If non-null, peekInline() returns this instead of reading from recv_buf.
     inline_recv: ?[]const u8 = null,
 
@@ -477,9 +476,8 @@ pub const Stream = struct {
         return self.inline_recv != null or self.recv_buf.readable() > 0;
     }
 
-    /// Zero-copy read: returns inline-borrowed slice (direct pointer into recv
-    /// buffer) if available, otherwise falls back to ring buffer peekContiguous.
-    /// Inline path: 0 copies.  Ring buffer path: 0 copies (slice into ring buf).
+    /// The inline-borrowed slice, if there is one. There is none once
+    /// Connection.receive() has returned: the data is then in recv_buf.
     pub fn peekInline(self: *const Stream) ?[]const u8 {
         return self.inline_recv;
     }
@@ -495,8 +493,7 @@ pub const Stream = struct {
         }
     }
 
-    /// Flush inline borrow to ring buffer (safety net: called at start of
-    /// next receive() before the recv buffer is overwritten).
+    /// Flush inline borrow to ring buffer.
     /// Also advances recv_buf.wp for any out-of-order data (written via writeAt)
     /// that is now contiguous after the inline range was filled.
     pub fn flushInline(self: *Stream) void {

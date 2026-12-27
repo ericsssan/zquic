@@ -1313,17 +1313,20 @@ pub fn Connection(comptime max_streams: usize) type {
         /// `now_ns`  — current monotonic time in nanoseconds.
         /// `ecn_bits` — ECN field of the IP header: 0=not-ECT, 1=ECT(1), 2=ECT(0), 3=CE.
         /// `io`      — I/O handle (needed for TLS key generation).
+        ///
+        /// `data` is decrypted in place. Stream data is copied before receive()
+        /// returns, also with an error, so the caller can reuse the buffer.
         pub fn receive(self: *Self, data: []u8, src: SocketAddr, now_ns: i64, ecn_bits: u2, io: std.Io) !void {
             defer self.armHandshakeDeadline(now_ns);
             self.current_time_ns = now_ns;
             if (data.len > cid_mod.len and data[0] & 0x80 == 0 and
                 self.isRetiredLocalCid(data[1..][0..cid_mod.len])) return;
 
-            // Flush any unconsumed inline borrows before the recv buffer is overwritten.
-            // Sans-IO guarantee: receive() is the only entry that overwrites the buffer,
-            // so inline slices are valid from processStreamFrame until here.
+            // A slice borrowed through processFrames() is copied before this datagram.
             self.flushAllInlineBorrows();
             self.closeReadStreams();
+            // `data` belongs to the caller again on return, errors included.
+            defer self.flushAllInlineBorrows();
 
             // Address, idle timer and ECN counters change only once a packet of this
             // datagram is accepted: see onPacketAccepted() and updatePeerAddr().
@@ -2195,7 +2198,6 @@ pub fn Connection(comptime max_streams: usize) type {
         /// The call can free the stream, once both directions have ended and all data
         /// is read: do not use a pointer from `streams.get()` afterwards. Freeing a
         /// stream the peer opened queues a MAX_STREAMS, so send() may have a packet.
-        /// Handles both inline-borrowed data (zero-copy from recv buffer) and ring buffer.
         /// Advances the stream's flow control window so the peer can send more.
         pub fn streamRecv(self: *Self, stream_id: u62, out: []u8) usize {
             const st = self.streams.get(stream_id) orelse return 0;
@@ -3928,13 +3930,13 @@ pub fn Connection(comptime max_streams: usize) type {
             const st = (try self.openStream(f.stream_id)) orelse
                 return if (self.openedByPeer(f.stream_id)) error.TooManyStreams else error.BufferFull;
             // Inline borrow: if data is in-order (offset == recv_offset) and there's
-            // no existing inline borrow, skip the ring buffer entirely.  The app gets
-            // a direct slice into the recv buffer — zero copies.
+            // no existing inline borrow, hold a slice of the packet for now and copy it
+            // to the ring buffer later: receive() does so before it returns.
             // Falls back to ring buffer for out-of-order or when inline is already active.
             // Only one slice can be outstanding: flushAllInlineBorrows saves just that.
             if (!f.fin and !st.drop_unread and self.inline_borrow_stream == null and st.canBorrow(f.offset, new_end)) {
                 // Fast path: borrow the slice, skip receiveData entirely.
-                // The data lives in the caller's recv buffer until next receive().
+                // The data lives in the caller's buffer until flushInline().
                 self.chargeReceived(fc_delta);
                 if (new_end > old_hwm) st.highest_recv_offset = new_end;
                 st.recv_offset += f.data.len;
@@ -5569,8 +5571,8 @@ pub fn Connection(comptime max_streams: usize) type {
         /// Flush pending Handshake CRYPTO data buffered during amplification limit.
         /// Called by receive() after each client packet to allow retry when the budget grows.
         /// Returns without action if tls_pending_hs_len == 0.
-        /// Flush the single active inline borrow (if any). Called at the start
-        /// of receive() before the recv buffer is overwritten.  O(1) — no scan.
+        /// Flush the single active inline borrow (if any). receive() calls it before
+        /// it returns.  O(1) — no scan.
         fn flushAllInlineBorrows(self: *Self) void {
             if (self.inline_borrow_stream) |sid| {
                 if (self.streams.get(sid)) |st| {

@@ -350,3 +350,82 @@ test "flow control: transfers larger than MAX_DATA complete in both directions" 
     try testing.expectError(error.StreamNotWritable, server.streamSend(0, DATA[0..601], false));
     try transfer(&sim, &client, &server, false, 4000);
 }
+
+/// A client and a server Connection after their handshake.
+const Pair = struct {
+    sim: NetSim,
+    client: Conn,
+    server: Conn,
+
+    fn create(seed: u64) !*Pair {
+        const io = testing.io;
+        const p = try testing.allocator.create(Pair);
+        errdefer testing.allocator.destroy(p);
+        p.sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = seed });
+        p.server = try Conn.accept(.{}, io);
+        errdefer p.server.deinit();
+        p.server.current_time_ns = p.sim.now_ns;
+        p.client = try Conn.connect(.{ .insecure_skip_server_verification = true }, io);
+        errdefer p.client.deinit();
+        p.client.current_time_ns = p.sim.now_ns;
+        try testing.expect(try p.sim.runPairHandshake(&p.client, &p.server, io));
+        try p.sim.runPairIdle(&p.client, &p.server, io);
+        return p;
+    }
+
+    fn destroy(p: *Pair) void {
+        p.client.deinit();
+        p.server.deinit();
+        testing.allocator.destroy(p);
+    }
+
+    /// Send `len` times `byte` on stream 0 and receive it through `rx`.
+    fn transfer(p: *Pair, rx: []u8, byte: u8, len: usize) !void {
+        var data: [1024]u8 = undefined;
+        @memset(data[0..len], byte);
+        try p.client.streamSend(0, data[0..len], false);
+        var datagrams: usize = 0;
+        while (true) : (datagrams += 1) {
+            const n = p.client.send(rx, p.sim.now_ns);
+            if (n == 0) break;
+            try p.server.receive(rx[0..n], ADDR, p.sim.now_ns, 0, testing.io);
+        }
+        try testing.expect(datagrams > 0);
+    }
+
+    fn expectRead(p: *Pair, expected: []const u8) !void {
+        var out: [4096]u8 = undefined;
+        const n = p.server.streamRecv(0, &out);
+        try testing.expectEqualSlices(u8, expected, out[0..n]);
+    }
+};
+
+test "receive buffer: the caller can overwrite it before streamRecv" {
+    const p = try Pair.create(9100);
+    defer p.destroy();
+    var rx: [1500]u8 = undefined;
+    try p.transfer(&rx, 'a', 1000);
+    @memset(&rx, 0);
+    try p.expectRead(&@as([1000]u8, @splat('a')));
+}
+
+test "receive buffer: two datagrams received into one buffer" {
+    const p = try Pair.create(9101);
+    defer p.destroy();
+    var rx: [1500]u8 = undefined;
+    try p.transfer(&rx, 'a', 1000);
+    try p.transfer(&rx, 'b', 1000);
+    try p.expectRead(&(@as([1000]u8, @splat('a')) ++ @as([1000]u8, @splat('b'))));
+}
+
+test "receive buffer: two connections share one buffer" {
+    const a = try Pair.create(9102);
+    defer a.destroy();
+    const b = try Pair.create(9103);
+    defer b.destroy();
+    var rx: [1500]u8 = undefined;
+    try a.transfer(&rx, 'a', 1000);
+    try b.transfer(&rx, 'b', 1000);
+    try a.expectRead(&@as([1000]u8, @splat('a')));
+    try b.expectRead(&@as([1000]u8, @splat('b')));
+}
