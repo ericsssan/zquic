@@ -122,6 +122,14 @@ PASS=0; FAIL=0; FAILED=()
 ok()  { printf '  \033[32mPASS\033[0m %s\n' "$*"; PASS=$((PASS+1)); }
 bad() { printf '  \033[31mFAIL\033[0m %s\n' "$*"; FAIL=$((FAIL+1)); FAILED+=("$*"); }
 
+report_failure_totals() {
+  [ -n "${ORACLE_DIAGNOSTICS_DIR:-}" ] || return 0
+  (
+    mkdir -p "$ORACLE_DIAGNOSTICS_DIR" &&
+      printf 'Oracle matrix: %d passed, %d failed\n' "$PASS" "$FAIL" >"$ORACLE_DIAGNOSTICS_DIR/matrix.txt"
+  ) 2>/dev/null || true
+}
+
 # PIDs of every process this oracle run has backgrounded. cleanup() kills by
 # exact PID rather than pkill -f (which matches any process carrying the binary
 # path in its argv, including a concurrent oracle run or a CI wrapper script).
@@ -657,6 +665,19 @@ connectionmigration_case() { # <impl> <handshake_port> <migrate_port>
   ok "connectionmigration [zquic-server → $impl preferred_addr 127.0.0.1:$mport]"
 }
 
+rebindport_failed() {
+  local reason=$1; shift
+  bad "$@"
+  [ -n "${ORACLE_DIAGNOSTICS_DIR:-}" ] || return 0
+  # The case supplies only fixed labels, its own timestamps and the exit code.
+  (
+    mkdir -p "$ORACLE_DIAGNOSTICS_DIR" &&
+      source "$ORACLE/rebind-diagnostics.sh" &&
+      write_rebind_diagnostics "$d" "$impl" "$reason" "$server_ready" "$client_start" \
+        "$client_end" "$rc" "$started" >"$ORACLE_DIAGNOSTICS_DIR/rebindport.txt"
+  ) 2>/dev/null || true
+}
+
 # rebindport_case: simulate a NAT rebind (RFC 9000 §9.4). The capturing proxy
 # forwards the transfer, then swaps its OWN server-facing source port mid-stream
 # (-rebind-after N, counted in client 1-RTT datagrams). The zquic server then sees
@@ -672,40 +693,41 @@ connectionmigration_case() { # <impl> <handshake_port> <migrate_port>
 rebindport_case() { # <impl> <sport> <pport>
   local impl=$1 sport=$2 pport=$3 d="$TMP/server/rebindport"
   rm -rf "$d/out"; mkdir -p "$d/out"; local capf="$d/capture.txt"
+  # Shell timestamps only on the pass path. rebindport_failed reads these locals.
+  local started=$SECONDS server_ready= client_start= client_end= rc=
   TESTCASE=transfer CERTS="$CERTS" WWW="$WWW" PORT="$sport" "$ZQUIC_SERVER" >"$d/zsrv.log" 2>&1 & local sp=$!
   _HARNESS_PIDS+=("$sp")
-  wait_listen "$sp" "$sport" || { bad "rebindport (no server bind)"; stop "$sp"; return; }
+  wait_listen "$sp" "$sport" || { stop "$sp"; rebindport_failed server_not_ready "rebindport (no server bind)"; return; }
+  server_ready=$((SECONDS - started))
   GOMAXPROCS=1 "$PROXY" -listen "127.0.0.1:$pport" -target "127.0.0.1:$sport" -capture "$capf" -rebind-after 3 >"$d/proxy.log" 2>&1 & local px=$!
   _HARNESS_PIDS+=("$px")
-  wait_listen "$px" "$pport" || { bad "rebindport (no proxy bind)"; stop "$sp" "$px"; return; }
-  to "$CLIENT_TIMEOUT" ref_client "$impl" "$pport" "$d/out" /big.bin >"$d/cli.log" 2>&1; local rc=$?
+  wait_listen "$px" "$pport" || { stop "$sp" "$px"; rebindport_failed proxy_not_ready "rebindport (no proxy bind)"; return; }
+  client_start=$((SECONDS - started))
+  to "$CLIENT_TIMEOUT" ref_client "$impl" "$pport" "$d/out" /big.bin >"$d/cli.log" 2>&1; rc=$?
+  client_end=$((SECONDS - started))
   stop "$sp" "$px"
   if [ $rc -eq 124 ]; then
-    # Most likely failure is a post-rebind loss window that never recovers; CI does
-    # not upload $TMP, so surface the wire/log state inline (cf. proxied()).
-    bad "rebindport [zquic-server <-> $impl-client] (TIMEOUT)"
-    echo "  [proxy rebind]"; grep -iE 'rebound|rebind dial failed' "$d/proxy.log" 2>/dev/null | tail -3
-    echo "  [zsrv CM]"; grep '\[CM\]' "$d/zsrv.log" 2>/dev/null | tail -3
-    echo "  [zsrv tail]"; tail -3 "$d/zsrv.log" 2>/dev/null
-    if [ -f "$capf" ]; then echo "  [cap $(wc -l 2>/dev/null <"$capf") lines]"; sort "$capf" 2>/dev/null | uniq -c | sort -rn | head -6; fi
+    rebindport_failed client_timeout "rebindport [zquic-server <-> $impl-client] (TIMEOUT)"
     return
   fi
-  [ $rc -eq 0 ] || { bad "rebindport [zquic-server <-> $impl-client] (client rc=$rc: $(tail -1 "$d/cli.log"))"; return; }
-  local m; if ! m="$(assert_match "$d/out" "/big.bin")"; then bad "rebindport [zquic-server <-> $impl-client] ($m)"; return; fi
+  [ $rc -eq 0 ] || { rebindport_failed client_error "rebindport [zquic-server <-> $impl-client] (client rc=$rc)"; return; }
+  if ! assert_match "$d/out" "/big.bin" >/dev/null; then
+    rebindport_failed output_mismatch "rebindport [zquic-server <-> $impl-client] (fixture mismatch)"
+    return
+  fi
   if ! grep -q 'rebound server-facing socket' "$d/proxy.log" 2>/dev/null; then
     # Distinguish the two causes: the proxy tried to rebind but the new-socket dial
     # failed (logged to proxy.log), vs the transfer finished before -rebind-after
     # datagrams went out (no rebind attempt at all).
     if grep -q 'rebind dial failed' "$d/proxy.log" 2>/dev/null; then
-      bad "rebindport (proxy could not open a new source port: $(grep 'rebind dial failed' "$d/proxy.log" 2>/dev/null | tail -1))"
+      rebindport_failed proxy_rebind_error "rebindport (proxy could not open a new source port)"
     else
-      bad "rebindport (proxy never rebound — transfer finished before -rebind-after fired; enlarge the transfer)"
+      rebindport_failed proxy_rebind_missing "rebindport (proxy never rebound — transfer finished before -rebind-after fired; enlarge the transfer)"
     fi
     return
   fi
   if ! grep -q '\[CM\] nat_rebind' "$d/zsrv.log" 2>/dev/null; then
-    bad "rebindport — transfer ok but server did not detect the source-port change ([CM] nat_rebind absent)"
-    echo "  [zsrv CM lines]"; grep '\[CM\]' "$d/zsrv.log" 2>/dev/null | head -3
+    rebindport_failed server_rebind_missing "rebindport — transfer ok but server did not detect the source-port change ([CM] nat_rebind absent)"
     return
   fi
   ok "rebindport [zquic-server survives NAT rebind → [CM] nat_rebind, $impl transfer intact]"
@@ -1106,7 +1128,7 @@ if [ "$SELFTEST" -eq 1 ]; then
   self_test
   echo ""; echo "─────────────────────────────────"
   echo "TOTAL: $PASS passed, $FAIL failed"
-  [ $FAIL -gt 0 ] && { printf '  - %s\n' "${FAILED[@]}"; exit 1; }
+  [ $FAIL -gt 0 ] && { printf '  - %s\n' "${FAILED[@]}"; report_failure_totals; exit 1; }
   exit 0
 fi
 
@@ -1290,5 +1312,5 @@ fi
 
 echo ""; echo "─────────────────────────────────"
 echo "TOTAL: $PASS passed, $FAIL failed"
-[ $FAIL -gt 0 ] && { printf '  - %s\n' "${FAILED[@]}"; exit 1; }
+[ $FAIL -gt 0 ] && { printf '  - %s\n' "${FAILED[@]}"; report_failure_totals; exit 1; }
 exit 0
