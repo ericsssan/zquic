@@ -882,7 +882,8 @@ test "flow credit: PTO probes pending credit and an ACK ends recovery" {
     var wire: [1500]u8 = undefined;
     const original = c.sq_meta[c.sq_head & (conn_mod.SEND_QUEUE_DEPTH - 1)];
     try testing.expectEqual(@as(usize, 4), original.frame_info.count);
-    try testing.expect(c.send(&wire, r.now) > 0);
+    const original_size = c.send(&wire, r.now);
+    try testing.expect(original_size > 0);
     const due = c.pto_deadline_ns.?;
     c.tick(due - 1);
     try testing.expectEqual(@as(usize, 0), c.sendQueueLen());
@@ -890,11 +891,16 @@ test "flow credit: PTO probes pending credit and an ACK ends recovery" {
     try testing.expectEqual(@as(usize, 1), c.sendQueueLen());
     const probe = c.sq_meta[c.sq_head & (conn_mod.SEND_QUEUE_DEPTH - 1)];
     try testing.expectEqualDeep(original.frame_info, probe.frame_info);
-    try testing.expect(c.send(&wire, due) > 0);
+    const probe_size = c.send(&wire, due);
+    try testing.expect(probe_size > original_size);
     try ackPacket(c, probe.pn);
     c.tick(c.pto_deadline_ns orelse c.time_loss_alarm_ns orelse due + 1);
     try testing.expectEqual(@as(usize, 0), c.sendQueueLen());
     try testing.expect(c.pto_deadline_ns == null);
+
+    try c.queuePing();
+    const ping = c.sq_meta[c.sq_head & (conn_mod.SEND_QUEUE_DEPTH - 1)];
+    try testing.expectEqual(probe_size, @as(usize, ping.size));
 }
 
 test "flow credit: a probe preserves the idle deadline" {

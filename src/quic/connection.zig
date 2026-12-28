@@ -172,6 +172,8 @@ const MAX_PENDING_RETX = 128;
 /// Datagrams a PTO sends before the handshake is confirmed (RFC 9002 §6.2.4).
 const PTO_PROBES = 2;
 const MAX_IDLE_PTO_PROBES = 30;
+/// Keep short-header probes above common peer stateless reset size thresholds.
+const MIN_APP_PROBE_PAYLOAD = 21;
 comptime {
     if (MAX_PENDING_RETX > std.math.maxInt(u8))
         @compileError("MAX_PENDING_RETX exceeds u8 range; update stream_pending_retx_count and crypto_pending_retx_count to u16");
@@ -4519,7 +4521,7 @@ pub fn Connection(comptime max_streams: usize) type {
             const fi = &table.frame_info[oldest orelse return false];
             for (fi.frames[0..fi.count]) |info| self.retryFlowCredit(info);
             const before = self.sq_tail;
-            _ = self.flushControlPacket() catch return false;
+            _ = self.flushControlPacket(MIN_APP_PROBE_PAYLOAD) catch return false;
             return self.sq_tail != before;
         }
 
@@ -5153,16 +5155,8 @@ pub fn Connection(comptime max_streams: usize) type {
         }
 
         pub fn queuePing(self: *Self) !void {
-            var pos: usize = 0;
-            pos += frame.encodeFrame(self.pkt_scratch[pos..], .ping);
-            // Pad so the total packet exceeds peer stateless-reset thresholds.
-            // RFC 9000 §10.3.1: endpoints MUST NOT send stateless resets for packets
-            // smaller than MinStatelessResetSize (42 bytes in quic-go). Payload bytes
-            // needed: > 42 - 1(first_byte) - cid_mod.len(DCID) - 4(PN) - 16(AEAD) = 13.
-            const min_payload = 21; // 1 PING + 20 PADDING: total packet > 42-byte peer stateless-reset threshold
-            if (pos < min_payload) {
-                pos += frame.encodeFrame(self.pkt_scratch[pos..], .{ .padding = min_payload - pos });
-            }
+            var pos = frame.encodeFrame(&self.pkt_scratch, .ping);
+            pos += frame.encodeFrame(self.pkt_scratch[pos..], .{ .padding = MIN_APP_PROBE_PAYLOAD - pos });
             var fi = loss_recovery_mod.SentFrameInfo{};
             fi.frames[0] = .ping;
             fi.count = 1;
@@ -6643,11 +6637,11 @@ pub fn Connection(comptime max_streams: usize) type {
         /// MAX_DATA: tracked in SentFrameInfo (loss recovery sets pending_max_data on loss).
         /// MAX_STREAM_DATA: tracked too; on loss the watermark is reset so it is sent again.
         pub fn flushControlFrames(self: *Self) !void {
-            while (try self.flushControlPacket()) {}
+            while (try self.flushControlPacket(0)) {}
         }
 
         /// Queue one batch of credit updates. Returns true if more updates are due.
-        fn flushControlPacket(self: *Self) !bool {
+        fn flushControlPacket(self: *Self, min_payload: usize) !bool {
             if (self.app_keys == null) return false;
 
             // Leave room for Short Header (~13 bytes) + AEAD tag (16 bytes).
@@ -6726,6 +6720,9 @@ pub fn Connection(comptime max_streams: usize) type {
             }
 
             if (fpos == 0) return false;
+            if (fpos < min_payload) {
+                fpos += frame.encodeFrame(self.pkt_scratch[fpos..], .{ .padding = min_payload - fpos });
+            }
             _ = try self.sendShortHeaderPacket(fpos, fi, has_ack_eliciting);
             for (fi.frames[0..fi.count]) |info| switch (info) {
                 .max_data => self.pending_max_data = false,
