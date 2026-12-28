@@ -936,8 +936,7 @@ fn startTransfer(slot: *ConnSlot, stream_id: u62, www: []const u8, io: std.Io) v
     const transfers = &slot.transfers;
     const st = conn.streams.get(stream_id) orelse return;
 
-    // Zero-copy read: try inline borrow first (direct slice into recv buffer,
-    // 0 copies), then fall back to ring buffer peek (1 copy to ring buf).
+    // Read the inline borrow if there is one, else peek the ring buffer.
     const is_inline = st.peekInline() != null;
     const req = st.peekInline() orelse st.recv_buf.peekContiguous();
     if (req.len == 0) return;
@@ -1243,7 +1242,7 @@ fn startTransferH3(slot: *ConnSlot, stream_id: u62, www: []const u8, io: std.Io)
 
     const st = conn.streams.get(stream_id) orelse return;
 
-    // Zero-copy read: try inline borrow first (0 copies), fall back to ring buffer.
+    // Read the inline borrow if there is one, else peek the ring buffer.
     const is_inline = st.peekInline() != null;
     const req_data = st.peekInline() orelse st.recv_buf.peekContiguous();
     if (req_data.len == 0) return;

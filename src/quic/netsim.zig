@@ -503,6 +503,7 @@ pub const NetSim = struct {
     }
 
     /// Drive a transfer from sender to receiver. Returns total bytes received on the stream.
+    /// The data is a pattern of the stream offset; error.DataMismatch if it differs.
     pub fn runPairTransfer(
         self: *NetSim,
         client: *Connection(16),
@@ -528,7 +529,7 @@ pub const NetSim = struct {
                 const remaining = total_bytes - sent;
                 const this_chunk = @min(remaining, chunk_size);
                 var payload: [1024]u8 = undefined;
-                @memset(payload[0..this_chunk], 0xAB);
+                for (payload[0..this_chunk], sent..) |*b, offset| b.* = patternByte(offset);
                 const fin = (sent + this_chunk >= total_bytes);
                 sender.streamSend(stream_id, payload[0..this_chunk], fin) catch break;
                 sent += this_chunk;
@@ -539,6 +540,7 @@ pub const NetSim = struct {
             while (true) {
                 const n = receiver.streamRecv(stream_id, &recv_drain);
                 if (n == 0) break;
+                try expectPattern(recv_drain[0..n], total_received);
                 total_received += n;
             }
 
@@ -596,6 +598,7 @@ pub const NetSim = struct {
         while (true) {
             const n = receiver.streamRecv(stream_id, &recv_drain);
             if (n == 0) break;
+            try expectPattern(recv_drain[0..n], total_received);
             total_received += n;
         }
         return total_received;
@@ -677,6 +680,18 @@ pub const NetSim = struct {
 
 const CLIENT_ADDR: SocketAddr = .{ .v4 = .{ .addr = .{ 127, 0, 0, 1 }, .port = 12345 } };
 const SERVER_ADDR: SocketAddr = .{ .v4 = .{ .addr = .{ 127, 0, 0, 1 }, .port = 4433 } };
+
+/// The byte of runPairTransfer() at `offset`. The period is prime, so data moved by
+/// a chunk or a frame does not match.
+fn patternByte(offset: usize) u8 {
+    return @intCast(offset % 251);
+}
+
+fn expectPattern(data: []const u8, offset: usize) error{DataMismatch}!void {
+    for (data, offset..) |b, i| {
+        if (b != patternByte(i)) return error.DataMismatch;
+    }
+}
 
 fn minOptional(a: ?i64, b: ?i64) ?i64 {
     if (a == null and b == null) return null;
