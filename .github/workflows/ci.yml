@@ -193,7 +193,37 @@ jobs:
       # exercises the H3/QPACK path (IMPL_TC[ngtcp2]=http3) — its absence
       # would silently drop 11 H3 test runs (#16).
       - name: Run oracle matrix
+        id: oracle-matrix
+        env:
+          ORACLE_DIAGNOSTICS_DIR: ${{ runner.temp }}/oracle-diagnostics
         run: bash oracle/run.sh --require quicgo,ngtcp2,quiche,quiche-h3
+
+      - name: Summarize oracle failure
+        if: ${{ failure() && steps.oracle-matrix.outcome == 'failure' }}
+        continue-on-error: true
+        env:
+          ORACLE_DIAGNOSTICS_DIR: ${{ runner.temp }}/oracle-diagnostics
+        run: |
+          if [ -s "$ORACLE_DIAGNOSTICS_DIR/matrix.txt" ]; then
+            cat "$ORACLE_DIAGNOSTICS_DIR/matrix.txt" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Oracle matrix failed before a case summary was available.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -s "$ORACLE_DIAGNOSTICS_DIR/rebindport.txt" ]; then
+            echo 'See the oracle-diagnostics artifact for rebindport milestones and runner counters.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload oracle failure diagnostics
+        if: ${{ failure() && steps.oracle-matrix.outcome == 'failure' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: oracle-diagnostics
+          path: |
+            ${{ runner.temp }}/oracle-diagnostics/matrix.txt
+            ${{ runner.temp }}/oracle-diagnostics/rebindport.txt
+          if-no-files-found: ignore
+          retention-days: 7
 
   fuzz:
     name: Fuzz (bounded)
