@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Flow control and stream states (RFC 9000):
+  - A flow control or stream limit that the peer's transport parameters leave out is zero, and so is an absent `max_idle_timeout`. The field defaults of `TransportParams` are what an endpoint advertises.
+  - `Connection.streamSendCredit` is zero for a stream that `streamSend` cannot open: one past the peer's stream limit, or a new one while the stream table is full.
+  - `Config.initial_max_stream_data`, capped at the stream buffer size, is the advertised and enforced receive window of every stream.
+  - `Config.initial_max_data` is the receive window of the connection: MAX_DATA follows the data the application has read, and the whole final size of a stream the peer resets. `streamRecv` queues a due MAX_DATA, and `send` queues the other credit due for data read, so call `send` after reading. An application that leaves stream data unread holds back the peer.
+  - `Stream.recv_max` moves in steps as data is read. New `Stream.setRecvWindow` and `Stream.takeMaxStreamData`.
+  - RESET_STREAM, STREAM_DATA_BLOCKED, MAX_STREAM_DATA and STOP_SENDING close the connection with STREAM_STATE_ERROR on a stream that does not carry that direction, or on a stream of ours that is not open, and with STREAM_LIMIT_ERROR past our stream limit. Any of them can open a stream that data has not reached yet. STOP_SENDING and STREAM_DATA_BLOCKED are ignored when the stream table has no slot for it.
+  - `resetStream` on a receive-only stream sends no RESET_STREAM.
+  - `streamSend` refuses a unidirectional stream of the peer with `error.StreamNotWritable`, and `streamSendCredit` is zero for it.
+  - A stream count above 2^60 is refused: in a transport parameter with TRANSPORT_PARAMETER_ERROR, in MAX_STREAMS or STREAMS_BLOCKED with FRAME_ENCODING_ERROR.
 - `Connection.receive` copies stream data before returning, so the caller can reuse the buffer.
 - A server accepts STREAM frames on the bidirectional streams it has opened, which includes those with lower numbers than one it has used (RFC 9000 §3.2); on either side, a RESET_STREAM or MAX_STREAM_DATA for such a lower-numbered stream opens it. STREAM frames on a stream of ours that is not open, or on a unidirectional stream of ours, close the connection with STREAM_STATE_ERROR (#168).
 - Flow control (RFC 9000 §4): the peer's limits are honoured on everything sent, on the connection, on each kind of stream and on the number of streams, including in 0-RTT, and MAX_DATA, MAX_STREAM_DATA and MAX_STREAMS raise them. A MAX_STREAM_DATA that arrives before any data of its stream opens the stream. `streamSend` refuses data beyond a limit with `error.StreamNotWritable`, sending DATA_BLOCKED or STREAM_DATA_BLOCKED, and returns `error.TooManyStreams` for a stream the peer does not yet allow. New `Connection.streamSendCredit` gives the number of bytes the limits take. `tls.SessionTicket` carries the limits needed for 0-RTT. `Config.initial_max_data` is advertised to the peer, and a final size beyond the stream window closes the connection with FLOW_CONTROL_ERROR.

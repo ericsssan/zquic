@@ -639,6 +639,7 @@ test "flow control: the final size of a reset has to fit the connection window" 
         const r = try Receiver.create(io);
         defer r.destroy();
         r.conn.conn_flow.recv_max = 1000;
+        r.conn.config.initial_max_data = 1000;
         try r.deliver(0, &.{streamFrame(0, 0, "abc", false)}, io);
         if (final_size > 1000) {
             try r.deliverBad(1, 0x03, &.{resetFrame(0, final_size)}, io);
@@ -1315,9 +1316,9 @@ test "stream lifetime: a RESET_STREAM before any data opens the stream" {
     try testing.expectEqual(@as(usize, 0), c.streams.count);
     try testing.expectEqual(bidi_limit + 1, c.local_max_streams_bidi);
     try testing.expectEqual(@as(u64, 6), c.conn_flow.recv_total);
-    // Not for a stream over the limit, one of ours, or one too old to tell.
+    // Not for one too old to tell.
     c.streams.closed[2].end = 5000;
-    try r.deliver(4, &.{ resetFrame(6, 3), resetFrame(1, 3), resetFrame(4 * 1000, 3) }, io);
+    try r.deliver(4, &.{resetFrame(6, 3)}, io);
     try testing.expectEqual(@as(usize, 0), c.streams.count);
 }
 

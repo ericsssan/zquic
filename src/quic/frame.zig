@@ -7,6 +7,9 @@ const varint = @import("varint.zig");
 // Frame type codes
 // ---------------------------------------------------------------------------
 
+/// RFC 9000 §4.6: the highest number of streams of one type.
+pub const MAX_STREAM_COUNT = 1 << 60;
+
 pub const FrameType = enum(u8) {
     padding = 0x00,
     ping = 0x01,
@@ -305,11 +308,13 @@ pub fn parseFrame(buf: []const u8) !ParseResult {
         },
         0x12 => {
             const v = varint.decode(buf[pos..]) orelse return error.InvalidFrame;
+            if (v.value > MAX_STREAM_COUNT) return error.InvalidFrame;
             pos += v.len;
             return .{ .frame = .{ .max_streams_bidi = v.value }, .consumed = pos };
         },
         0x13 => {
             const v = varint.decode(buf[pos..]) orelse return error.InvalidFrame;
+            if (v.value > MAX_STREAM_COUNT) return error.InvalidFrame;
             pos += v.len;
             return .{ .frame = .{ .max_streams_uni = v.value }, .consumed = pos };
         },
@@ -424,11 +429,13 @@ pub fn parseFrame(buf: []const u8) !ParseResult {
         0x1e => return .{ .frame = .handshake_done, .consumed = pos },
         0x16 => {
             const v = varint.decode(buf[pos..]) orelse return error.InvalidFrame;
+            if (v.value > MAX_STREAM_COUNT) return error.InvalidFrame;
             pos += v.len;
             return .{ .frame = .{ .streams_blocked_bidi = v.value }, .consumed = pos };
         },
         0x17 => {
             const v = varint.decode(buf[pos..]) orelse return error.InvalidFrame;
+            if (v.value > MAX_STREAM_COUNT) return error.InvalidFrame;
             pos += v.len;
             return .{ .frame = .{ .streams_blocked_uni = v.value }, .consumed = pos };
         },

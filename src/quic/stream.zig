@@ -378,6 +378,10 @@ pub const Stream = struct {
     recv_buf: RingBuf(STREAM_BUF_SIZE),
     /// Maximum bytes the remote is allowed to send on this stream.
     recv_max: u64,
+    /// How far past the data read recv_max may go. At most STREAM_BUF_SIZE.
+    recv_window: u64 = STREAM_BUF_SIZE,
+    /// Part of the connection receive window this stream has given back.
+    recv_released: u64 = 0,
     /// Maximum bytes we are allowed to send on this stream (set by remote).
     send_max: u64,
 
@@ -621,14 +625,7 @@ pub const Stream = struct {
     /// Advances recv_max to reflect freed buffer space, allowing the remote to send more.
     pub fn read(self: *Stream, out: []u8) usize {
         const n = self.recv_buf.read(out);
-        if (n > 0) {
-            // recv_buf.rp is the total bytes consumed (monotonically increasing).
-            // New recv_max = consumed_so_far + STREAM_BUF_SIZE.
-            // Use @max to ensure recv_max is monotonically non-decreasing — the caller
-            // may have initialized recv_max to a larger value (e.g., from transport params).
-            const new_max = self.recv_buf.rp + STREAM_BUF_SIZE;
-            if (new_max > self.recv_max) self.recv_max = new_max;
-        }
+        if (n > 0) self.extendRecvMax();
         return n;
     }
 
@@ -637,10 +634,30 @@ pub const Stream = struct {
     /// Updates recv_max (flow control) so the remote can send more data.
     pub fn consumeRecv(self: *Stream, n: usize) void {
         self.recv_buf.consume(n);
-        if (n > 0) {
-            const new_max = self.recv_buf.rp + STREAM_BUF_SIZE;
-            if (new_max > self.recv_max) self.recv_max = new_max;
-        }
+        if (n > 0) self.extendRecvMax();
+    }
+
+    /// Set the receive window of a stream that has no data yet.
+    pub fn setRecvWindow(self: *Stream, window: u64) void {
+        self.recv_window = @min(window, STREAM_BUF_SIZE);
+        self.recv_max = self.recv_window;
+        self.last_sent_max_stream_data = self.recv_window;
+    }
+
+    /// Raise recv_max to a window past the data read, in steps of at least a
+    /// quarter of the window: each step is advertised, so the limit that is
+    /// enforced is the one the peer is told (RFC 9000 §4.1).
+    fn extendRecvMax(self: *Stream) void {
+        const new_max = self.recv_buf.rp + self.recv_window;
+        if (new_max > self.recv_max and new_max - self.recv_max >= self.recv_window / 4)
+            self.recv_max = new_max;
+    }
+
+    /// The limit to put in a MAX_STREAM_DATA frame: recv_max, raised to all
+    /// that has been read by now.
+    pub fn takeMaxStreamData(self: *Stream) u62 {
+        self.recv_max = @max(self.recv_max, self.recv_buf.rp + self.recv_window);
+        return @intCast(@min(self.recv_max, std.math.maxInt(u62)));
     }
 
     /// True when recv_max has grown significantly beyond what we last advertised.
@@ -648,7 +665,7 @@ pub const Stream = struct {
     /// (RFC 9000 §4.2: implementations SHOULD use a threshold).
     pub fn shouldSendMaxStreamData(self: *const Stream) bool {
         if (self.recv_max <= self.last_sent_max_stream_data) return false;
-        return self.recv_max - self.last_sent_max_stream_data >= STREAM_BUF_SIZE / 4;
+        return self.recv_max - self.last_sent_max_stream_data >= self.recv_window / 4;
     }
 
     /// Record that we sent `bytes` (advances send_offset).
@@ -1144,18 +1161,43 @@ test "stream: receiveData returns BufferFull when ring buffer is full" {
 test "stream: recv_max extends after read" {
     const testing = std.testing;
     var s = try Stream.init(4, SEND_BUF_SIZE);
-    const initial_max = s.recv_max; // STREAM_BUF_SIZE
+    const quarter = STREAM_BUF_SIZE / 4;
+    const data: [quarter]u8 = @splat('x');
+    try s.receiveData(0, &data, false);
+    var buf: [quarter]u8 = undefined;
 
-    // Receive some data
-    try s.receiveData(0, "hello world", false);
+    // Less than a quarter of the window read: the limit stays.
+    try testing.expectEqual(@as(usize, quarter - 1), s.read(buf[0 .. quarter - 1]));
+    try testing.expectEqual(@as(u64, STREAM_BUF_SIZE), s.recv_max);
 
-    var buf: [16]u8 = undefined;
-    const n = s.read(&buf);
-    try testing.expectEqual(@as(usize, 11), n);
+    // A quarter: consumed + STREAM_BUF_SIZE.
+    try testing.expectEqual(@as(usize, 1), s.read(&buf));
+    try testing.expectEqual(@as(u64, STREAM_BUF_SIZE + quarter), s.recv_max);
+}
 
-    // recv_max must grow: consumed (11) + STREAM_BUF_SIZE
-    try testing.expect(s.recv_max > initial_max);
-    try testing.expectEqual(STREAM_BUF_SIZE + @as(u64, 11), s.recv_max);
+test "stream: a smaller receive window is enforced and slides" {
+    const testing = std.testing;
+    var s = try Stream.init(4, SEND_BUF_SIZE);
+    defer s.deinit();
+    s.setRecvWindow(100);
+    try testing.expectEqual(@as(u64, 100), s.recv_max);
+    try testing.expect(!s.shouldSendMaxStreamData());
+
+    const data: [101]u8 = @splat('x');
+    try testing.expectError(error.FlowControlViolation, s.receiveData(0, &data, false));
+    try s.receiveData(0, data[0..100], false);
+    var buf: [100]u8 = undefined;
+    try testing.expectEqual(@as(usize, 100), s.read(&buf));
+    try testing.expectEqual(@as(u64, 200), s.recv_max);
+    try testing.expect(s.shouldSendMaxStreamData());
+}
+
+test "stream: the receive window is no larger than the buffer" {
+    const testing = std.testing;
+    var s = try Stream.init(4, SEND_BUF_SIZE);
+    defer s.deinit();
+    s.setRecvWindow(std.math.maxInt(u64));
+    try testing.expectEqual(@as(u64, STREAM_BUF_SIZE), s.recv_max);
 }
 
 test "ringbuf: wrap-around" {
@@ -1864,7 +1906,7 @@ test "stream: a consumed inline slice keeps later data in place" {
     s.recv_offset = 3;
     s.gap_list.fill(0, 3);
     s.consumeInline();
-    try testing.expectEqual(@as(u64, 3 + STREAM_BUF_SIZE), s.recv_max);
+    try testing.expectEqual(@as(usize, 3), s.recv_buf.rp);
     try s.receiveData(3, "def", true);
     var out: [8]u8 = undefined;
     try testing.expectEqualStrings("def", out[0..s.read(&out)]);
