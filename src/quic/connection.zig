@@ -337,7 +337,7 @@ pub const Config = struct {
     /// Receive window per stream, at most stream.STREAM_BUF_SIZE: larger values
     /// are advertised as that.
     initial_max_stream_data: u64 = flow_control.DEFAULT_MAX_STREAM_DATA,
-    /// Maximum idle timeout in nanoseconds (0 = disabled).
+    /// Local idle timeout in nanoseconds. Zero leaves the choice to the peer.
     idle_timeout_ns: u64 = 30_000_000_000, // 30s
     /// Time a handshake has to be confirmed (RFC 9001 §4.1.2), from the first
     /// datagram sent or received, before the connection is closed without a
@@ -894,8 +894,8 @@ pub fn Connection(comptime max_streams: usize) type {
         /// Deferred ACK flags: set when an ack-eliciting frame is received in an epoch.
         /// Flushed to encrypted ACK packets at the end of receive().
         pending_ack: [3]bool,
-        /// Cached idle timeout cast to i64 — computed once in accept() so receive() avoids
-        /// the @intCast/@min per packet. Zero when idle timeout is disabled.
+        /// Local idle timeout before negotiation, then the negotiated duration
+        /// before applying the PTO floor. Zero when idle timeout is disabled.
         idle_timeout_i64: i64,
 
         // Session resumption / 0-RTT state
@@ -1139,6 +1139,7 @@ pub fn Connection(comptime max_streams: usize) type {
             @memcpy(isci[0..scid_bytes.len], scid_bytes);
             const stream_window = streamRecvWindow(&config);
             var our_params = transport_params.TransportParams{
+                .max_idle_timeout_ms = advertisedIdleTimeoutMs(config.idle_timeout_ns),
                 .active_connection_id_limit = PEER_CID_LIMIT,
                 .initial_max_streams_bidi = @min(config.initial_max_streams_bidi, frame.MAX_STREAM_COUNT),
                 .initial_max_streams_uni = @min(config.initial_max_streams_uni, frame.MAX_STREAM_COUNT),
@@ -1363,7 +1364,7 @@ pub fn Connection(comptime max_streams: usize) type {
             // Before the first accepted packet there is no timer to refresh, but an
             // object that never gets one must still time out.
             if (self.hot.state == .idle and self.idle_deadline_ns == null and self.idle_timeout_i64 > 0) {
-                self.idle_deadline_ns = now_ns +| self.idle_timeout_i64;
+                self.idle_deadline_ns = self.idleDeadlineFrom(now_ns);
             }
 
             // Amplification limit: track bytes received before path validation. The
@@ -3135,7 +3136,7 @@ pub fn Connection(comptime max_streams: usize) type {
         fn onPacketAccepted(self: *Self, epoch: u8) void {
             if (self.rx.src == null) return;
             if (self.idle_timeout_i64 > 0) {
-                self.idle_deadline_ns = self.current_time_ns +| self.idle_timeout_i64;
+                self.idle_deadline_ns = self.idleDeadlineFrom(self.current_time_ns);
                 // The next ack-eliciting send may extend the deadline once more.
                 self.idle_sent_ae = false;
             }
@@ -3475,6 +3476,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 .server => |*s| {
                     if (s.state == .wait_client_hello) {
                         var our_params = transport_params.TransportParams{
+                            .max_idle_timeout_ms = advertisedIdleTimeoutMs(self.config.idle_timeout_ns),
                             .active_connection_id_limit = PEER_CID_LIMIT,
                             .initial_max_streams_bidi = self.local_max_streams_bidi,
                             .initial_max_streams_uni = self.local_max_streams_uni,
@@ -3575,7 +3577,9 @@ pub fn Connection(comptime max_streams: usize) type {
                     return err;
                 };
                 self.peer_tp_validated = true;
-                self.applyPeerSendLimits(self.tls_state.peerTransportParams());
+                const params = self.tls_state.peerTransportParams();
+                self.applyPeerSendLimits(params);
+                self.applyPeerIdleTimeout(params.max_idle_timeout_ms);
             }
 
             // Derive Handshake keys once. After confirmation they were discarded
@@ -3862,6 +3866,37 @@ pub fn Connection(comptime max_streams: usize) type {
                     self.pending_handshake_done = true;
                 };
             }
+        }
+
+        fn advertisedIdleTimeoutMs(timeout_ns: u64) u64 {
+            // Round up to milliseconds so a positive timeout never advertises zero.
+            const ns = @min(timeout_ns, @as(u64, std.math.maxInt(i64)));
+            return (ns + std.time.ns_per_ms - 1) / std.time.ns_per_ms;
+        }
+
+        fn applyPeerIdleTimeout(self: *Self, peer_ms: u64) void {
+            const local_ms = advertisedIdleTimeoutMs(self.config.idle_timeout_ns);
+            const timeout_ms = if (local_ms == 0 or peer_ms == 0)
+                @max(local_ms, peer_ms)
+            else
+                @min(local_ms, peer_ms);
+            const timeout_ns = timeout_ms *| std.time.ns_per_ms;
+            self.idle_timeout_i64 = @intCast(@min(timeout_ns, std.math.maxInt(i64)));
+
+            // Apply the new duration to the packet that delivered the parameters.
+            if (self.rx.src != null) {
+                self.idle_deadline_ns = if (self.idle_timeout_i64 > 0)
+                    self.idleDeadlineFrom(self.current_time_ns)
+                else
+                    null;
+            }
+        }
+
+        fn idleDeadlineFrom(self: *const Self, now_ns: i64) i64 {
+            // RFC 9000 §10.1: use the current RTT-based PTO when arming the timer.
+            const floor_ns = self.loss.rtt.ptoBase(self.cached_max_ack_delay_ns) *| 3;
+            const floor: i64 = @intCast(@min(floor_ns, std.math.maxInt(i64)));
+            return now_ns +| @max(self.idle_timeout_i64, floor);
         }
 
         /// Take over the limits of the peer on what we send (RFC 9000 §4, §7.4).
@@ -4872,7 +4907,7 @@ pub fn Connection(comptime max_streams: usize) type {
             // send since the last receive.  Subsequent sends (PTO probes, retransmits,
             // PINGs) into a silent peer must not keep pushing the idle deadline forward.
             if (self.idle_timeout_i64 > 0 and !self.idle_sent_ae) {
-                self.idle_deadline_ns = self.current_time_ns +| self.idle_timeout_i64;
+                self.idle_deadline_ns = self.idleDeadlineFrom(self.current_time_ns);
                 self.idle_sent_ae = true;
             }
 
@@ -7167,6 +7202,41 @@ pub fn Connection(comptime max_streams: usize) type {
             return .{ .raw = odcid_raw, .len = odcid_len };
         }
     };
+}
+
+test "negotiated idle deadline: omitted peer value leaves the local timeout in effect" {
+    const ms = std.time.ns_per_ms;
+    const now = 1000 * ms;
+    var conn = try Connection(16).accept(.{ .idle_timeout_ns = 6000 * ms }, std.testing.io);
+    defer conn.deinit();
+    conn.current_time_ns = now;
+    conn.rx.src = .{ .v4 = .{ .addr = .{ 127, 0, 0, 1 }, .port = 12345 } };
+    const peer = try transport_params.decode(&.{});
+    conn.applyPeerIdleTimeout(peer.max_idle_timeout_ms);
+    try std.testing.expectEqual(@as(?i64, now + 6000 * ms), conn.idle_deadline_ns);
+}
+
+test "negotiated idle deadline: rearming applies three current PTOs" {
+    const ms = std.time.ns_per_ms;
+    const now = 1000 * ms;
+    var conn = try Connection(16).accept(.{ .idle_timeout_ns = 10 * ms }, std.testing.io);
+    defer conn.deinit();
+    conn.current_time_ns = now;
+    conn.rx.src = .{ .v4 = .{ .addr = .{ 127, 0, 0, 1 }, .port = 12345 } };
+    conn.loss.rtt.smoothed_rtt = 40 * ms;
+    conn.loss.rtt.rtt_var = 5 * ms;
+    conn.applyPeerIdleTimeout(5);
+    // PTO = 40ms + 4 × 5ms + 25ms.
+    try std.testing.expectEqual(@as(?i64, now + 255 * ms), conn.idle_deadline_ns);
+
+    conn.current_time_ns += ms;
+    conn.loss.rtt.smoothed_rtt = 50 * ms;
+    conn.onPacketAccepted(2);
+    try std.testing.expectEqual(@as(?i64, now + 286 * ms), conn.idle_deadline_ns);
+    conn.tick(now + 286 * ms - 1);
+    try std.testing.expect(!conn.isClosed());
+    conn.tick(now + 286 * ms);
+    try std.testing.expect(conn.isClosed());
 }
 
 test "stateless reset: the token of a server with an empty connection ID is kept" {

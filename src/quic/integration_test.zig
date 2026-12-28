@@ -309,6 +309,54 @@ test "close: idle timeout transitions to closed" {
     try testing.expect(server.hot.state == .closed);
 }
 
+test "negotiated idle deadline: both endpoints use the smaller nonzero timeout" {
+    try expectPairIdleDeadline(6, 12, 6);
+    try expectPairIdleDeadline(12, 6, 6);
+}
+
+test "negotiated idle deadline: either endpoint can advertise zero" {
+    try expectPairIdleDeadline(0, 6, 6);
+    try expectPairIdleDeadline(6, 0, 6);
+}
+
+test "negotiated idle deadline: both endpoints advertise zero" {
+    try expectPairIdleDeadline(0, 0, 0);
+}
+
+fn expectPairIdleDeadline(client_seconds: u64, server_seconds: u64, expected_seconds: i64) !void {
+    const testing = std.testing;
+    const io = testing.io;
+    const second = std.time.ns_per_s;
+    var sim = NetSim.init(.{ .delay_ns = std.time.ns_per_ms, .seed = 91 });
+    var server = try Connection(16).accept(.{ .idle_timeout_ns = server_seconds * second }, io);
+    defer server.deinit();
+    var client = try Connection(16).connect(.{
+        .idle_timeout_ns = client_seconds * second,
+        .insecure_skip_server_verification = true,
+    }, io);
+    defer client.deinit();
+    const start = sim.now_ns;
+    try testing.expect(try sim.runPairHandshake(&client, &server, io));
+    try sim.runPairFor(&client, &server, io, 100 * std.time.ns_per_ms);
+    try testing.expect(client.handshake_confirmed and server.handshake_confirmed);
+
+    for ([_]*Connection(16){ &client, &server }) |endpoint| {
+        if (expected_seconds == 0) {
+            try testing.expectEqual(@as(?i64, null), endpoint.idle_deadline_ns);
+            endpoint.tick(sim.now_ns + 12 * second);
+            try testing.expect(endpoint.isEstablished());
+            continue;
+        }
+        const interval = expected_seconds * second;
+        const deadline = endpoint.idle_deadline_ns orelse return error.MissingIdleDeadline;
+        try testing.expect(deadline >= start + interval and deadline <= sim.now_ns + interval);
+        endpoint.tick(deadline - 1);
+        try testing.expect(endpoint.isEstablished());
+        endpoint.tick(deadline);
+        try testing.expect(endpoint.isClosed());
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Flow control tests
 // ---------------------------------------------------------------------------
