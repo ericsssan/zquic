@@ -171,6 +171,9 @@ pub const CRYPTO_STAGE_FRAG = 1400;
 const MAX_PENDING_RETX = 128;
 /// Datagrams a PTO sends before the handshake is confirmed (RFC 9002 §6.2.4).
 const PTO_PROBES = 2;
+const MAX_IDLE_PTO_PROBES = 30;
+/// Keep short-header probes above common peer stateless reset size thresholds.
+const MIN_APP_PROBE_PAYLOAD = 21;
 comptime {
     if (MAX_PENDING_RETX > std.math.maxInt(u8))
         @compileError("MAX_PENDING_RETX exceeds u8 range; update stream_pending_retx_count and crypto_pending_retx_count to u16");
@@ -598,9 +601,8 @@ pub fn Connection(comptime max_streams: usize) type {
 
         /// Stream ID with an active inline borrow (at most one at a time).
         inline_borrow_stream: ?u62 = null,
-        /// Consecutive idle PTO PINGs sent (no real data to probe).
-        /// Capped at 2 to prevent infinite PING flood after transfers complete.
-        /// Reset to 0 when real stream data is sent.
+        /// Consecutive PTO probes without stream data, including credit probes.
+        /// Reset when stream data makes progress.
         idle_ping_count: u8 = 0,
 
         // Peer stream limits (updated by MAX_STREAMS frames and transport params)
@@ -621,6 +623,9 @@ pub fn Connection(comptime max_streams: usize) type {
         // Pending MAX_STREAMS frames to send when slots become available (RFC 9000 §4.6)
         pending_max_streams_bidi: ?u62 = null,
         pending_max_streams_uni: ?u62 = null,
+        acked_max_data: u62 = 0,
+        acked_max_streams_bidi: u62 = 0,
+        acked_max_streams_uni: u62 = 0,
 
         // Per-stream flow control limits advertised by the peer (RFC 9000 §7.3, §18.2).
         // initial_max_stream_data_bidi_local: the peer's send limit on bidi streams they initiate
@@ -1939,13 +1944,10 @@ pub fn Connection(comptime max_streams: usize) type {
                                         // bytes, so the idle-PING cap must NOT apply while a stream
                                         // still has unacked data.
                                         if (!self.probeStalledStreamTail()) {
-                                            // Truly idle (no unacked stream data): PING, capped.
-                                            // Without this guard, PTO sends infinite PINGs after all
-                                            // transfers complete: each PING creates in-flight state →
-                                            // PTO fires → PING → loop. Cap at 30 consecutive idle
-                                            // PINGs, then reschedule PTO to a 5s future deadline.
-                                            if (self.idle_ping_count < 30) {
-                                                self.queuePing() catch {};
+                                            // An outstanding credit update can unblock the peer.
+                                            // Share the idle probe budget with PINGs.
+                                            if (self.idle_ping_count < MAX_IDLE_PTO_PROBES) {
+                                                if (!self.probeFlowCredit()) self.queuePing() catch {};
                                                 self.idle_ping_count += 1;
                                             } else {
                                                 // PTO fired but no probe sent: advance deadline to
@@ -3268,11 +3270,7 @@ pub fn Connection(comptime max_streams: usize) type {
                     },
                     .max_data => |v| self.conn_flow.updateSendMax(v),
                     .max_stream_data => |f| {
-                        try self.checkStreamFrame(f.stream_id, .our_data);
-                        self.openNamedStream(f.stream_id) catch |err| switch (err) {
-                            error.BufferFull => self.noteUnrecorded(epoch),
-                            else => return err,
-                        };
+                        if (!try self.recordNamedStream(f.stream_id, .our_data, epoch)) continue;
                         if (self.streams.get(f.stream_id)) |st| {
                             // RFC 9000 §4.2: flow control limits are monotonically increasing.
                             const new_max: u64 = f.max_data;
@@ -3308,14 +3306,7 @@ pub fn Connection(comptime max_streams: usize) type {
                         }
                     },
                     .reset_stream => |rs| {
-                        try self.checkStreamFrame(rs.stream_id, .peer_data);
-                        self.openNamedStream(rs.stream_id) catch |err| switch (err) {
-                            error.BufferFull => {
-                                self.noteUnrecorded(epoch);
-                                continue;
-                            },
-                            else => return err,
-                        };
+                        if (!try self.recordNamedStream(rs.stream_id, .peer_data, epoch)) continue;
                         if (self.streams.get(rs.stream_id)) |st| {
                             // RFC 9000 §4.5: bytes promised by the sender (up to final_size)
                             // must be charged against the connection-level flow control window
@@ -3338,16 +3329,7 @@ pub fn Connection(comptime max_streams: usize) type {
                         } });
                     },
                     .stop_sending => |ss| {
-                        try self.checkStreamFrame(ss.stream_id, .our_data);
-                        self.openNamedStream(ss.stream_id) catch |err| switch (err) {
-                            error.BufferFull => {
-                                self.noteUnrecorded(epoch);
-                                continue;
-                            },
-                            // No slot for another stream of the peer.
-                            error.TooManyStreams => continue,
-                            else => return err,
-                        };
+                        if (!try self.recordNamedStream(ss.stream_id, .our_data, epoch)) continue;
                         if (self.streams.get(ss.stream_id)) |st| {
                             if (st.pending_reset == null) self.pending_reset_count +|= 1;
                             st.onStopSendingReceived(ss.error_code);
@@ -3375,16 +3357,7 @@ pub fn Connection(comptime max_streams: usize) type {
                     // control, respond with updated credits on the next tick().
                     .data_blocked => self.pending_max_data = true,
                     .stream_data_blocked => |sdb| {
-                        try self.checkStreamFrame(sdb.stream_id, .peer_data);
-                        self.openNamedStream(sdb.stream_id) catch |err| switch (err) {
-                            error.BufferFull => {
-                                self.noteUnrecorded(epoch);
-                                continue;
-                            },
-                            // No slot for another stream of the peer.
-                            error.TooManyStreams => continue,
-                            else => return err,
-                        };
+                        if (!try self.recordNamedStream(sdb.stream_id, .peer_data, epoch)) continue;
                         if (self.streams.get(sdb.stream_id)) |st| {
                             // Reset watermark so flushPendingMaxStreamData() sends
                             // a fresh MAX_STREAM_DATA frame on the next tick().
@@ -3943,10 +3916,12 @@ pub fn Connection(comptime max_streams: usize) type {
             return stream_id >> 2 >= limit;
         }
 
+        const StreamFrameDirection = enum { peer_data, our_data };
+
         /// Whether the peer may name `stream_id` in a frame about the data it sends
         /// (RESET_STREAM, STREAM_DATA_BLOCKED) or the data we send (MAX_STREAM_DATA,
         /// STOP_SENDING) (RFC 9000 §19.4, §19.5, §19.10, §19.13).
-        fn checkStreamFrame(self: *Self, stream_id: u62, about: enum { peer_data, our_data }) !void {
+        fn checkStreamFrame(self: *Self, stream_id: u62, about: StreamFrameDirection) !void {
             const peer = self.openedByPeer(stream_id);
             // A unidirectional stream carries data one way only.
             if (stream_id & 2 != 0 and peer != (about == .peer_data)) return error.StreamStateError;
@@ -4054,17 +4029,13 @@ pub fn Connection(comptime max_streams: usize) type {
         /// RESET_STREAM, STREAM_DATA_BLOCKED, MAX_STREAM_DATA or STOP_SENDING can
         /// arrive before any data of its stream, and then it opens the stream
         /// (RFC 9000 §3.2). So can one for a stream of
-        /// ours that is open because we opened a higher-numbered one. Returns
-        /// error.BufferFull when the table has no slot for such a stream of ours.
-        fn openNamedStream(self: *Self, stream_id: u62) !void {
-            const peer = self.openedByPeer(stream_id);
-            if (peer) {
-                if (!self.withinStreamLimit(stream_id)) return;
-            } else if (!self.openedByUs(stream_id)) return;
-            if (self.streams.get(stream_id) != null or self.streams.wasClosed(stream_id) or
-                self.streams.beforeClosedWindow(stream_id)) return;
-            _ = (try self.openStream(stream_id)) orelse
-                return if (peer) error.TooManyStreams else error.BufferFull;
+        /// ours that is open because we opened a higher-numbered one.
+        fn recordNamedStream(self: *Self, stream_id: u62, about: StreamFrameDirection, epoch: u8) !bool {
+            try self.checkStreamFrame(stream_id, about);
+            if (self.streams.wasClosed(stream_id) or self.streams.beforeClosedWindow(stream_id)) return true;
+            if (try self.openStream(stream_id) != null) return true;
+            self.noteUnrecorded(epoch);
+            return false;
         }
 
         /// Charge `bytes` to the connection receive window.
@@ -4199,6 +4170,7 @@ pub fn Connection(comptime max_streams: usize) type {
             // still alive, then close streams whose FIN was acknowledged. Without this
             // ordering, processAckedFrames would free a stream slot (on FIN ACK) before
             // processLostFrames could retransmit an earlier lost data packet for that stream.
+            self.ackFlowCredit(&result);
             self.processLostFrames(result);
             self.processAckedFrames(result);
             // Retransmissions that processLostFrames deferred (lost bytes exceeded
@@ -4294,6 +4266,22 @@ pub fn Connection(comptime max_streams: usize) type {
         // -----------------------------------------------------------------------
         // Retransmission helpers (Step 4)
         // -----------------------------------------------------------------------
+
+        /// Record credit ACKs before processing losses from the same ACK frame.
+        /// An acknowledged probe supersedes the original advertisement.
+        fn ackFlowCredit(self: *Self, result: *const loss_recovery_mod.AckResult) void {
+            for (result.acked_frames[0..result.acked_frame_count]) |*fi| {
+                for (fi.frames[0..fi.count]) |info| switch (info) {
+                    .max_data => |v| self.acked_max_data = @max(self.acked_max_data, v),
+                    .max_streams_bidi => |v| self.acked_max_streams_bidi = @max(self.acked_max_streams_bidi, v),
+                    .max_streams_uni => |v| self.acked_max_streams_uni = @max(self.acked_max_streams_uni, v),
+                    .max_stream_data => |m| if (self.streams.get(m.stream_id)) |st| {
+                        st.acked_max_stream_data = @max(st.acked_max_stream_data, m.max_data);
+                    },
+                    else => {},
+                };
+            }
+        }
 
         pub fn processAckedFrames(self: *Self, result: loss_recovery_mod.AckResult) void {
             for (result.acked_frames[0..result.acked_frame_count]) |fi| {
@@ -4454,15 +4442,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 .handshake_done => {
                     self.pending_handshake_done = true;
                 },
-                .max_data => {
-                    self.pending_max_data = true;
-                },
-                .max_streams_bidi => |max_bidi| {
-                    self.pending_max_streams_bidi = max_bidi;
-                },
-                .max_streams_uni => |max_uni| {
-                    self.pending_max_streams_uni = max_uni;
-                },
+                .max_data, .max_streams_bidi, .max_streams_uni, .max_stream_data => self.retryFlowCredit(frame_info),
                 .ping => {
                     self.queuePing() catch return !admitted;
                 },
@@ -4491,13 +4471,58 @@ pub fn Connection(comptime max_streams: usize) type {
                 .retire_connection_id => |seq| {
                     if (self.findCidRetirement(seq)) |slot| slot.*.?.state = .pending;
                 },
-                .max_stream_data => |m| if (self.streams.get(m.stream_id)) |st| {
-                    // Re-advertise unless a newer limit was already queued.
-                    if (st.last_sent_max_stream_data == m.max_data) st.last_sent_max_stream_data = 0;
-                },
                 .none => {},
             }
             return true;
+        }
+
+        fn needsFlowCreditRetry(self: *Self, info: loss_recovery_mod.FrameInfo) bool {
+            return switch (info) {
+                .max_data => |v| v > self.acked_max_data,
+                .max_streams_bidi => |v| v > self.acked_max_streams_bidi,
+                .max_streams_uni => |v| v > self.acked_max_streams_uni,
+                .max_stream_data => |m| if (self.streams.get(m.stream_id)) |st|
+                    st.final_size == null and m.max_data > st.acked_max_stream_data and
+                        st.last_sent_max_stream_data == m.max_data
+                else
+                    false,
+                else => false,
+            };
+        }
+
+        fn retryFlowCredit(self: *Self, info: loss_recovery_mod.FrameInfo) void {
+            if (!self.needsFlowCreditRetry(info)) return;
+            switch (info) {
+                .max_data => self.pending_max_data = true,
+                .max_streams_bidi => self.pending_max_streams_bidi = self.local_max_streams_bidi,
+                .max_streams_uni => self.pending_max_streams_uni = self.local_max_streams_uni,
+                .max_stream_data => |m| self.streams.get(m.stream_id).?.last_sent_max_stream_data = 0,
+                else => unreachable,
+            }
+        }
+
+        /// When no stream data needs probing, retransmit the credit in one
+        /// outstanding packet. A PTO does not declare the original packet lost.
+        fn probeFlowCredit(self: *Self) bool {
+            const table = &self.loss.sent;
+            if (table.valid_per_epoch[2] == 0) return false;
+            const start = loss_recovery_mod.SentPacketTable.EPOCH_OFFSETS[2];
+            var oldest: ?usize = null;
+            for (table.slots[start..], start..) |slot, idx| {
+                if (!slot.valid or !slot.in_flight) continue;
+                if (oldest) |other| if (slot.pn >= table.slots[other].pn) continue;
+                const fi = &table.frame_info[idx];
+                for (fi.frames[0..fi.count]) |info| {
+                    if (!self.needsFlowCreditRetry(info)) continue;
+                    oldest = idx;
+                    break;
+                }
+            }
+            const fi = &table.frame_info[oldest orelse return false];
+            for (fi.frames[0..fi.count]) |info| self.retryFlowCredit(info);
+            const before = self.sq_tail;
+            _ = self.flushControlPacket(MIN_APP_PROBE_PAYLOAD) catch return false;
+            return self.sq_tail != before;
         }
 
         /// Note that a STREAM frame has to be sent again. Never forgets one: ranges
@@ -5130,16 +5155,8 @@ pub fn Connection(comptime max_streams: usize) type {
         }
 
         pub fn queuePing(self: *Self) !void {
-            var pos: usize = 0;
-            pos += frame.encodeFrame(self.pkt_scratch[pos..], .ping);
-            // Pad so the total packet exceeds peer stateless-reset thresholds.
-            // RFC 9000 §10.3.1: endpoints MUST NOT send stateless resets for packets
-            // smaller than MinStatelessResetSize (42 bytes in quic-go). Payload bytes
-            // needed: > 42 - 1(first_byte) - cid_mod.len(DCID) - 4(PN) - 16(AEAD) = 13.
-            const min_payload = 21; // 1 PING + 20 PADDING: total packet > 42-byte peer stateless-reset threshold
-            if (pos < min_payload) {
-                pos += frame.encodeFrame(self.pkt_scratch[pos..], .{ .padding = min_payload - pos });
-            }
+            var pos = frame.encodeFrame(&self.pkt_scratch, .ping);
+            pos += frame.encodeFrame(self.pkt_scratch[pos..], .{ .padding = MIN_APP_PROBE_PAYLOAD - pos });
             var fi = loss_recovery_mod.SentFrameInfo{};
             fi.frames[0] = .ping;
             fi.count = 1;
@@ -6620,7 +6637,12 @@ pub fn Connection(comptime max_streams: usize) type {
         /// MAX_DATA: tracked in SentFrameInfo (loss recovery sets pending_max_data on loss).
         /// MAX_STREAM_DATA: tracked too; on loss the watermark is reset so it is sent again.
         pub fn flushControlFrames(self: *Self) !void {
-            if (self.app_keys == null) return;
+            while (try self.flushControlPacket(0)) {}
+        }
+
+        /// Queue one batch of credit updates. Returns true if more updates are due.
+        fn flushControlPacket(self: *Self, min_payload: usize) !bool {
+            if (self.app_keys == null) return false;
 
             // Leave room for Short Header (~13 bytes) + AEAD tag (16 bytes).
             // Use MAX_SEND_PACKET_SIZE (not MAX_PACKET_SIZE) since pkt_scratch is
@@ -6697,7 +6719,10 @@ pub fn Connection(comptime max_streams: usize) type {
                 has_ack_eliciting = true;
             }
 
-            if (fpos == 0) return; // nothing to send
+            if (fpos == 0) return false;
+            if (fpos < min_payload) {
+                fpos += frame.encodeFrame(self.pkt_scratch[fpos..], .{ .padding = min_payload - fpos });
+            }
             _ = try self.sendShortHeaderPacket(fpos, fi, has_ack_eliciting);
             for (fi.frames[0..fi.count]) |info| switch (info) {
                 .max_data => self.pending_max_data = false,
@@ -6708,7 +6733,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 },
                 else => unreachable,
             };
-            if (more) try self.flushControlFrames();
+            return more;
         }
 
         // -----------------------------------------------------------------------

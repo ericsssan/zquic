@@ -424,6 +424,7 @@ pub const Stream = struct {
     /// Last recv_max value advertised to the peer via MAX_STREAM_DATA.
     /// When recv_max grows beyond this, a new MAX_STREAM_DATA frame is needed.
     last_sent_max_stream_data: u64,
+    acked_max_stream_data: u62 = 0,
     /// Gap list for out-of-order reassembly (RFC 9000 §2.2).
     /// Tracks missing byte ranges within the current receive window.
     gap_list: GapList,
