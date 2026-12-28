@@ -834,6 +834,95 @@ test "stream table: a full table still serves the streams in it" {
     try testing.expectEqualStrings("new", out[0..c.streamRecv(64, &out)]);
 }
 
+test "stream control: ACK follows recording in the stream table" {
+    const io = testing.io;
+    const controls = [_]frame.Frame{
+        .{ .max_stream_data = .{ .stream_id = 0, .max_data = 1024 } },
+        resetFrame(0, 0),
+        .{ .stop_sending = .{ .stream_id = 0, .error_code = 0 } },
+        .{ .stream_data_blocked = .{ .stream_id = 0, .max = stream_mod.STREAM_BUF_SIZE } },
+    };
+    for (controls) |control| {
+        const r = try Receiver.create(io);
+        defer r.destroy();
+        const c = &r.conn;
+        c.pmtud_next_probe_ns = std.math.maxInt(i64);
+        for (0..16) |i| try c.streamSend(@intCast(4 * i + 3), "", true);
+        try testing.expectEqual(@as(usize, 16), c.streams.count);
+        try r.deliver(0, &.{control}, io);
+        try testing.expect(!try r.acked(0));
+        try testing.expect(c.streams.get(0) == null);
+        try testing.expectEqual(@as(usize, 16), c.streams.count);
+
+        // Acknowledging a FIN frees a slot for the retransmitted control frame.
+        try ackPacket(c, 0);
+        try testing.expectEqual(@as(usize, 15), c.streams.count);
+        try r.deliver(1, &.{control}, io);
+        try testing.expect(try r.acked(1));
+        try testing.expect(c.streams.get(0) != null);
+    }
+}
+
+test "flow credit: PTO probes pending credit and an ACK ends recovery" {
+    const r = try Receiver.create(testing.io);
+    defer r.destroy();
+    const c = &r.conn;
+    c.pmtud_next_probe_ns = std.math.maxInt(i64);
+    c.handshake_confirmed = true;
+    const st = (try c.streams.getOrCreate(0)).?;
+    st.recv_max += st.recv_window / 4;
+    c.conn_flow.recv_max += 1024;
+    c.pending_max_data = true;
+    c.local_max_streams_bidi += 1;
+    c.local_max_streams_uni += 1;
+    c.pending_max_streams_bidi = c.local_max_streams_bidi;
+    c.pending_max_streams_uni = c.local_max_streams_uni;
+    try c.flushControlFrames();
+
+    var wire: [1500]u8 = undefined;
+    const original = c.sq_meta[c.sq_head & (conn_mod.SEND_QUEUE_DEPTH - 1)];
+    try testing.expectEqual(@as(usize, 4), original.frame_info.count);
+    try testing.expect(c.send(&wire, r.now) > 0);
+    const due = c.pto_deadline_ns.?;
+    c.tick(due - 1);
+    try testing.expectEqual(@as(usize, 0), c.sendQueueLen());
+    c.tick(due);
+    try testing.expectEqual(@as(usize, 1), c.sendQueueLen());
+    const probe = c.sq_meta[c.sq_head & (conn_mod.SEND_QUEUE_DEPTH - 1)];
+    try testing.expectEqualDeep(original.frame_info, probe.frame_info);
+    try testing.expect(c.send(&wire, due) > 0);
+    try ackPacket(c, probe.pn);
+    c.tick(c.pto_deadline_ns orelse c.time_loss_alarm_ns orelse due + 1);
+    try testing.expectEqual(@as(usize, 0), c.sendQueueLen());
+    try testing.expect(c.pto_deadline_ns == null);
+}
+
+test "flow credit: a probe preserves the idle deadline" {
+    const r = try Receiver.create(testing.io);
+    defer r.destroy();
+    const c = &r.conn;
+    c.pmtud_next_probe_ns = std.math.maxInt(i64);
+    c.handshake_confirmed = true;
+    c.pending_max_data = true;
+    try c.flushControlFrames();
+    var wire: [1500]u8 = undefined;
+    try testing.expect(c.send(&wire, r.now) > 0);
+
+    const idle = c.idle_deadline_ns.?;
+    const due = c.pto_deadline_ns.?;
+    try testing.expect(due < idle);
+    c.idle_ping_count = 29;
+    c.tick(due);
+    try testing.expectEqual(@as(u8, 30), c.idle_ping_count);
+    try testing.expect(c.send(&wire, due) > 0);
+    c.tick(c.pto_deadline_ns.?);
+    try testing.expectEqual(@as(usize, 0), c.sendQueueLen());
+    try testing.expectEqual(idle, c.idle_deadline_ns.?);
+    c.tick(idle);
+    try testing.expect(c.isClosed());
+    try testing.expect(c.nextTimeout() == null);
+}
+
 test "stream reset: unread data is dropped until the peer has ended its side" {
     const io = testing.io;
     const total = 100_000;
