@@ -214,9 +214,19 @@ pub fn checkSentByClient(params: TransportParams) error{TransportParameterError}
 /// Decode transport parameters from `buf`.
 /// Unknown parameter IDs are silently skipped (RFC 9000 §18.1).
 /// Duplicate known parameter IDs are rejected per RFC 9000 §18.1.
-/// Parameters absent from `buf` retain their default values.
+/// A parameter absent from `buf` has the value RFC 9000 §18.2 gives it, which for
+/// the flow control and stream limits is 0. The defaults of the TransportParams
+/// fields are what an endpoint advertises, not what absence means.
 pub fn decode(buf: []const u8) !TransportParams {
-    var params = TransportParams{};
+    var params = TransportParams{
+        .max_idle_timeout_ms = 0,
+        .initial_max_data = 0,
+        .initial_max_stream_data_bidi_local = 0,
+        .initial_max_stream_data_bidi_remote = 0,
+        .initial_max_stream_data_uni = 0,
+        .initial_max_streams_bidi = 0,
+        .initial_max_streams_uni = 0,
+    };
     var pos: usize = 0;
     // Bitmask tracking which known parameter IDs have been seen.
     // bit 0 for ID 0x00, bits 1-15 for IDs 0x01..0x0f, bit 16 for ID 0x10
@@ -465,14 +475,21 @@ test "transport_params: stateless_reset_token only encoded when non-null" {
     try testing.expect(n_with > n_without);
 }
 
-test "transport_params: empty input decodes to defaults" {
+test "transport_params: absent parameters have the values of RFC 9000 §18.2" {
     const testing = std.testing;
-    const defaults = TransportParams{};
     const decoded = try decode(&.{});
 
-    try testing.expectEqual(defaults.max_idle_timeout_ms, decoded.max_idle_timeout_ms);
-    try testing.expectEqual(defaults.initial_max_data, decoded.initial_max_data);
-    try testing.expectEqual(defaults.initial_max_streams_bidi, decoded.initial_max_streams_bidi);
+    try testing.expectEqual(@as(u64, 0), decoded.max_idle_timeout_ms);
+    try testing.expectEqual(@as(u64, 0), decoded.initial_max_data);
+    try testing.expectEqual(@as(u64, 0), decoded.initial_max_stream_data_bidi_local);
+    try testing.expectEqual(@as(u64, 0), decoded.initial_max_stream_data_bidi_remote);
+    try testing.expectEqual(@as(u64, 0), decoded.initial_max_stream_data_uni);
+    try testing.expectEqual(@as(u64, 0), decoded.initial_max_streams_bidi);
+    try testing.expectEqual(@as(u64, 0), decoded.initial_max_streams_uni);
+    try testing.expectEqual(@as(u64, 65527), decoded.max_udp_payload_size);
+    try testing.expectEqual(@as(u64, 3), decoded.ack_delay_exponent);
+    try testing.expectEqual(@as(u64, 25), decoded.max_ack_delay_ms);
+    try testing.expectEqual(@as(u64, 2), decoded.active_connection_id_limit);
     try testing.expect(decoded.stateless_reset_token == null);
     try testing.expect(!decoded.disable_active_migration);
 }
@@ -558,9 +575,8 @@ test "transport_params: unknown IDs are not subject to duplicate check" {
     pos += 1;
 
     const decoded = try decode(buf[0..pos]);
-    // Defaults should remain
-    const defaults = TransportParams{};
-    try testing.expectEqual(defaults.initial_max_data, decoded.initial_max_data);
+    // No known parameter was given.
+    try testing.expectEqual(@as(u64, 0), decoded.initial_max_data);
 }
 
 test "transport_params: ack_delay_exponent > 20 returns error" {
@@ -651,10 +667,9 @@ test "transport_params: exactly 64 params is accepted" {
         pos += varint.encode(buf[pos..], 0x55 + @as(u62, @intCast(i)) * 2);
         pos += varint.encode(buf[pos..], 0); // zero-length unknown param
     }
-    // Must not error — 64 is exactly at the limit; unknown params leave known defaults intact.
+    // Must not error — 64 is exactly at the limit; unknown params set no known one.
     const params = try decode(buf[0..pos]);
-    const defaults: TransportParams = .{};
-    try testing.expectEqual(defaults.initial_max_data, params.initial_max_data);
+    try testing.expectEqual(@as(u64, 0), params.initial_max_data);
 }
 
 test "transport_params: initial_source_connection_id round-trip" {

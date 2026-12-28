@@ -234,9 +234,10 @@ test "flow control receive: a larger window follows in MAX_DATA" {
     const s = try Server.create(.{ .initial_max_data = 600 }, .{});
     defer s.destroy();
     try s.deliver(streamData(0, 0, DATA[0..450]));
-    try testing.expect(s.conn.pending_max_data);
-    try testing.expectEqual(@as(u64, 1200), s.conn.conn_flow.recv_max);
-    try s.deliver(streamData(4, 0, DATA[0..700]));
+    var out: [450]u8 = undefined;
+    try testing.expectEqual(@as(usize, 450), s.conn.streamRecv(0, &out));
+    try testing.expectEqual(@as(u64, 1050), s.conn.conn_flow.recv_max);
+    try s.deliver(streamData(4, 0, DATA[0..600]));
 }
 
 test "flow control receive: a stream beyond its window closes the connection" {
@@ -428,4 +429,249 @@ test "receive buffer: two connections share one buffer" {
     try b.transfer(&rx, 'b', 1000);
     try a.expectRead(&@as([1000]u8, @splat('a')));
     try b.expectRead(&@as([1000]u8, @splat('b')));
+}
+
+// -- Limits the peer leaves out (RFC 9000 §18.2) -----------------------------
+
+test "flow control send: a limit the peer leaves out is 0 until a frame raises it" {
+    const s = try Server.create(.{}, .{ .max_data = 0, .bidi_local = 0, .bidi_remote = 0, .uni = 0, .streams_bidi = 0, .streams_uni = 0 });
+    defer s.destroy();
+    try s.deliver(streamData(0, 0, "request"));
+    try s.expectRoom(0, 0);
+    try testing.expectEqual(@as(u64, 0), s.conn.streamSendCredit(1));
+    try testing.expectError(error.TooManyStreams, s.conn.streamSend(1, "x", false));
+    try testing.expectEqual(@as(u64, 0), s.conn.streamSendCredit(3));
+    try testing.expectError(error.TooManyStreams, s.conn.streamSend(3, "x", false));
+
+    try s.deliver(.{ .max_data = 100 });
+    try s.deliver(.{ .max_stream_data = .{ .stream_id = 0, .max_data = 40 } });
+    try s.expectRoom(0, 40);
+    try s.deliver(.{ .max_streams_bidi = 1 });
+    try s.deliver(.{ .max_streams_uni = 1 });
+    for ([_]u62{ 1, 3 }) |id| {
+        try testing.expectError(error.StreamNotWritable, s.conn.streamSend(id, "x", false));
+        try s.deliver(.{ .max_stream_data = .{ .stream_id = id, .max_data = 30 } });
+        try s.expectRoom(id, 30);
+    }
+}
+
+test "flow control send: no credit for a stream past the peer's stream limit" {
+    const s = try Server.create(.{}, .{ .streams_bidi = 1, .streams_uni = 2 });
+    defer s.destroy();
+    try testing.expect(s.conn.streamSendCredit(1) > 0);
+    try testing.expectEqual(@as(u64, 0), s.conn.streamSendCredit(5));
+    try testing.expect(s.conn.streamSendCredit(7) > 0);
+    try testing.expectEqual(@as(u64, 0), s.conn.streamSendCredit(11));
+    try testing.expectError(error.TooManyStreams, s.conn.streamSend(5, "x", false));
+    try testing.expectError(error.TooManyStreams, s.conn.streamSend(11, "x", false));
+}
+
+test "flow control send: no credit for a new stream while the stream table is full" {
+    const s = try Server.create(.{}, .{});
+    defer s.destroy();
+    for (0..16) |i| try s.conn.streamSend(@intCast(i * 4 + 1), "x", false);
+    try testing.expectEqual(@as(u64, 0), s.conn.streamSendCredit(3));
+    try testing.expectError(error.TooManyStreams, s.conn.streamSend(3, "x", false));
+    try testing.expect(s.conn.streamSendCredit(1) > 0);
+}
+
+// -- Our limits on each stream -----------------------------------------------
+
+test "flow control receive: the configured stream window is advertised and enforced" {
+    const s = try Server.create(.{ .initial_max_stream_data = 100 }, .{});
+    defer s.destroy();
+    const params = s.client.tls.peerTransportParams();
+    try testing.expectEqual(@as(u64, 100), params.initial_max_stream_data_bidi_local);
+    try testing.expectEqual(@as(u64, 100), params.initial_max_stream_data_bidi_remote);
+    try testing.expectEqual(@as(u64, 100), params.initial_max_stream_data_uni);
+    // A stream the client opened, a unidirectional one and one of ours.
+    try s.conn.streamSend(1, "request", false);
+    for ([_]u62{ 0, 2, 1 }) |id| {
+        try s.deliver(streamData(id, 0, DATA[0..100]));
+        try testing.expectError(error.FlowControlViolation, s.deliver(streamData(id, 100, "x")));
+    }
+}
+
+test "flow control receive: the stream window slides as the data is read" {
+    const s = try Server.create(.{ .initial_max_stream_data = 100 }, .{});
+    defer s.destroy();
+    var out: [100]u8 = undefined;
+    try s.deliver(streamData(0, 0, DATA[0..100]));
+    // A small read raises no limit, so none past the advertised one is taken.
+    try testing.expectEqual(@as(usize, 10), s.conn.streamRecv(0, out[0..10]));
+    try testing.expectError(error.FlowControlViolation, s.deliver(streamData(0, 100, "x")));
+    try testing.expectEqual(@as(usize, 90), s.conn.streamRecv(0, &out));
+    try s.deliver(streamData(0, 100, DATA[0..100]));
+    try testing.expectError(error.FlowControlViolation, s.deliver(streamData(0, 200, "x")));
+}
+
+test "flow control receive: a RESET_STREAM past the stream window is FLOW_CONTROL_ERROR" {
+    const s = try Server.create(.{ .initial_max_stream_data = 100 }, .{});
+    defer s.destroy();
+    try s.deliver(.{ .reset_stream = .{ .stream_id = 0, .error_code = 0, .final_size = 100 } });
+    try testing.expectError(error.FlowControlViolation, s.deliver(.{
+        .reset_stream = .{ .stream_id = 4, .error_code = 0, .final_size = 101 },
+    }));
+}
+
+// -- Our limit on the connection ---------------------------------------------
+
+test "flow control receive: MAX_DATA follows the data read" {
+    const s = try Server.create(.{ .initial_max_data = 1000 }, .{});
+    defer s.destroy();
+    var out: [1000]u8 = undefined;
+    try s.deliver(streamData(0, 0, DATA[0..1000]));
+    try testing.expectEqual(@as(u64, 1000), s.conn.conn_flow.recv_max);
+    try testing.expectError(error.FlowControlViolation, s.deliver(streamData(4, 0, "x")));
+
+    try testing.expectEqual(@as(usize, 249), s.conn.streamRecv(0, out[0..249]));
+    try testing.expectEqual(@as(u64, 1000), s.conn.conn_flow.recv_max);
+    try testing.expectEqual(@as(usize, 1), s.conn.streamRecv(0, out[0..1]));
+    try testing.expectEqual(@as(u64, 1250), s.conn.conn_flow.recv_max);
+    // streamRecv queued the MAX_DATA itself.
+    try testing.expect(!s.conn.pending_max_data);
+    try s.deliver(streamData(4, 0, DATA[0..250]));
+    try testing.expectError(error.FlowControlViolation, s.deliver(streamData(4, 250, "x")));
+}
+
+test "flow control receive: data read through streams.get() raises MAX_DATA" {
+    const s = try Server.create(.{ .initial_max_data = 1000 }, .{});
+    defer s.destroy();
+    try s.deliver(streamData(0, 0, DATA[0..1000]));
+    const st = s.conn.streams.get(0).?;
+    st.flushInline();
+    st.consumeRecv(600);
+    s.conn.tick(NOW);
+    try testing.expectEqual(@as(u64, 1600), s.conn.conn_flow.recv_max);
+}
+
+test "flow control receive: a reset stream gives back its whole final size" {
+    const s = try Server.create(.{ .initial_max_data = 1000 }, .{});
+    defer s.destroy();
+    try s.deliver(streamData(2, 0, DATA[0..400]));
+    try s.deliver(.{ .reset_stream = .{ .stream_id = 2, .error_code = 0, .final_size = 1000 } });
+    try testing.expectEqual(@as(u64, 2000), s.conn.conn_flow.recv_max);
+    // The unread data is read afterwards, and counted once.
+    var out: [400]u8 = undefined;
+    try testing.expectEqual(@as(usize, 400), s.conn.streamRecv(2, &out));
+    try testing.expectEqual(@as(u64, 2000), s.conn.conn_flow.recv_max);
+}
+
+test "flow control receive: resetStream on a receive-only stream sends no RESET_STREAM" {
+    const s = try Server.create(.{}, .{});
+    defer s.destroy();
+    try s.deliver(streamData(2, 0, "data"));
+    const before = s.conn.hot.tx_pn[2];
+    try s.conn.resetStream(2, 0);
+    try testing.expectEqual(before, s.conn.hot.tx_pn[2]);
+}
+
+test "flow control: a reader slower than the sender gets all of it through small windows" {
+    const io = testing.io;
+    var sim = NetSim.init(.{ .delay_ns = 1_000_000, .seed = 77 });
+    var server = try Conn.accept(.{ .initial_max_data = 3000, .initial_max_stream_data = 1000 }, io);
+    defer server.deinit();
+    server.current_time_ns = sim.now_ns;
+    var client = try Conn.connect(.{ .insecure_skip_server_verification = true }, io);
+    defer client.deinit();
+    client.current_time_ns = sim.now_ns;
+    try testing.expect(try sim.runPairHandshake(&client, &server, io));
+    try sim.runPairIdle(&client, &server, io);
+
+    const ids = [_]u62{ 0, 4, 8, 12, 16 };
+    var sent: [ids.len]usize = @splat(0);
+    var read: [ids.len]usize = @splat(0);
+    var out: [300]u8 = undefined;
+    for (0..2000) |_| {
+        for (ids, 0..) |id, i| {
+            const n: usize = @intCast(@min(client.streamSendCredit(id), 5000 - sent[i], DATA.len));
+            if (n > 0) {
+                client.streamSend(id, DATA[0..n], false) catch |err| switch (err) {
+                    error.CongestionWindowFull, error.SendQueueFull, error.BufferFull => continue,
+                    else => return err,
+                };
+                sent[i] += n;
+            }
+        }
+        try sim.runPairIdle(&client, &server, io);
+        var done = true;
+        for (ids, 0..) |id, i| {
+            read[i] += server.streamRecv(id, &out);
+            if (read[i] < 5000) done = false;
+        }
+        try sim.runPairIdle(&client, &server, io);
+        if (done) break;
+    }
+    for (read) |n| try testing.expectEqual(@as(usize, 5000), n);
+    try testing.expect(server.isEstablished() and client.isEstablished());
+}
+
+// -- Frames that name a stream they cannot -----------------------------------
+
+fn aboutPeerData(id: u62) [2]frame.Frame {
+    return .{
+        .{ .reset_stream = .{ .stream_id = id, .error_code = 0, .final_size = 0 } },
+        .{ .stream_data_blocked = .{ .stream_id = id, .max = 0 } },
+    };
+}
+
+fn aboutOurData(id: u62) [2]frame.Frame {
+    return .{
+        .{ .max_stream_data = .{ .stream_id = id, .max_data = 1 } },
+        .{ .stop_sending = .{ .stream_id = id, .error_code = 0 } },
+    };
+}
+
+test "stream state: frames about data we send are STREAM_STATE_ERROR on a receive-only stream" {
+    const s = try Server.create(.{}, .{});
+    defer s.destroy();
+    try s.deliver(streamData(2, 0, "data"));
+    for (aboutOurData(2) ++ aboutOurData(6)) |f| try testing.expectError(error.StreamStateError, s.deliver(f));
+}
+
+test "stream state: frames about data the peer sends are STREAM_STATE_ERROR on a send-only stream" {
+    const s = try Server.create(.{}, .{});
+    defer s.destroy();
+    try s.conn.streamSend(3, "data", false);
+    for (aboutPeerData(3) ++ aboutPeerData(7)) |f| try testing.expectError(error.StreamStateError, s.deliver(f));
+    try testing.expectError(error.StreamStateError, s.deliver(streamData(3, 0, "x")));
+}
+
+test "stream state: frames on a stream of ours that is not open are STREAM_STATE_ERROR" {
+    const s = try Server.create(.{}, .{});
+    defer s.destroy();
+    for (aboutPeerData(1) ++ aboutOurData(1) ++ aboutOurData(3)) |f| {
+        try testing.expectError(error.StreamStateError, s.deliver(f));
+    }
+    try testing.expectError(error.StreamStateError, s.deliver(streamData(1, 0, "x")));
+}
+
+test "stream state: a stream of ours below one we opened is open" {
+    const s = try Server.create(.{}, .{});
+    defer s.destroy();
+    try s.conn.streamSend(5, "x", false);
+    try s.conn.streamSend(7, "x", false);
+    for (aboutOurData(1) ++ aboutOurData(3)) |f| try s.deliver(f);
+    try testing.expect(s.conn.streams.get(1) != null);
+    // STOP_SENDING ends a send-only stream, which frees it.
+    try testing.expect(s.conn.streams.wasClosed(3));
+}
+
+test "stream state: frames past our stream limit are STREAM_LIMIT_ERROR" {
+    const s = try Server.create(.{ .initial_max_streams_bidi = 1, .initial_max_streams_uni = 1 }, .{});
+    defer s.destroy();
+    for (aboutPeerData(4) ++ aboutOurData(4) ++ aboutPeerData(6)) |f| {
+        try testing.expectError(error.StreamLimitError, s.deliver(f));
+    }
+}
+
+test "stream state: frames that can precede a stream's data open it" {
+    const s = try Server.create(.{}, .{});
+    defer s.destroy();
+    try s.deliver(.{ .stream_data_blocked = .{ .stream_id = 0, .max = 0 } });
+    try s.deliver(.{ .max_stream_data = .{ .stream_id = 4, .max_data = 1 } });
+    try s.deliver(.{ .stop_sending = .{ .stream_id = 8, .error_code = 0 } });
+    try s.deliver(.{ .stream_data_blocked = .{ .stream_id = 2, .max = 0 } });
+    for ([_]u62{ 0, 4, 2 }) |id| try testing.expect(s.conn.streams.get(id) != null);
+    try testing.expectError(error.StreamNotWritable, s.conn.streamSend(8, "x", false));
 }
