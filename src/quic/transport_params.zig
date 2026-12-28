@@ -4,6 +4,7 @@
 //! (type 0x0039).  Each parameter is TLV-encoded: (id: VarInt, length: VarInt, value).
 
 const std = @import("std");
+const frame = @import("frame.zig");
 const varint = @import("varint.zig");
 
 // ---------------------------------------------------------------------------
@@ -303,10 +304,12 @@ pub fn decode(buf: []const u8) !TransportParams {
             },
             TP_INITIAL_MAX_STREAMS_BIDI => {
                 const v = varint.decode(param_data) orelse return error.InvalidParams;
+                if (v.value > frame.MAX_STREAM_COUNT) return error.InvalidParams; // RFC 9000 §4.6
                 params.initial_max_streams_bidi = v.value;
             },
             TP_INITIAL_MAX_STREAMS_UNI => {
                 const v = varint.decode(param_data) orelse return error.InvalidParams;
+                if (v.value > frame.MAX_STREAM_COUNT) return error.InvalidParams; // RFC 9000 §4.6
                 params.initial_max_streams_uni = v.value;
             },
             TP_ACK_DELAY_EXPONENT => {

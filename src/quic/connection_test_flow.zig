@@ -545,6 +545,33 @@ test "flow control receive: data read through streams.get() raises MAX_DATA" {
     try testing.expectEqual(@as(u64, 1600), s.conn.conn_flow.recv_max);
 }
 
+test "flow control receive: send() carries the credit for data read after receive()" {
+    const cases = [_]struct { config: conn_mod.Config, pointer: bool }{
+        .{ .config = .{ .initial_max_stream_data = 1000 }, .pointer = false },
+        .{ .config = .{ .initial_max_stream_data = 1000 }, .pointer = true },
+        .{ .config = .{ .initial_max_data = 1000 }, .pointer = true },
+    };
+    for (cases) |c| {
+        const s = try Server.create(c.config, .{});
+        defer s.destroy();
+        var out: [1500]u8 = undefined;
+        try s.deliver(streamData(0, 0, DATA[0..1000]));
+        s.conn.tick(NOW);
+        while (s.conn.send(&out, NOW) > 0) {}
+
+        if (c.pointer) {
+            const st = s.conn.streams.get(0).?;
+            st.flushInline();
+            st.consumeRecv(1000);
+        } else {
+            var data: [1000]u8 = undefined;
+            try testing.expectEqual(@as(usize, 1000), s.conn.streamRecv(0, &data));
+        }
+        try testing.expect(s.conn.send(&out, NOW) > 0);
+        try testing.expectEqual(@as(usize, 0), s.conn.send(&out, NOW));
+    }
+}
+
 test "flow control receive: a reset stream gives back its whole final size" {
     const s = try Server.create(.{ .initial_max_data = 1000 }, .{});
     defer s.destroy();
@@ -607,6 +634,17 @@ test "flow control: a reader slower than the sender gets all of it through small
 }
 
 // -- Frames that name a stream they cannot -----------------------------------
+
+test "stream state: a unidirectional stream of the peer cannot be sent on" {
+    const s = try Server.create(.{}, .{});
+    defer s.destroy();
+    for (0..2) |_| {
+        try testing.expectEqual(@as(u64, 0), s.conn.streamSendCredit(2));
+        try testing.expectError(error.StreamNotWritable, s.conn.streamSend(2, "x", false));
+        // The second round has the stream open.
+        try s.deliver(streamData(2, 0, "data"));
+    }
+}
 
 fn aboutPeerData(id: u62) [2]frame.Frame {
     return .{
@@ -674,4 +712,37 @@ test "stream state: frames that can precede a stream's data open it" {
     try s.deliver(.{ .stream_data_blocked = .{ .stream_id = 2, .max = 0 } });
     for ([_]u62{ 0, 4, 2 }) |id| try testing.expect(s.conn.streams.get(id) != null);
     try testing.expectError(error.StreamNotWritable, s.conn.streamSend(8, "x", false));
+}
+
+test "stream state: STOP_SENDING and STREAM_DATA_BLOCKED are ignored when the table is full" {
+    const s = try Server.create(.{}, .{});
+    defer s.destroy();
+    for (0..16) |i| try s.deliver(streamData(@intCast(i * 4), 0, "x"));
+    while (s.conn.pollEvent()) |_| {}
+    try s.deliver(.{ .stop_sending = .{ .stream_id = 64, .error_code = 0 } });
+    try s.deliver(.{ .stream_data_blocked = .{ .stream_id = 68, .max = 0 } });
+    try testing.expect(s.conn.pollEvent() == null);
+    try testing.expectEqual(@as(usize, 16), s.conn.streams.count);
+}
+
+test "stream limit: a stream count above 2^60 is refused" {
+    var buf: [16]u8 = undefined;
+    const over = frame.MAX_STREAM_COUNT + 1;
+    for ([_]frame.Frame{
+        .{ .max_streams_bidi = over },
+        .{ .max_streams_uni = over },
+        .{ .streams_blocked_bidi = over },
+        .{ .streams_blocked_uni = over },
+    }) |f| {
+        const n = frame.encodeFrame(&buf, f);
+        try testing.expectError(error.InvalidFrame, frame.parseFrame(buf[0..n]));
+    }
+    var params: [1024]u8 = undefined;
+    for ([_]transport_params.TransportParams{
+        .{ .initial_max_streams_bidi = over },
+        .{ .initial_max_streams_uni = over },
+    }) |p| {
+        const n = transport_params.encode(p, &params);
+        try testing.expectError(error.InvalidParams, transport_params.decode(params[0..n]));
+    }
 }
