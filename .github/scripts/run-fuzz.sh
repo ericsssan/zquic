@@ -27,10 +27,32 @@ export LC_ALL=C
 umask 077
 ulimit -c 0
 scratch=$(mktemp -d)
-trap 'rm -rf -- "$scratch"' EXIT
 log="$scratch/fuzz.log"
 timer_log="$scratch/timeout.log"
 started=$SECONDS
+
+clear_crashes() {
+  rm -rf -- .zig-cache/f/crash 2>/dev/null || return 1
+  if [[ -d .zig-cache ]]; then
+    find .zig-cache -type d -name crashes -prune -exec rm -rf -- {} + 2>/dev/null
+  fi
+}
+
+cleanup() {
+  local result=$?
+  if ! clear_crashes; then
+    echo "::error::Fuzz cleanup failed (stage=cache-cleanup, status=$result, class=unknown)."
+    if (( result == 0 )); then
+      result=1
+    fi
+  fi
+  rm -rf -- "$scratch"
+  exit "$result"
+}
+
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 diagnostic() {
   local message="Fuzz attempt $attempt/$attempts failed (stage=$1, status=$status, class=$2)."
@@ -72,9 +94,8 @@ log_class() {
 
 for ((attempt = 1; attempt <= attempts; attempt++)); do
   status=1
-  if ! rm -rf .zig-cache/f 2>/dev/null ||
-     { [[ -d .zig-cache ]] &&
-       ! find .zig-cache -type d -name crashes -prune -exec rm -rf {} + 2>/dev/null; }; then
+  if { [[ $mode == bounded ]] && ! rm -rf -- .zig-cache/f 2>/dev/null; } ||
+     ! clear_crashes; then
     diagnostic cache-reset unknown
     exit 1
   fi
