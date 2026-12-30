@@ -323,6 +323,26 @@ test "negotiated idle deadline: both endpoints advertise zero" {
     try expectPairIdleDeadline(0, 0, 0);
 }
 
+test "negotiated idle deadline: both endpoints accept the largest configured timeout" {
+    const testing = std.testing;
+    const io = testing.io;
+    var sim = NetSim.init(.{ .delay_ns = std.time.ns_per_ms, .seed = 91 });
+    const max_timeout_ns = std.math.maxInt(u64);
+    var server = try Connection(16).accept(.{ .idle_timeout_ns = max_timeout_ns }, io);
+    defer server.deinit();
+    var client = try Connection(16).connect(.{
+        .idle_timeout_ns = max_timeout_ns,
+        .insecure_skip_server_verification = true,
+    }, io);
+    defer client.deinit();
+    try testing.expect(try sim.runPairHandshake(&client, &server, io));
+
+    for ([_]*Connection(16){ &client, &server }) |endpoint| {
+        try testing.expectEqual(@as(u64, 9_223_372_036_855), endpoint.tls_state.peerTransportParams().max_idle_timeout_ms);
+        try testing.expectEqual(@as(?i64, std.math.maxInt(i64)), endpoint.idle_deadline_ns);
+    }
+}
+
 fn expectPairIdleDeadline(client_seconds: u64, server_seconds: u64, expected_seconds: i64) !void {
     const testing = std.testing;
     const io = testing.io;

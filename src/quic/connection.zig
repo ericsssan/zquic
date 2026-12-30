@@ -3870,7 +3870,7 @@ pub fn Connection(comptime max_streams: usize) type {
 
         fn advertisedIdleTimeoutMs(timeout_ns: u64) u64 {
             // Round up to milliseconds so a positive timeout never advertises zero.
-            const ns = @min(timeout_ns, @as(u64, std.math.maxInt(i64)));
+            const ns: u64 = @min(timeout_ns, std.math.maxInt(i64));
             return (ns + std.time.ns_per_ms - 1) / std.time.ns_per_ms;
         }
 
