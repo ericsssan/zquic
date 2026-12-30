@@ -23,6 +23,7 @@ jobs:
         uses: mlugg/setup-zig@v2
         with:
           version: ${{ env.ZIG_VERSION }}
+          use-cache: false
 
       - name: Fuzz (10 minutes)
         id: scheduled-fuzz

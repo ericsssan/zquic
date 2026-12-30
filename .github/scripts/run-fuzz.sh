@@ -27,32 +27,11 @@ export LC_ALL=C
 umask 077
 ulimit -c 0
 scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
 log="$scratch/fuzz.log"
 timer_log="$scratch/timeout.log"
 started=$SECONDS
-
-clear_crashes() {
-  rm -rf -- .zig-cache/f/crash 2>/dev/null || return 1
-  if [[ -d .zig-cache ]]; then
-    find .zig-cache -type d -name crashes -prune -exec rm -rf -- {} + 2>/dev/null
-  fi
-}
-
-cleanup() {
-  local result=$?
-  if ! clear_crashes; then
-    echo "::error::Fuzz cleanup failed (stage=cache-cleanup, status=$result, class=unknown)."
-    if (( result == 0 )); then
-      result=1
-    fi
-  fi
-  rm -rf -- "$scratch"
-  exit "$result"
-}
-
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+export ZIG_LOCAL_CACHE_DIR="$scratch/zig-cache"
 
 diagnostic() {
   local message="Fuzz attempt $attempt/$attempts failed (stage=$1, status=$status, class=$2)."
@@ -63,7 +42,7 @@ diagnostic() {
 }
 
 log_class() {
-  # The scheduled Zig runner can abort directly after reporting readiness.
+  # The scheduled Zig runner can abort after starting its web interface.
   # Require its exact panic and let the caller corroborate the exit status.
   awk '
     /input saved to/ { finding = 1 }
@@ -86,16 +65,28 @@ log_class() {
       else if (index_panic == 1 && maker_abort == 1) print "maker-abort"
       else if (ready && index_panic == 1 && !maker_abort && no_stack == 1) print "index-abort"
       else if (index_panic || maker_abort) print "unknown"
-      else if (ready) print "ready"
-      else print "no-readiness-marker"
+      else print "no-failure-marker"
     }
   ' "$log"
 }
 
+fuzz_executed() {
+  local coverage runs
+  # Zig 0.17.1 stores the completed-run count as the first native usize in
+  # each coverage file. These Linux runners use 64-bit usize.
+  for coverage in "$ZIG_LOCAL_CACHE_DIR"/v/*; do
+    [[ -f $coverage && ${coverage##*/} =~ ^[[:xdigit:]]{16}$ ]] || continue
+    runs=$(od -An -N8 -tu8 -- "$coverage" 2>/dev/null) || continue
+    if [[ $runs =~ ^[[:space:]]*[1-9][0-9]*[[:space:]]*$ ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 for ((attempt = 1; attempt <= attempts; attempt++)); do
   status=1
-  if { [[ $mode == bounded ]] && ! rm -rf -- .zig-cache/f 2>/dev/null; } ||
-     ! clear_crashes; then
+  if ! rm -rf -- "$ZIG_LOCAL_CACHE_DIR"/{f,v} 2>/dev/null; then
     diagnostic cache-reset unknown
     exit 1
   fi
@@ -116,16 +107,8 @@ for ((attempt = 1; attempt <= attempts; attempt++)); do
     2>"$timer_log" || status=$?
 
   classification=$(log_class)
-  crash_file=
-  if [[ -d .zig-cache ]]; then
-    if ! crash_file=$(find .zig-cache -type f -path '*/crashes/*' -size +0c \
-      -exec printf yes \; -quit 2>/dev/null); then
-      diagnostic finding-check unknown
-      exit 1
-    fi
-  fi
   stage=fuzz
-  if [[ $classification == finding || -s .zig-cache/f/crash || $crash_file == yes ]]; then
+  if [[ $classification == finding || -s $ZIG_LOCAL_CACHE_DIR/f/crash ]]; then
     classification=finding
   elif [[ ! -s $timer_log ]] &&
        { [[ $classification == maker-abort && $status == 1 ]] ||
@@ -135,18 +118,20 @@ for ((attempt = 1; attempt <= attempts; attempt++)); do
       echo "::warning::Fuzz attempt $attempt/$attempts failed (stage=$stage, status=$status, class=$classification). Retrying."
       continue
     fi
-  elif [[ $classification == ready ]] &&
+  elif [[ $classification == no-failure-marker ]] && fuzz_executed &&
        { [[ $status == 124 ]] ||
          { [[ $mode == bounded && $status == 137 ]] &&
            grep -q '^timeout: sending signal KILL to command ' "$timer_log"; }; } &&
        grep -q "^timeout: sending signal $signal to command " "$timer_log"; then
-    echo "Fuzzing reached its ${deadline}s deadline without a recorded finding."
+    echo "Zig recorded completed fuzz iterations before the ${deadline}s deadline."
     exit 0
-  elif [[ $classification == ready && $status == 0 && ! -s $timer_log ]]; then
-    echo "Fuzzing exited successfully without a recorded finding."
+  elif [[ $classification == no-failure-marker && $status == 0 && ! -s $timer_log ]] &&
+       fuzz_executed; then
+    echo "Zig recorded completed fuzz iterations and exited successfully."
     exit 0
-  elif [[ $classification == no-readiness-marker ]]; then
+  elif [[ $classification == no-failure-marker ]] && ! fuzz_executed; then
     stage=startup
+    classification=no-fuzz-iterations
   else
     classification=unknown
   fi
