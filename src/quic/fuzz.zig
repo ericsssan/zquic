@@ -85,7 +85,7 @@ fn fuzzVarint(_: void, input: FuzzInput) anyerror!void {
     const enc_n = varint.encode(&enc_buf, decoded.value);
     // Re-decode the canonical encoding — must give back the same value.
     const redecoded = varint.decode(enc_buf[0..enc_n]) orelse return;
-    try std.testing.expectEqual(decoded.value, redecoded.value);
+    try std.testing.expect(decoded.value == redecoded.value);
     try std.testing.expectEqual(@as(u8, @intCast(enc_n)), redecoded.len);
 }
 

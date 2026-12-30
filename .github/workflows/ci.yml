@@ -290,7 +290,7 @@ jobs:
             clean=1; break
           done
           if [ "$crash" = 1 ]; then
-            echo "::error::Bounded fuzzing found a crashing input — a fuzz target or the receive path regressed."
+            echo "::error::Bounded fuzzing found a crashing input — a fuzz target or the receive path regressed. To reproduce locally with Zig $ZIG_VERSION, run: zig build test --fuzz (it runs until it finds a crash and saves the input to .zig-cache/f/crash)"
             grep -nE 'panic:|terminated with signal|input saved to|src/quic/.*\.zig:[0-9]+.* in ' fuzz.log | head -60
             exit 1
           fi
@@ -299,14 +299,3 @@ jobs:
           else
             echo "Bounded fuzzing completed cleanly with no crashes."
           fi
-
-      - name: Upload crash artifact
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: fuzz-crash
-          path: |
-            .zig-cache/f/crash
-            fuzz.log
-          retention-days: 14
-          if-no-files-found: ignore

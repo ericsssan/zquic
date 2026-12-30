@@ -36,13 +36,3 @@ jobs:
             exit 0
           fi
           exit "$status"
-
-      - name: Upload crash artifacts
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: fuzz-crashes-${{ github.run_id }}
-          path: |
-            .zig-cache/**/crashes/
-            .zig-cache/**/corpus/
-          if-no-files-found: ignore
