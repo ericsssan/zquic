@@ -4,14 +4,12 @@ set -euo pipefail
 mode=${1:-}
 case "$mode" in
   bounded)
-    build_step="test"
     attempts=2
     deadline="${FUZZ_SECONDS:?FUZZ_SECONDS is required}"
     signal=INT
     timeout_options=(--kill-after=2)
     ;;
   scheduled)
-    build_step=fuzz
     attempts=2
     deadline=600
     signal=TERM
@@ -42,7 +40,7 @@ diagnostic() {
 }
 
 log_class() {
-  # The scheduled Zig runner can abort after starting its web interface.
+  # The Zig runner can abort after starting its web interface.
   # Require its exact panic and let the caller corroborate the exit status.
   awk '
     /input saved to/ { finding = 1 }
@@ -103,33 +101,38 @@ for ((attempt = 1; attempt <= attempts; attempt++)); do
   status=0
   # Keep the timer's own diagnostics separate from anything the child writes.
   timeout --verbose --signal="$signal" "${timeout_options[@]}" "$attempt_deadline" \
-    bash -c 'exec "$@" >"$0" 2>&1' "$log" zig build "$build_step" --fuzz \
+    bash -c 'exec "$@" >"$0" 2>&1' "$log" zig build fuzz --fuzz \
     2>"$timer_log" || status=$?
 
   classification=$(log_class)
+  executed=false
+  if fuzz_executed; then
+    executed=true
+    echo "Zig recorded completed fuzz iterations on attempt $attempt/$attempts."
+  fi
   stage=fuzz
   if [[ $classification == finding || -s $ZIG_LOCAL_CACHE_DIR/f/crash ]]; then
     classification=finding
   elif [[ ! -s $timer_log ]] &&
        { [[ $classification == maker-abort && $status == 1 ]] ||
-         [[ $mode == scheduled && $classification == index-abort && $status == 134 ]]; }; then
+         [[ $classification == index-abort && $status == 134 ]]; }; then
     stage=build-runner
     if (( attempt < attempts )); then
       echo "::warning::Fuzz attempt $attempt/$attempts failed (stage=$stage, status=$status, class=$classification). Retrying."
       continue
     fi
-  elif [[ $classification == no-failure-marker ]] && fuzz_executed &&
+  elif [[ $classification == no-failure-marker && $executed == true ]] &&
        { [[ $status == 124 ]] ||
          { [[ $mode == bounded && $status == 137 ]] &&
            grep -q '^timeout: sending signal KILL to command ' "$timer_log"; }; } &&
        grep -q "^timeout: sending signal $signal to command " "$timer_log"; then
-    echo "Zig recorded completed fuzz iterations before the ${deadline}s deadline."
+    echo "Fuzzing reached its ${deadline}s deadline without a recorded finding."
     exit 0
-  elif [[ $classification == no-failure-marker && $status == 0 && ! -s $timer_log ]] &&
-       fuzz_executed; then
-    echo "Zig recorded completed fuzz iterations and exited successfully."
+  elif [[ $classification == no-failure-marker && $executed == true &&
+          $status == 0 && ! -s $timer_log ]]; then
+    echo "Fuzzing exited successfully without a recorded finding."
     exit 0
-  elif [[ $classification == no-failure-marker ]] && ! fuzz_executed; then
+  elif [[ $classification == no-failure-marker && $executed == false ]]; then
     stage=startup
     classification=no-fuzz-iterations
   else
