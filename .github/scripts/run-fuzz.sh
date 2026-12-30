@@ -69,13 +69,15 @@ log_class() {
 }
 
 fuzz_executed() {
-  local coverage runs
-  # Zig 0.17.1 stores the completed-run count as the first native usize in
-  # each coverage file. These Linux runners use 64-bit usize.
+  local coverage runs pcs
+  # Zig 0.17.1's coverage header stores completed runs, unique runs, and
+  # instrumented PC count as three native usize values (64-bit here).
   for coverage in "$ZIG_LOCAL_CACHE_DIR"/v/*; do
     [[ -f $coverage && ${coverage##*/} =~ ^[[:xdigit:]]{16}$ ]] || continue
     runs=$(od -An -N8 -tu8 -- "$coverage" 2>/dev/null) || continue
-    if [[ $runs =~ ^[[:space:]]*[1-9][0-9]*[[:space:]]*$ ]]; then
+    pcs=$(od -An -j16 -N8 -tu8 -- "$coverage" 2>/dev/null) || continue
+    if [[ $runs =~ ^[[:space:]]*[1-9][0-9]*[[:space:]]*$ &&
+          $pcs =~ ^[[:space:]]*[1-9][0-9]*[[:space:]]*$ ]]; then
       return 0
     fi
   done
@@ -101,14 +103,14 @@ for ((attempt = 1; attempt <= attempts; attempt++)); do
   status=0
   # Keep the timer's own diagnostics separate from anything the child writes.
   timeout --verbose --signal="$signal" "${timeout_options[@]}" "$attempt_deadline" \
-    bash -c 'exec "$@" >"$0" 2>&1' "$log" zig build fuzz --fuzz \
+    bash -c 'exec "$@" >"$0" 2>&1' "$log" zig build fuzz -Doptimize=ReleaseSafe --fuzz \
     2>"$timer_log" || status=$?
 
   classification=$(log_class)
   executed=false
   if fuzz_executed; then
     executed=true
-    echo "Zig recorded completed fuzz iterations on attempt $attempt/$attempts."
+    echo "Zig recorded completed fuzz iterations with nonzero coverage PCs on attempt $attempt/$attempts."
   fi
   stage=fuzz
   if [[ $classification == finding || -s $ZIG_LOCAL_CACHE_DIR/f/crash ]]; then
@@ -134,7 +136,7 @@ for ((attempt = 1; attempt <= attempts; attempt++)); do
     exit 0
   elif [[ $classification == no-failure-marker && $executed == false ]]; then
     stage=startup
-    classification=no-fuzz-iterations
+    classification=no-instrumented-fuzz-iterations
   else
     classification=unknown
   fi
