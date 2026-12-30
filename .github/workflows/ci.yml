@@ -236,6 +236,7 @@ jobs:
         uses: mlugg/setup-zig@v2
         with:
           version: ${{ env.ZIG_VERSION }}
+          use-cache: false
 
       # The fuzz targets (src/quic/fuzz.zig) — including the full receive path — are
       # only smoke-run by the Test job (one iteration each). This job is what actually
