@@ -242,6 +242,16 @@ jobs:
       # exercises them under coverage-guided fuzzing, the way the receive-path DoS and
       # the harness contract bugs were originally caught.
       - name: Bounded coverage-guided fuzzing
+        id: bounded-fuzz
         env:
           FUZZ_SECONDS: 90
         run: bash .github/scripts/run-fuzz.sh bounded
+
+      - name: Upload fuzz failure diagnostics
+        if: ${{ failure() && steps.bounded-fuzz.outcome == 'failure' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-failure
+          path: ${{ runner.temp }}/fuzz-failure.txt
+          if-no-files-found: ignore
+          retention-days: 14

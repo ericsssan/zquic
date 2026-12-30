@@ -25,4 +25,13 @@ jobs:
           version: ${{ env.ZIG_VERSION }}
 
       - name: Fuzz (10 minutes)
+        id: scheduled-fuzz
         run: bash .github/scripts/run-fuzz.sh scheduled
+
+      - name: Upload fuzz failure diagnostics
+        if: ${{ failure() && steps.scheduled-fuzz.outcome == 'failure' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-failure-${{ github.run_id }}
+          path: ${{ runner.temp }}/fuzz-failure.txt
+          if-no-files-found: ignore
