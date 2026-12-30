@@ -23,25 +23,16 @@ jobs:
         uses: mlugg/setup-zig@v2
         with:
           version: ${{ env.ZIG_VERSION }}
+          use-cache: false
 
-      # Run coverage-guided fuzzing for 10 minutes.  `timeout` exits 124 when it
-      # kills the process (no crash found — normal for a clean fuzz run).  Any
-      # other non-zero exit means the fuzzer found a crash and we fail the job.
       - name: Fuzz (10 minutes)
-        run: |
-          timeout 600 zig build fuzz --fuzz; status=$?
-          if [ "$status" -eq 124 ]; then
-            echo "Fuzzing ran 10 minutes without finding a crash."
-            exit 0
-          fi
-          exit "$status"
+        id: scheduled-fuzz
+        run: bash .github/scripts/run-fuzz.sh scheduled
 
-      - name: Upload crash artifacts
-        if: failure()
+      - name: Upload fuzz failure diagnostics
+        if: ${{ failure() && steps.scheduled-fuzz.outcome == 'failure' }}
         uses: actions/upload-artifact@v4
         with:
-          name: fuzz-crashes-${{ github.run_id }}
-          path: |
-            .zig-cache/**/crashes/
-            .zig-cache/**/corpus/
+          name: fuzz-failure-${{ github.run_id }}
+          path: ${{ runner.temp }}/fuzz-failure.txt
           if-no-files-found: ignore
