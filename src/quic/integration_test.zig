@@ -880,9 +880,11 @@ test "pair: 0-RTT early data survives 15% packet loss" {
     var client1 = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client1.current_time_ns = sim1.now_ns;
     try testing.expect(try sim1.runPairHandshake(&client1, &server1, io));
-    try sim1.runPairIdle(&client1, &server1, io);
+    // The server sends its ticket from tick(), which no timer asks for.
+    server1.tick(sim1.now_ns);
+    try sim1.runPairFor(&client1, &server1, io, 300_000_000);
 
-    const ticket: tls_mod.SessionTicket = client1.getSessionTicket() orelse return;
+    const ticket: tls_mod.SessionTicket = client1.getSessionTicket() orelse return error.TestUnexpectedResult;
     try testing.expect(ticket.identity_len > 0);
 
     // Second connection: 15% packet loss — early data must survive via retransmission
@@ -1089,9 +1091,11 @@ test "pair: PSK resumption handshake survives 20% reordering" {
     var client1 = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client1.current_time_ns = sim1.now_ns;
     try testing.expect(try sim1.runPairHandshake(&client1, &server1, io));
-    try sim1.runPairIdle(&client1, &server1, io);
+    // The server sends its ticket from tick(), which no timer asks for.
+    server1.tick(sim1.now_ns);
+    try sim1.runPairFor(&client1, &server1, io, 300_000_000);
 
-    const ticket: tls_mod.SessionTicket = client1.getSessionTicket() orelse return;
+    const ticket: tls_mod.SessionTicket = client1.getSessionTicket() orelse return error.TestUnexpectedResult;
     try testing.expect(ticket.identity_len > 0);
 
     // Second connection: 20% reordering — PSK Finished must arrive and be accepted
@@ -1928,6 +1932,66 @@ test "pair: Retry — a stream reset before it sends RESET_STREAM and no data (R
         try sim.runPairFor(&client, &server, io, 100_000_000);
         try testing.expect(client.streams.get(0) == null);
         try testing.expect(server.streams.get(0) == null);
+    }
+}
+
+test "pair: Retry — a stream reset after it, with data waiting for the window, sends no data after RESET_STREAM" {
+    const io = std.testing.io;
+    const testing = std.testing;
+    const key: [32]u8 = @splat(0x28);
+    const ticket = try earlyDataTicket(&key, io);
+
+    // The slot of stream 2 is freed with the reset, that of stream 0 is not.
+    const cases = [_]struct { id: u62, fin: bool }{
+        .{ .id = 2, .fin = false },
+        .{ .id = 2, .fin = true },
+        .{ .id = 0, .fin = true },
+    };
+    for (cases) |case| {
+        var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9325 });
+        sim.now_ns = @truncate(std.Io.Clock.awake.now(io).nanoseconds);
+        var server = try Connection(16).accept(.{ .ticket_key = &key }, io);
+        defer server.deinit();
+        server.current_time_ns = sim.now_ns;
+        var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true, .session_ticket = ticket }, io);
+        defer client.deinit();
+        client.current_time_ns = sim.now_ns;
+
+        // Fill the window, so that the end of the data waits after the Retry.
+        const data: [1000]u8 = @splat('x');
+        var total: usize = 0;
+        while (client.streamSend(case.id, &data, false)) |_| {
+            total += data.len;
+        } else |err| try testing.expectEqual(error.CongestionWindowFull, err);
+        const room = client.congestion.cwnd - client.bytes_queued - 64;
+        try client.streamSend(case.id, data[0..@intCast(room)], case.fin);
+        total += @intCast(room);
+        var out: [1500]u8 = undefined;
+        while (client.send(&out, sim.now_ns) != 0) {}
+        try retryByHand(&client, &server, &@as([512]u8, @splat('t')), sim.now_ns, io);
+        try testing.expect(client.stream_pending_retx_count > 0);
+        try testing.expectError(error.NoAppKeys, client.resetStream(case.id, 9));
+        const next_pn = client.hot.tx_pn[2];
+
+        try testing.expect(try sim.runPairHandshake(&client, &server, io));
+        try testing.expectEqual(case.id == 2, client.streams.get(case.id) == null);
+        try sim.runPairFor(&client, &server, io, 300_000_000);
+        try testing.expectEqual(@as(u8, 0), client.stream_pending_retx_count);
+        const st = server.streams.get(case.id) orelse return error.TestNoReset;
+        try testing.expect(st.peer_reset);
+        try testing.expectEqual(@as(?u64, total), @as(?u64, st.final_size));
+        // No data and no FIN has followed. Slots keep what was in them.
+        var reset_pn: ?u64 = null;
+        var last_data_pn: u64 = 0;
+        for (client.loss.sent.slots, client.loss.sent.frame_info) |slot, info| {
+            if (slot.epoch != 2 or slot.size == 0) continue;
+            for (info.frames[0..info.count]) |f| switch (f) {
+                .reset_stream => reset_pn = slot.pn,
+                .stream => last_data_pn = @max(last_data_pn, slot.pn),
+                else => {},
+            };
+        }
+        try testing.expect(last_data_pn > 0 and last_data_pn < next_pn and reset_pn != null);
     }
 }
 

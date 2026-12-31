@@ -2372,6 +2372,8 @@ pub fn Connection(comptime max_streams: usize) type {
             const st = self.streams.get(stream_id) orelse return error.StreamNotFound;
             if (st.pending_reset == null) self.pending_reset_count +|= 1;
             st.initiateReset(error_code);
+            // Early data that still waits after a Retry must not follow the RESET_STREAM.
+            if (self.client_got_retry and self.app_keys == null) st.dropSendData();
             if (st.drop_unread) {
                 if (st.inline_recv != null) {
                     st.flushInline();
@@ -3873,7 +3875,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 };
             }
 
-            // Streams reset before there were 1-RTT keys. No timer may be due soon.
+            // Streams reset before there were 1-RTT keys. There may be no timer due soon.
             if (self.pending_reset_count > 0) self.flushPendingResets() catch {};
         }
 

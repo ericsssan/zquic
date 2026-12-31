@@ -763,13 +763,13 @@ pub const Stream = struct {
         return self.send_acked < self.send_offset or (self.send_fin and !self.fin_acked);
     }
 
-    /// Forget what was sent on a stream we have reset, when the peer has none of it:
+    /// Count what was sent on a stream we have reset as acknowledged, the FIN as well:
     /// it is not sent again, and only the RESET_STREAM ends our direction. The final
     /// size stays.
     pub fn dropSendData(self: *Stream) void {
         _ = self.send_buf.discard(self.send_buf.readable());
         self.send_acked = self.send_offset;
-        self.send_fin = false;
+        self.fin_acked = true;
     }
 
     /// Return a peek of buffered send data starting at `offset`.
