@@ -180,6 +180,7 @@ pub fn build(b: *std.Build) void {
         "src/quic/connection_test_certverify.zig",
         "src/quic/connection_test_close.zig",
         "src/quic/connection_test_flow.zig",
+        "src/quic/connection_test_maxudp.zig",
         "src/quic/cert_verify.zig",
         "src/quic/tls_client.zig",
         "src/quic/test_harness.zig",

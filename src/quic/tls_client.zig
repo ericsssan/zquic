@@ -79,6 +79,7 @@ pub const SessionTicket = struct {
     max_stream_data_bidi_local: u64 = 0,
     max_stream_data_bidi_remote: u64 = 0,
     max_stream_data_uni: u64 = 0,
+    max_udp_payload_size: u64 = 65527,
     /// Server name of the session that issued the ticket, and whether that
     /// session authenticated the server (certificate verified, or resumed from a
     /// verified ticket). A resumed handshake has no Certificate, so the ticket is
@@ -1096,6 +1097,7 @@ pub const TlsClient = struct {
             .max_stream_data_bidi_local = self.peer_transport_params.initial_max_stream_data_bidi_local,
             .max_stream_data_bidi_remote = self.peer_transport_params.initial_max_stream_data_bidi_remote,
             .max_stream_data_uni = self.peer_transport_params.initial_max_stream_data_uni,
+            .max_udp_payload_size = self.peer_transport_params.max_udp_payload_size,
         };
     }
 
