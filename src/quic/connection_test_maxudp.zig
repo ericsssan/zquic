@@ -4,7 +4,9 @@ const std = @import("std");
 const testing = std.testing;
 const conn_mod = @import("connection.zig");
 const frame = @import("frame.zig");
+const packet = @import("packet.zig");
 const tls = @import("tls.zig");
+const ConnectionId = @import("connection_id.zig").ConnectionId;
 const Conn = conn_mod.Connection(16);
 const SocketAddr = conn_mod.SocketAddr;
 
@@ -374,5 +376,70 @@ test "max_udp_payload_size: 0-RTT keeps to the limit of the earlier session" {
         try testing.expect(largest > 1380 or limit < NO_LIMIT);
         try testing.expect(largest <= limit);
         try testing.expectEqual(@as(usize, if (limit < NO_LIMIT) 2 else 1), count);
+    }
+}
+
+test "max_udp_payload_size: after a Retry with a long token the whole ClientHello is sent" {
+    const io = testing.io;
+    const label = @as([60]u8, @splat('a')) ++ ".".*;
+    const name = label ++ label ++ label ++ label ++ "test".*;
+    const token: [conn_mod.MAX_RETRY_TOKEN_LEN]u8 = @splat(0x33);
+    for ([_]bool{ false, true }) |lose_last| {
+        const p = try Pair.create(.client, NO_LIMIT, io);
+        defer p.destroy();
+        var ticket: tls.SessionTicket = .{
+            .identity = @splat(1),
+            .identity_len = 256,
+            .psk = @splat(2),
+            .age_add = 0,
+            .cipher = .aes_128_gcm,
+            .received_ns = 0,
+            .server_name_len = name.len,
+            .max_udp_payload_size = 1200,
+        };
+        @memcpy(ticket.server_name[0..name.len], &name);
+        p.client.deinit();
+        p.client = try Conn.connect(.{
+            .insecure_skip_server_verification = true,
+            .server_name = &name,
+            .session_ticket = ticket,
+        }, io);
+        p.now = p.client.current_time_ns;
+        const c = &p.client;
+        const s = &p.server;
+        var buf: [1500]u8 = undefined;
+        while (c.send(&buf, p.now) > 0) {}
+
+        // The Retry comes from another server instance: this one starts after it.
+        const odcid = c.first_initial_dcid;
+        const odcid_len = c.first_initial_dcid_len;
+        const scid: ConnectionId = .{ .bytes = @splat(0xb1) };
+        const len = packet.encodeRetry(&buf, &c.local_cid.bytes, scid, &token, odcid[0..odcid_len], packet.QUIC_VERSION_1);
+        s.original_dcid = odcid;
+        s.original_dcid_len = odcid_len;
+        s.retry_scid = scid;
+        try c.receive(buf[0..len], SERVER_ADDR, p.now, 0, io);
+        try testing.expect(c.client_got_retry);
+
+        // Header and body of the ClientHello.
+        const hello = c.crypto_send_saved[0][0..c.crypto_send_saved_len[0]];
+        try testing.expectEqual(@as(usize, 4) + std.mem.readInt(u24, hello[1..4], .big), hello.len);
+        const packets = c.sendQueueLen();
+        try testing.expect(packets > 1);
+        for (0..packets) |i| {
+            const n = c.send(&buf, p.now);
+            try testing.expectEqual(@as(usize, 1200), n);
+            if (lose_last and i + 1 == packets) break;
+            const before = s.crypto_recv_offset[0];
+            try s.receive(buf[0..n], CLIENT_ADDR, p.now, 0, io);
+            try testing.expect(s.crypto_recv_offset[0] > before);
+        }
+        try testing.expectEqual(!lose_last, s.crypto_recv_offset[0] == hello.len);
+        for (0..200) |_| {
+            if (c.handshake_confirmed and s.handshake_confirmed) break;
+            try p.step(io);
+        }
+        try testing.expect(c.handshake_confirmed and s.handshake_confirmed);
+        try testing.expectEqual(@as(u64, hello.len), s.crypto_recv_offset[0]);
     }
 }

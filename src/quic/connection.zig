@@ -4868,8 +4868,9 @@ pub fn Connection(comptime max_streams: usize) type {
         }
 
         /// Largest datagram we send: what a queue slot holds, within the limit of
-        /// the peer (RFC 9000 §18.2).
-        fn maxDatagramSize(self: *const Self) usize {
+        /// the peer (RFC 9000 §18.2). Stream data needs about 50 bytes of it for
+        /// headers and the AEAD tag.
+        pub fn maxDatagramSize(self: *const Self) usize {
             return @min(MAX_SEND_PACKET_SIZE, self.peer_max_udp_payload);
         }
 
@@ -5368,25 +5369,21 @@ pub fn Connection(comptime max_streams: usize) type {
                 break :blk tls_data.len;
             };
 
-            // Initial epoch: ServerHello.
-            if (sh_end > 0) {
-                const n = self.sendCryptoChunk(tls_data[0..sh_end], 0) catch {
-                    // If sending fails (e.g., amplification limit or packet too large),
-                    // treat it as 0 bytes sent and let normal retry mechanisms handle it.
-                    // ServerHello will be retried by PTO mechanism or next client packet
-                    return;
-                };
-                // The limit has no room for it: keep it, and the data after it,
-                // until it does.
+            // Initial epoch: ServerHello, or a ClientHello, which can take more than
+            // one packet.
+            var sent: usize = 0;
+            while (sent < sh_end) {
+                const n = self.sendCryptoChunk(tls_data[sent..sh_end], 0) catch 0;
+                // No room for the rest: keep it, and the data after it, until there is.
                 if (n == 0) {
-                    self.deferServerHello(tls_data[0..sh_end]);
+                    self.deferInitialCrypto(tls_data[sent..sh_end]);
                     self.bufferHsCrypto(tls_data[sh_end..]);
                     return;
                 }
+                sent += n;
             }
 
             // Handshake epoch: EncryptedExtensions + Certificate + CertificateVerify + Finished.
-            var sent: usize = sh_end;
             while (sent < tls_data.len) {
                 const prev_sent = sent;
                 const n = self.sendCryptoChunk(tls_data[sent..], 1) catch {
@@ -5412,8 +5409,8 @@ pub fn Connection(comptime max_streams: usize) type {
             self.tls_pending_hs_offset = 0;
         }
 
-        /// Keep a ServerHello for drainPendingCryptoRetx().
-        fn deferServerHello(self: *Self, data: []const u8) void {
+        /// Keep Initial CRYPTO data for drainPendingCryptoRetx().
+        fn deferInitialCrypto(self: *Self, data: []const u8) void {
             const offset: usize = self.crypto_send_saved_len[0];
             if (self.crypto_pending_retx_count >= MAX_PENDING_RETX) return;
             if (offset + data.len > self.crypto_send_saved[0].len) return;
