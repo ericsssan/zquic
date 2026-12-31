@@ -458,6 +458,15 @@ pub const LossRecovery = struct {
         };
     }
 
+    /// Forget every packet sent so far, as after a Retry (RFC 9002 §6.3). An RTT
+    /// estimate stays.
+    pub fn restart(self: *LossRecovery) void {
+        for (0..3) |epoch| self.sent.discardEpochInflight(@intCast(epoch), &self.bytes_in_flight);
+        self.last_ack_eliciting_ns = null;
+        self.pto_count = 0;
+        self.delivery = .{};
+    }
+
     /// Record a newly-sent packet.
     /// `now_ns`    — wire time (when the packet actually leaves the machine).
     ///               Used for sent_ns (loss detection timing).

@@ -219,7 +219,7 @@ pub const TlsClient = struct {
     }
 
     /// Copy configuration (not handshake state) from `old` into a fresh client
-    /// that restarts the handshake after a Retry or Version Negotiation.
+    /// that restarts the handshake after Version Negotiation.
     pub fn carryConfig(self: *TlsClient, old: *const TlsClient) void {
         self.our_transport_params = old.our_transport_params;
         self.verify_peer = old.verify_peer;

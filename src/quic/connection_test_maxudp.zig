@@ -5,6 +5,7 @@ const testing = std.testing;
 const conn_mod = @import("connection.zig");
 const frame = @import("frame.zig");
 const packet = @import("packet.zig");
+const crypto = @import("crypto.zig");
 const tls = @import("tls.zig");
 const ConnectionId = @import("connection_id.zig").ConnectionId;
 const Conn = conn_mod.Connection(16);
@@ -442,4 +443,76 @@ test "max_udp_payload_size: after a Retry with a long token the whole ClientHell
         try testing.expect(c.handshake_confirmed and s.handshake_confirmed);
         try testing.expectEqual(@as(u64, hello.len), s.crypto_recv_offset[0]);
     }
+}
+
+test "max_udp_payload_size: early data sent again after a Retry fits with a longer connection ID" {
+    const io = testing.io;
+    var c = try Conn.connect(.{
+        .insecure_skip_server_verification = true,
+        .session_ticket = .{
+            .identity = @splat(1),
+            .identity_len = 16,
+            .psk = @splat(2),
+            .age_add = 0,
+            .cipher = .aes_128_gcm,
+            .received_ns = 0,
+            .max_streams_bidi = 1,
+            .max_data = 10_000,
+            .max_stream_data_bidi_remote = 10_000,
+            .max_udp_payload_size = 1200,
+        },
+    }, io);
+    defer c.deinit();
+    // Each write fills a packet, so that none fits whole after the Retry.
+    var data: [3435]u8 = undefined;
+    for (&data, 0..) |*b, i| b.* = @truncate(i % 251);
+    for (0..3) |i| try c.streamSend(0, data[i * 1145 ..][0..1145], i == 2);
+    try testing.expectEqual(@as(u64, 3), c.hot.tx_pn[2]);
+    var buf: [1500]u8 = undefined;
+    for (0..2) |_| try testing.expect(c.send(&buf, c.current_time_ns) > 0);
+    const next_pn = c.hot.tx_pn[2];
+
+    // A Retry with a connection ID of 20 bytes, 12 more than before.
+    const odcid = c.first_initial_dcid[0..c.first_initial_dcid_len];
+    var retry: [256]u8 = undefined;
+    var w = std.Io.Writer.fixed(&retry);
+    try w.writeByte(@intCast(odcid.len));
+    try w.writeAll(odcid);
+    const start = w.end;
+    try w.writeAll(&.{ 0xff, 0, 0, 0, 1, c.local_cid.bytes.len });
+    try w.writeAll(&c.local_cid.bytes);
+    try w.writeAll(&(.{20} ++ @as([20]u8, @splat(0xb7))));
+    try w.writeAll("token");
+    var tag: [16]u8 = undefined;
+    // RFC 9001 §5.8.
+    const retry_key = "\xbe\x0c\x69\x0b\x9f\x66\x57\x5a\x1d\x76\x6b\x54\xe3\x68\xc8\x4e".*;
+    const retry_nonce = "\x46\x15\x99\xd3\x5d\x63\x2b\xf2\x23\x98\x25\xbb".*;
+    std.crypto.aead.aes_gcm.Aes128Gcm.encrypt(&.{}, &tag, &.{}, w.buffered(), retry_nonce, retry_key);
+    try w.writeAll(&tag);
+    try c.receive(retry[start..w.end], SERVER_ADDR, c.current_time_ns, 0, io);
+    try testing.expect(c.client_got_retry);
+
+    var got: [data.len]u8 = @splat(0xff);
+    var fin = false;
+    var early: usize = 0;
+    while (true) {
+        const n = c.send(&buf, c.current_time_ns);
+        if (n == 0) break;
+        try testing.expect(n <= 1200);
+        if (packet.longHeaderType(buf[0], packet.QUIC_VERSION_1) != .zero_rtt) continue;
+        const keys = c.zero_rtt_keys.?;
+        const pn_off = try packet.longHeaderPnOffset(buf[0..n], packet.QUIC_VERSION_1);
+        _ = crypto.removeHeaderProtection(keys, &buf[0], buf[pn_off..][0..4], buf[pn_off + 4 ..][0..16]);
+        const hdr = (try packet.parseLongHeader(buf[0..n])).header;
+        // The numbers go on: with the same keys, one may not be used twice.
+        try testing.expectEqual(next_pn + early, hdr.packet_number);
+        const at = n - hdr.payload.len;
+        const len = try crypto.decryptPayloadInPlace(keys, hdr.packet_number, buf[0..at], buf[at..n]);
+        const f = (try frame.parseFrame(buf[at..][0..len])).frame.stream;
+        @memcpy(got[@intCast(f.offset)..][0..f.data.len], f.data);
+        fin = fin or (f.fin and f.offset + f.data.len == data.len);
+        early += 1;
+    }
+    try testing.expect(early >= 3 and fin);
+    try testing.expectEqualSlices(u8, &data, &got);
 }

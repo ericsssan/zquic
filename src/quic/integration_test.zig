@@ -839,47 +839,32 @@ test "pair: PSK resumption — server issues ticket, client resumes" {
 test "pair: 0-RTT early data accepted by server" {
     const io = std.testing.io;
     const testing = std.testing;
-    const tls_mod = @import("tls.zig");
-
-    const ticket_key: [32]u8 = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 } ++ .{ 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32 };
-
-    // First connection: full handshake to get a ticket
-    var sim1 = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9200 });
-    var server1 = try Connection(16).accept(.{ .ticket_key = &ticket_key }, io);
-    server1.current_time_ns = sim1.now_ns;
-    var client1 = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
-    client1.current_time_ns = sim1.now_ns;
-
-    try testing.expect(try sim1.runPairHandshake(&client1, &server1, io));
-    try sim1.runPairIdle(&client1, &server1, io);
-
-    const ticket: tls_mod.SessionTicket = client1.getSessionTicket() orelse return;
-    try testing.expect(ticket.identity_len > 0);
+    const ticket_key: [32]u8 = @splat(0x20);
+    const ticket = try earlyDataTicket(&ticket_key, io);
 
     // Second connection: PSK resumption with 0-RTT early data
-    var sim2 = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9201 });
-    var server2 = try Connection(16).accept(.{ .ticket_key = &ticket_key }, io);
-    server2.current_time_ns = sim2.now_ns;
-    var client2 = try Connection(16).connect(.{ .insecure_skip_server_verification = true, .session_ticket = ticket }, io);
-    client2.current_time_ns = sim2.now_ns;
+    var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9201 });
+    sim.now_ns = @truncate(std.Io.Clock.awake.now(io).nanoseconds);
+    var server = try Connection(16).accept(.{ .ticket_key = &ticket_key }, io);
+    defer server.deinit();
+    server.current_time_ns = sim.now_ns;
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true, .session_ticket = ticket }, io);
+    defer client.deinit();
+    client.current_time_ns = sim.now_ns;
 
     // Client should have 0-RTT keys
-    try testing.expect(client2.zero_rtt_keys != null);
+    try testing.expect(client.zero_rtt_keys != null);
 
     // Send early data BEFORE handshake completes
-    var payload: [512]u8 = undefined;
-    @memset(&payload, 0xEE);
-    try client2.streamSend(0, &payload, true);
+    const payload: [512]u8 = @splat(0xEE);
+    try client.streamSend(0, &payload, true);
 
-    // Complete the handshake (which also delivers the 0-RTT data)
-    try testing.expect(try sim2.runPairHandshake(&client2, &server2, io));
-    try sim2.runPairIdle(&client2, &server2, io);
-
-    // Server should have received the early data
+    // It is there when the handshake completes, before any 1-RTT packet could resend it.
+    try testing.expect(try sim.runPairHandshake(&client, &server, io));
+    try testing.expect(server.tls_state.server.accept_early_data);
     var recv_buf: [1024]u8 = undefined;
-    const received = server2.streamRecv(0, &recv_buf);
-    try testing.expectEqual(@as(usize, 512), received);
-    try testing.expectEqual(@as(u8, 0xEE), recv_buf[0]);
+    const received = server.streamRecv(0, &recv_buf);
+    try testing.expectEqualSlices(u8, &payload, recv_buf[0..received]);
 }
 
 test "pair: 0-RTT early data survives 15% packet loss" {
@@ -895,9 +880,11 @@ test "pair: 0-RTT early data survives 15% packet loss" {
     var client1 = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client1.current_time_ns = sim1.now_ns;
     try testing.expect(try sim1.runPairHandshake(&client1, &server1, io));
-    try sim1.runPairIdle(&client1, &server1, io);
+    // The server sends its ticket from tick(), which no timer asks for.
+    server1.tick(sim1.now_ns);
+    try sim1.runPairFor(&client1, &server1, io, 300_000_000);
 
-    const ticket: tls_mod.SessionTicket = client1.getSessionTicket() orelse return;
+    const ticket: tls_mod.SessionTicket = client1.getSessionTicket() orelse return error.TestUnexpectedResult;
     try testing.expect(ticket.identity_len > 0);
 
     // Second connection: 15% packet loss — early data must survive via retransmission
@@ -1104,9 +1091,11 @@ test "pair: PSK resumption handshake survives 20% reordering" {
     var client1 = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
     client1.current_time_ns = sim1.now_ns;
     try testing.expect(try sim1.runPairHandshake(&client1, &server1, io));
-    try sim1.runPairIdle(&client1, &server1, io);
+    // The server sends its ticket from tick(), which no timer asks for.
+    server1.tick(sim1.now_ns);
+    try sim1.runPairFor(&client1, &server1, io, 300_000_000);
 
-    const ticket: tls_mod.SessionTicket = client1.getSessionTicket() orelse return;
+    const ticket: tls_mod.SessionTicket = client1.getSessionTicket() orelse return error.TestUnexpectedResult;
     try testing.expect(ticket.identity_len > 0);
 
     // Second connection: 20% reordering — PSK Finished must arrive and be accepted
@@ -1786,6 +1775,419 @@ test "pair: Retry under 5% loss — handshake still completes" {
 
     const ok = try sim.runPairHandshake(&client, &server, io);
     try testing.expect(ok);
+}
+
+/// A ticket whose age the server of a later simulation accepts for 0-RTT: that
+/// simulation starts at the real time, which connect() uses for the ticket age.
+fn earlyDataTicket(ticket_key: *const [32]u8, io: std.Io) !@import("tls.zig").SessionTicket {
+    var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9300 });
+    sim.now_ns = @as(i64, @truncate(std.Io.Clock.awake.now(io).nanoseconds)) - 2_000_000_000;
+    var server = try Connection(16).accept(.{ .ticket_key = ticket_key }, io);
+    defer server.deinit();
+    server.current_time_ns = sim.now_ns;
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
+    defer client.deinit();
+    client.current_time_ns = sim.now_ns;
+    try std.testing.expect(try sim.runPairHandshake(&client, &server, io));
+    server.tick(sim.now_ns);
+    try sim.runPairFor(&client, &server, io, 300_000_000);
+    return client.getSessionTicket() orelse error.NoTicket;
+}
+
+test "pair: Retry — early data goes again in 0-RTT with the same ClientHello (RFC 9000 §17.2.5.3)" {
+    const io = std.testing.io;
+    const testing = std.testing;
+    const key: [32]u8 = @splat(0x21);
+    const other_key: [32]u8 = @splat(0x22);
+    const ticket = try earlyDataTicket(&key, io);
+
+    const cases = [_]struct { streams: u62, chunks: usize, accepted: bool = true, sent_first: usize = 99 }{
+        .{ .streams = 1, .chunks = 1 },
+        .{ .streams = 1, .chunks = 5 },
+        .{ .streams = 5, .chunks = 1 },
+        // Only the ClientHello and one packet have left when the Retry arrives.
+        .{ .streams = 1, .chunks = 5, .sent_first = 2 },
+        .{ .streams = 2, .chunks = 2, .accepted = false },
+    };
+    for (cases, 0..) |case, i| {
+        var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9301 + i });
+        sim.now_ns = @truncate(std.Io.Clock.awake.now(io).nanoseconds);
+        var server = try Connection(16).accept(.{
+            .ticket_key = if (case.accepted) &key else &other_key,
+            .validate_addr = true,
+            .token_secret = @splat(0x23),
+        }, io);
+        defer server.deinit();
+        server.current_time_ns = sim.now_ns;
+        var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true, .session_ticket = ticket }, io);
+        defer client.deinit();
+        client.current_time_ns = sim.now_ns;
+        const random = client.tls_state.client.client_random;
+
+        var data: [5000]u8 = undefined;
+        for (&data, 0..) |*b, n| b.* = @truncate(n % 251);
+        const total = case.chunks * 1000;
+        for (0..case.streams) |k| {
+            for (0..case.chunks) |n| {
+                try client.streamSend(@intCast(4 * k), data[n * 1000 ..][0..1000], n + 1 == case.chunks);
+            }
+        }
+        const sent_credit = client.conn_flow.send_total;
+        const early_packets = client.hot.tx_pn[2];
+        var out: [1500]u8 = undefined;
+        for (0..case.sent_first) |_| {
+            const n = client.send(&out, sim.now_ns);
+            if (n == 0) break;
+            sim.send(out[0..n], .c2s);
+        }
+        // Until the Retry arrives, nothing more is sent. The token holds the address.
+        const client_addr: SocketAddr = .{ .v4 = .{ .addr = .{ 127, 0, 0, 1 }, .port = 12345 } };
+        while (!client.client_got_retry) {
+            const pkt = sim.deliver() orelse return error.NoRetry;
+            if (pkt.dir == .c2s) {
+                try server.receive(pkt.data, client_addr, sim.now_ns, 0, io);
+                sim.drainEndpointSend(&server, .s2c);
+            } else try client.receive(pkt.data, client.peer_addr, sim.now_ns, 0, io);
+        }
+        // New packet numbers, the same keys, and no new flow control credit used.
+        try testing.expect(client.hot.tx_pn[2] > early_packets);
+        try testing.expectEqual(sent_credit, client.conn_flow.send_total);
+        try testing.expectEqual(@as(u64, 0), client.loss.bytes_in_flight);
+
+        try testing.expect(try sim.runPairHandshake(&client, &server, io));
+        try testing.expectEqualSlices(u8, &random, &client.tls_state.client.client_random);
+        try testing.expectEqual(@as(u64, 0), server.aead_auth_failures);
+        try testing.expectEqual(case.accepted, server.tls_state.server.accept_early_data);
+        // Accepted, it is there before any 1-RTT packet of the client.
+        if (!case.accepted) try sim.runPairFor(&client, &server, io, 200_000_000);
+        for (0..case.streams) |k| {
+            var got: [6000]u8 = undefined;
+            const n = server.streamRecv(@intCast(4 * k), &got);
+            try testing.expectEqualSlices(u8, data[0..total], got[0..n]);
+            try testing.expect(server.streamFinished(@intCast(4 * k)));
+        }
+    }
+}
+
+/// Give the client a Retry with `token`. The server gets the connection IDs to
+/// confirm in its transport parameters, as if it had sent that Retry itself.
+fn retryByHand(client: *Connection(16), server: *Connection(16), token: []const u8, now_ns: i64, io: std.Io) !void {
+    const odcid_len = client.first_initial_dcid_len;
+    var odcid: [20]u8 = @splat(0);
+    @memcpy(odcid[0..odcid_len], client.first_initial_dcid[0..odcid_len]);
+    server.original_dcid = odcid;
+    server.original_dcid_len = odcid_len;
+    server.retry_scid = .{ .bytes = @splat(0xb7) };
+    var buf: [1024]u8 = undefined;
+    const n = packet_mod.encodeRetry(&buf, &client.local_cid.bytes, server.retry_scid.?, token, odcid[0..odcid_len], packet_mod.QUIC_VERSION_1);
+    try client.receive(buf[0..n], client.peer_addr, now_ns, 0, io);
+    try std.testing.expect(client.client_got_retry);
+}
+
+test "pair: Retry — a stream reset before it sends RESET_STREAM and no data (RFC 9000 §3.1, §4.5)" {
+    const io = std.testing.io;
+    const testing = std.testing;
+    const key: [32]u8 = @splat(0x24);
+    const ticket = try earlyDataTicket(&key, io);
+
+    for ([_]bool{ false, true }) |fin| {
+        var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9320 });
+        sim.now_ns = @truncate(std.Io.Clock.awake.now(io).nanoseconds);
+        var server = try Connection(16).accept(.{ .ticket_key = &key }, io);
+        defer server.deinit();
+        server.current_time_ns = sim.now_ns;
+        var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true, .session_ticket = ticket }, io);
+        defer client.deinit();
+        client.current_time_ns = sim.now_ns;
+
+        // Stream 0 is reset, stream 2 as well, and stream 4 is not.
+        const data: [1000]u8 = @splat('x');
+        for ([_]u62{ 0, 2, 4 }) |id| try client.streamSend(id, &data, fin or id == 4);
+        var out: [1500]u8 = undefined;
+        while (client.send(&out, sim.now_ns) != 0) {}
+        for ([_]u62{ 0, 2 }) |id| try testing.expectError(error.NoAppKeys, client.resetStream(id, 9));
+        const early_packets = client.hot.tx_pn[2];
+        try testing.expectEqual(@as(u64, 3), early_packets);
+        try retryByHand(&client, &server, "token", sim.now_ns, io);
+        // Only stream 4 goes again.
+        try testing.expectEqual(early_packets + 1, client.hot.tx_pn[2]);
+
+        try testing.expect(try sim.runPairHandshake(&client, &server, io));
+        try testing.expect(server.tls_state.server.accept_early_data);
+        try testing.expectEqual(@as(usize, 1000), server.streamRecv(4, &out));
+
+        // The resets follow at once; no timer has to call tick() for them.
+        try testing.expectEqual(@as(u16, 0), @as(u16, client.pending_reset_count));
+        try testing.expect(client.streams.get(2) == null);
+        try sim.runPairFor(&client, &server, io, 100_000_000);
+        try testing.expect(server.isEstablished() and client.isEstablished());
+        const st = server.streams.get(0) orelse return error.TestNoReset;
+        try testing.expect(st.peer_reset);
+        try testing.expectEqual(@as(?u64, data.len), @as(?u64, st.final_size));
+        try testing.expectEqual(@as(usize, 0), server.streamRecv(0, &out));
+
+        // Stream 0 ends once the server has ended its direction too.
+        try testing.expect(client.streams.get(0) != null);
+        try server.resetStream(0, 10);
+        try sim.runPairFor(&client, &server, io, 100_000_000);
+        try testing.expect(client.streams.get(0) == null);
+        try testing.expect(server.streams.get(0) == null);
+    }
+}
+
+test "pair: Retry — a stream reset after it, with data waiting for the window, sends no data after RESET_STREAM" {
+    const io = std.testing.io;
+    const testing = std.testing;
+    const key: [32]u8 = @splat(0x28);
+    const ticket = try earlyDataTicket(&key, io);
+
+    // The slot of stream 2 is freed with the reset, that of stream 0 is not.
+    const cases = [_]struct { id: u62, fin: bool }{
+        .{ .id = 2, .fin = false },
+        .{ .id = 2, .fin = true },
+        .{ .id = 0, .fin = true },
+    };
+    for (cases) |case| {
+        var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9325 });
+        sim.now_ns = @truncate(std.Io.Clock.awake.now(io).nanoseconds);
+        var server = try Connection(16).accept(.{ .ticket_key = &key }, io);
+        defer server.deinit();
+        server.current_time_ns = sim.now_ns;
+        var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true, .session_ticket = ticket }, io);
+        defer client.deinit();
+        client.current_time_ns = sim.now_ns;
+
+        // Fill the window, so that the end of the data waits after the Retry.
+        const data: [1000]u8 = @splat('x');
+        var total: usize = 0;
+        while (client.streamSend(case.id, &data, false)) |_| {
+            total += data.len;
+        } else |err| try testing.expectEqual(error.CongestionWindowFull, err);
+        const room = client.congestion.cwnd - client.bytes_queued - 64;
+        try client.streamSend(case.id, data[0..@intCast(room)], case.fin);
+        total += @intCast(room);
+        var out: [1500]u8 = undefined;
+        while (client.send(&out, sim.now_ns) != 0) {}
+        try retryByHand(&client, &server, &@as([512]u8, @splat('t')), sim.now_ns, io);
+        try testing.expect(client.stream_pending_retx_count > 0);
+        try testing.expectError(error.NoAppKeys, client.resetStream(case.id, 9));
+        const next_pn = client.hot.tx_pn[2];
+
+        try testing.expect(try sim.runPairHandshake(&client, &server, io));
+        try testing.expectEqual(case.id == 2, client.streams.get(case.id) == null);
+        try sim.runPairFor(&client, &server, io, 300_000_000);
+        try testing.expectEqual(@as(u8, 0), client.stream_pending_retx_count);
+        const st = server.streams.get(case.id) orelse return error.TestNoReset;
+        try testing.expect(st.peer_reset);
+        try testing.expectEqual(@as(?u64, total), @as(?u64, st.final_size));
+        // No data and no FIN has followed. Slots keep what was in them.
+        var reset_pn: ?u64 = null;
+        var last_data_pn: u64 = 0;
+        for (client.loss.sent.slots, client.loss.sent.frame_info) |slot, info| {
+            if (slot.epoch != 2 or slot.size == 0) continue;
+            for (info.frames[0..info.count]) |f| switch (f) {
+                .reset_stream => reset_pn = slot.pn,
+                .stream => last_data_pn = @max(last_data_pn, slot.pn),
+                else => {},
+            };
+        }
+        try testing.expect(last_data_pn > 0 and last_data_pn < next_pn and reset_pn != null);
+    }
+}
+
+test "pair: Retry with a 512-byte token — early data up to the congestion window goes again" {
+    const io = std.testing.io;
+    const testing = std.testing;
+    const key: [32]u8 = @splat(0x25);
+    const ticket = try earlyDataTicket(&key, io);
+    var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9330 });
+    sim.now_ns = @truncate(std.Io.Clock.awake.now(io).nanoseconds);
+    var server = try Connection(16).accept(.{ .ticket_key = &key }, io);
+    defer server.deinit();
+    server.current_time_ns = sim.now_ns;
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true, .session_ticket = ticket }, io);
+    defer client.deinit();
+    client.current_time_ns = sim.now_ns;
+
+    var data: [65536]u8 = undefined;
+    for (&data, 0..) |*b, i| b.* = @truncate(i % 251);
+    var total: usize = 0;
+    var out: [1500]u8 = undefined;
+    while (true) : (total += 1000) {
+        client.streamSend(0, data[total..][0..1000], false) catch |err| {
+            try testing.expectEqual(error.CongestionWindowFull, err);
+            break;
+        };
+        while (client.send(&out, sim.now_ns) != 0) {}
+    }
+    try testing.expect(client.loss.bytes_in_flight > 0);
+    try retryByHand(&client, &server, &@as([512]u8, @splat('t')), sim.now_ns, io);
+
+    // The longer Initial leaves less room, so the end of the data waits.
+    try testing.expect(client.stream_pending_retx_count > 0);
+    sim.drainEndpointSend(&client, .c2s);
+    try testing.expect(client.loss.bytes_in_flight <= client.congestion.cwnd);
+
+    try testing.expect(try sim.runPairHandshake(&client, &server, io));
+    try testing.expect(server.tls_state.server.accept_early_data);
+    try sim.runPairFor(&client, &server, io, 300_000_000);
+    var got: [data.len]u8 = undefined;
+    const n = server.streamRecv(0, &got);
+    try testing.expectEqualSlices(u8, data[0..total], got[0..n]);
+    try testing.expectEqual(@as(u8, 0), client.stream_pending_retx_count);
+}
+
+test "pair: Retry the server did not send — early data goes again once, then the client gives up" {
+    const io = std.testing.io;
+    const testing = std.testing;
+    const key: [32]u8 = @splat(0x26);
+    const ticket = try earlyDataTicket(&key, io);
+    var now: i64 = @truncate(std.Io.Clock.awake.now(io).nanoseconds);
+    var server = try Connection(16).accept(.{ .ticket_key = &key }, io);
+    defer server.deinit();
+    server.current_time_ns = now;
+    var other = try Connection(16).accept(.{}, io);
+    defer other.deinit();
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true, .session_ticket = ticket }, io);
+    defer client.deinit();
+    client.current_time_ns = now;
+
+    // The server gets the first flight and answers it.
+    const data: [1000]u8 = @splat('x');
+    try client.streamSend(0, &data, true);
+    var out: [1500]u8 = undefined;
+    while (true) {
+        const n = client.send(&out, now);
+        if (n == 0) break;
+        try server.receive(out[0..n], CLIENT_ADDR, now, 0, io);
+    }
+    const early_packets = client.hot.tx_pn[2];
+    try retryByHand(&client, &other, "token", now, io);
+    try testing.expectEqual(2 * early_packets, client.hot.tx_pn[2]);
+
+    // The keys of its Initial come from the first connection ID, not the new one.
+    var answers: usize = 0;
+    while (true) : (answers += 1) {
+        const n = server.send(&out, now);
+        if (n == 0) break;
+        client.receive(out[0..n], client.peer_addr, now, 0, io) catch {};
+    }
+    try testing.expect(answers > 0);
+    try testing.expect(!client.peer_initial_scid_set);
+    try testing.expect(client.hot.state == .handshake);
+    try testing.expectEqual(2 * early_packets, client.hot.tx_pn[2]);
+
+    // Without an answer to its new Initial, the client stops at the idle timeout.
+    for (0..200) |_| {
+        while (client.send(&out, now) != 0) {}
+        if (client.isClosed()) break;
+        now = @max(now, client.nextTimeout() orelse break);
+        client.tick(now);
+    }
+    try testing.expect(client.isClosed());
+}
+
+test "Retry: congestion control, loss recovery and the CRYPTO resend state start again (RFC 9002 §6.3)" {
+    const io = std.testing.io;
+    const testing = std.testing;
+    var server = try Connection(16).accept(.{}, io);
+    defer server.deinit();
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
+    defer client.deinit();
+    const initial_cwnd = client.congestion.cwnd;
+
+    // No answer: PTOs send the ClientHello again.
+    var now = client.current_time_ns;
+    var out: [1500]u8 = undefined;
+    for (0..4) |_| {
+        while (client.send(&out, now) != 0) {}
+        now = client.nextTimeout().?;
+        client.tick(now);
+    }
+    try testing.expect(client.loss.pto_count > 0);
+    try testing.expect(client.crypto_resent_bytes > 0);
+    try testing.expect(client.loss.last_ack_eliciting_ns != null);
+    try testing.expect(client.loss.delivery.first_sent_ns != 0);
+    try testing.expect(client.pto_deadline_ns != null);
+    // The rest needs an ACK or a long wait.
+    client.congestion.cwnd = initial_cwnd / 2;
+    client.time_loss_alarm_ns = now;
+    client.crypto_retx_pos[0] = 100;
+    client.crypto_pending_retx_count = 1;
+    client.crypto_resent_ns[0] = now;
+
+    try retryByHand(&client, &server, "token", now, io);
+    try testing.expectEqual(@as(u32, 0), @as(u32, client.loss.pto_count));
+    try testing.expectEqual(@as(u64, 0), client.loss.bytes_in_flight);
+    try testing.expectEqual(@as(?i64, null), client.loss.last_ack_eliciting_ns);
+    try testing.expectEqual(@as(i64, 0), client.loss.delivery.first_sent_ns);
+    try testing.expectEqual(initial_cwnd, client.congestion.cwnd);
+    try testing.expectEqual(@as(?i64, null), client.pto_deadline_ns);
+    try testing.expectEqual(@as(?i64, null), client.time_loss_alarm_ns);
+    try testing.expectEqual(@as(usize, 0), client.crypto_retx_pos[0]);
+    try testing.expectEqual(@as(u8, 0), client.crypto_pending_retx_count);
+    try testing.expect(client.crypto_resent_bytes == 0);
+    try testing.expectEqual(@as(?i64, null), client.crypto_resent_ns[0]);
+}
+
+test "Retry: a late ACK for early data sent before it acknowledges nothing" {
+    const io = std.testing.io;
+    const testing = std.testing;
+    const key: [32]u8 = @splat(0x27);
+    const ticket = try earlyDataTicket(&key, io);
+    const now: i64 = @truncate(std.Io.Clock.awake.now(io).nanoseconds);
+    var server = try Connection(16).accept(.{}, io);
+    defer server.deinit();
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true, .session_ticket = ticket }, io);
+    defer client.deinit();
+    client.current_time_ns = now;
+    const data: [1000]u8 = @splat('x');
+    for (0..3) |_| try client.streamSend(0, &data, false);
+    var out: [1500]u8 = undefined;
+    while (client.send(&out, now) != 0) {}
+    const before = client.hot.tx_pn[2];
+    try retryByHand(&client, &server, "token", now, io);
+    while (client.send(&out, now) != 0) {}
+    const in_flight = client.loss.bytes_in_flight;
+
+    var ack = std.mem.zeroes(@import("frame.zig").AckFrame);
+    ack.largest_acked = @intCast(before - 1);
+    ack.range_count = 1;
+    ack.ranges[0].ack_range = @intCast(before - 1);
+    try client.processAck(ack, 2);
+    const st = client.streams.get(0).?;
+    try testing.expectEqual(@as(u64, 0), st.send_acked);
+    try testing.expectEqual(in_flight, client.loss.bytes_in_flight);
+
+    // One for the new packets does.
+    ack.largest_acked = @intCast(client.hot.tx_pn[2] - 1);
+    ack.ranges[0].ack_range = @intCast(client.hot.tx_pn[2] - 1 - before);
+    try client.processAck(ack, 2);
+    try testing.expectEqual(@as(u64, 3000), st.send_acked);
+}
+
+test "a server without 1-RTT keys keeps lost stream data for later" {
+    const io = std.testing.io;
+    const testing = std.testing;
+    const crypto = @import("crypto.zig");
+    var server = try Connection(16).accept(.{}, io);
+    defer server.deinit();
+    server.zero_rtt_keys = crypto.PacketKeys{ .key = @splat(1), .iv = @splat(2), .hp = @splat(3), .suite = .aes_128_gcm };
+    const st = (try server.streams.getOrCreate(0)).?;
+    try testing.expectEqual(@as(usize, 5), st.bufferSendData("hello"));
+    st.onSent(5);
+    server.stream_pending_retx[0] = .{ .stream_id = 0, .offset = 0, .len = 5, .fin = false };
+    server.stream_pending_retx_count = 1;
+
+    // Any ACK makes it look at the lost data again.
+    server.hot.tx_pn[0] = 1;
+    var ack = std.mem.zeroes(@import("frame.zig").AckFrame);
+    ack.range_count = 1;
+    try server.processAck(ack, 0);
+    try testing.expectEqual(@as(u64, 0), server.hot.tx_pn[2]);
+    try testing.expectEqual(server.sq_head, server.sq_tail);
+    try testing.expectEqual(@as(u8, 1), server.stream_pending_retx_count);
+    try testing.expectEqual(@as(u32, 5), server.stream_pending_retx[0].len);
 }
 
 // ---------------------------------------------------------------------------
