@@ -281,6 +281,15 @@ test "tpauth: server rejects a client that omits initial_source_connection_id" {
     try expectServerRejects(&client, &server, io);
 }
 
+test "tpauth: server rejects a max_udp_payload_size below 1200" {
+    const io = std.testing.io;
+    var server = try Connection(16).accept(.{}, io);
+    server.current_time_ns = NOW;
+    var client = TestClient.init(server.local_cid.bytes, io);
+    client.tls.our_transport_params.max_udp_payload_size = 1199;
+    try expectServerRejects(&client, &server, io);
+}
+
 test "tpauth: server rejects server-only transport parameters from a client (RFC 9000 §18.2)" {
     const io = std.testing.io;
     const Mut = *const fn (*transport_params.TransportParams) void;

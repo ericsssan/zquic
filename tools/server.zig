@@ -20,6 +20,7 @@ const DEFAULT_PORT: u16 = 443;
 const MAX_DATAGRAM = 1452;
 // Chunk size must fit inside a single QUIC packet (MAX_DATAGRAM=1452 minus
 // short header ~13 + AEAD 16 + STREAM frame header ~17 = ~46 bytes overhead).
+// sendChunk() makes it smaller for a peer that accepts less.
 const SEND_CHUNK: usize = 1380;
 // Maximum concurrent file transfers per connection. This is also the size of the
 // QUIC stream table (see `Conn` below), which is a SINGLE shared pool across both
@@ -1128,7 +1129,7 @@ fn advanceTransferGeneric(conn: *Conn, t: *FileTransfer, io: std.Io, is_h3: bool
     const DATA_HDR_MAX: usize = if (is_h3) 8 else 0;
     var data_buf: [SEND_CHUNK]u8 = undefined;
     // No more than the peer's flow control limits take, or nothing would be sent.
-    const credit: usize = @intCast(@min(conn.streamSendCredit(t.stream_id), SEND_CHUNK));
+    const credit: usize = @intCast(@min(conn.streamSendCredit(t.stream_id), sendChunk(conn)));
     const read_limit = credit -| DATA_HDR_MAX;
     if (read_limit == 0) {
         // The FIN needs no credit.
@@ -1537,6 +1538,11 @@ const RecvBatch = struct {
     msgs: [BATCH_SIZE]std.os.linux.mmsghdr,
 };
 
+/// Stream data for one packet the peer accepts.
+fn sendChunk(conn: *const Conn) usize {
+    return @min(SEND_CHUNK, conn.maxDatagramSize() - (MAX_DATAGRAM - SEND_CHUNK));
+}
+
 /// Per-connection send buffer pool.
 ///
 /// `bufs`  — SEND_BATCH separate per-packet buffers for the plain sendmmsg path
@@ -1761,6 +1767,22 @@ test "server: HTTP/3 serves an absolute path and answers a refused one with 404"
         @memcpy(request[header_len..][0..block_len], block[0..block_len]);
         try expectRequest(startTransferH3, request[0 .. header_len + block_len], case.file_path, response[0..response_len]);
     }
+}
+
+test "server: a chunk of file data fits one packet the peer accepts" {
+    var slots: [MAX_CONNS]?*ConnSlot = @splat(null);
+    const slot = try allocateSlot(&slots, .{}, std.testing.io);
+    defer freeSlot(&slots[0], std.testing.io);
+    const conn = &slot.conn;
+    const keys: quic.crypto.PacketKeys = .{ .key = @splat(1), .iv = @splat(2), .hp = @splat(3), .suite = .aes_128_gcm };
+    conn.app_keys = .{ .client = keys, .server = keys };
+    conn.hot.state = .established;
+    _ = (try conn.streams.getOrCreate(0)).?;
+    try std.testing.expectEqual(SEND_CHUNK, sendChunk(conn));
+    conn.peer_max_udp_payload = 1200;
+    const data: [SEND_CHUNK]u8 = @splat(7);
+    try conn.streamSend(0, data[0..sendChunk(conn)], false);
+    try std.testing.expectEqual(@as(usize, 1), conn.sendQueueLen());
 }
 
 test "server: a transfer the peer cancels is dropped" {

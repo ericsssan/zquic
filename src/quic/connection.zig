@@ -719,6 +719,10 @@ pub fn Connection(comptime max_streams: usize) type {
         /// Current discovered path MTU (bytes). Starts at QUIC minimum (1200).
         /// Increased when probes are successfully ACKed, decreased on loss.
         path_mtu: u16 = 1200,
+        /// Largest datagram the peer accepts: its max_udp_payload_size (RFC 9000
+        /// §18.2), or that of the earlier session during 0-RTT (§7.4.1). No limit
+        /// until one is known. Never below 1200.
+        peer_max_udp_payload: u16 = std.math.maxInt(u16),
         /// In-flight PMTUD probe state (null if no probe active).
         pmtud_probing: ?struct {
             target_size: u16, // size we're probing
@@ -1293,9 +1297,6 @@ pub fn Connection(comptime max_streams: usize) type {
             @memcpy(self.client_odcid[0..cid_mod.len], &initial_dcid);
             self.client_odcid_len = cid_mod.len;
 
-            // Queue the ClientHello as an Initial CRYPTO frame.
-            try self.queueTlsOutput(ch_buf[0..ch_len]);
-
             // If PSK was offered, set 0-RTT keys for early data sending.
             if (tls_client.early_keys) |ek| {
                 self.zero_rtt_keys = ek;
@@ -1310,9 +1311,13 @@ pub fn Connection(comptime max_streams: usize) type {
                         .initial_max_stream_data_uni = st.max_stream_data_uni,
                         .initial_max_streams_bidi = st.max_streams_bidi,
                         .initial_max_streams_uni = st.max_streams_uni,
+                        .max_udp_payload_size = st.max_udp_payload_size,
                     });
                 }
             }
+
+            // Queue the ClientHello as an Initial CRYPTO frame.
+            try self.queueTlsOutput(ch_buf[0..ch_len]);
         }
 
         // -----------------------------------------------------------------------
@@ -1545,7 +1550,7 @@ pub fn Connection(comptime max_streams: usize) type {
                     const next_meta = self.sq_meta[self.sq_head & mask];
                     if (next_meta.epoch >= 2 or self.needsRebuild(next_meta)) break;
                     const next_slot = &self.sq[self.sq_head & mask];
-                    if (total + next_slot.len > out.len) break;
+                    if (total + next_slot.len > @min(out.len, self.maxDatagramSize())) break;
                     const counted = charged + next_meta.charged;
                     const next_min_len: usize = if (next_meta.epoch == 0 and next_meta.ack_eliciting and out.len >= 1200) 1200 else min_len;
                     if (limited and @max(total + next_slot.len, next_min_len) -| counted > room) break;
@@ -1633,10 +1638,10 @@ pub fn Connection(comptime max_streams: usize) type {
         }
 
         /// True when a queued packet cannot be sent as it is: it is addressed to a
-        /// retired peer ID, it is not counted against the address limit, or its slot
-        /// only describes the frame to send.
+        /// retired peer ID, it is not counted against the address limit, it is larger
+        /// than the peer accepts, or its slot only describes the frame to send.
         fn needsRebuild(self: *const Self, meta: SendMeta) bool {
-            if (meta.unbuilt or meta.uncounted) return true;
+            if (meta.unbuilt or meta.uncounted or meta.size > self.maxDatagramSize()) return true;
             return (meta.dcid_sequence orelse return false) < self.peer_cid_retire_prior;
         }
 
@@ -2159,7 +2164,8 @@ pub fn Connection(comptime max_streams: usize) type {
             return @min(stream_credit, self.conn_flow.send_max -| self.conn_flow.send_total);
         }
 
-        /// Buffer stream data for sending and queue a packet.
+        /// Buffer stream data for sending and queue a packet, or two when the data
+        /// does not fit a datagram within the peer's max_udp_payload_size.
         ///
         /// Data beyond the peer's flow control limits is refused as a whole with
         /// error.StreamNotWritable: retry once the peer has raised them, or write
@@ -3910,6 +3916,7 @@ pub fn Connection(comptime max_streams: usize) type {
             self.peer_max_stream_data_uni = params.initial_max_stream_data_uni;
             self.peer_max_streams_bidi = @intCast(@min(params.initial_max_streams_bidi, max_varint));
             self.peer_max_streams_uni = @intCast(@min(params.initial_max_streams_uni, max_varint));
+            self.peer_max_udp_payload = @intCast(@min(@max(params.max_udp_payload_size, 1200), std.math.maxInt(u16)));
             // Streams already open, which 0-RTT can have created.
             var it = self.streams.iter();
             while (it.next()) |st| st.send_max = self.initialSendMax(st.id);
@@ -4629,7 +4636,7 @@ pub fn Connection(comptime max_streams: usize) type {
         /// queue within the congestion window; PTO probes are exempt (RFC 9002 §7.5).
         fn resendRange(self: *Self, st: *stream_mod.Stream, range: stream_mod.ByteRange, fin: bool, cwnd_limited: bool) ?stream_mod.ByteRange {
             var buf: [MAX_SEND_PACKET_SIZE]u8 = undefined;
-            const budget = MAX_SEND_PACKET_SIZE - (1 + @as(usize, self.peer_scid_len) + 4 + 16);
+            const budget = self.maxDatagramSize() - (1 + @as(usize, self.peer_scid_len) + 4 + 16);
             // Whole multiples of the longest frame, so that a range is cut where the
             // frames were and no short remainder is left over.
             const whole: usize = @max(st.max_frame_len, 1);
@@ -4740,7 +4747,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 }
                 // Skip epochs whose keys are discarded, as recordSent does.
                 if (epoch < self.firstLossEpoch()) continue;
-                const max_chunk = MAX_SEND_PACKET_SIZE - self.cryptoOverhead(epoch);
+                const max_chunk = self.maxDatagramSize() - self.cryptoOverhead(epoch);
                 const data_len = self.crypto_send_saved_len[epoch];
                 // Acknowledged parts are not sent again.
                 const p_end = @min(@as(usize, p.offset) + p.len, data_len);
@@ -4818,7 +4825,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 @intCast(pn),
                 ct_len,
             );
-            if (hdr_len + ct_len > MAX_SEND_PACKET_SIZE) {
+            if (hdr_len + ct_len > self.maxDatagramSize()) {
                 self.hot.tx_pn[0] -= 1;
                 return error.PacketTooLarge;
             }
@@ -4848,7 +4855,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 @intCast(pn),
                 ct_len,
             );
-            if (hdr_len + ct_len > MAX_SEND_PACKET_SIZE) {
+            if (hdr_len + ct_len > self.maxDatagramSize()) {
                 self.hot.tx_pn[1] -= 1;
                 return error.PacketTooLarge;
             }
@@ -4893,6 +4900,13 @@ pub fn Connection(comptime max_streams: usize) type {
         fn addressLimited(self: *const Self) bool {
             return !self.path_validated and
                 (self.bytes_unvalidated_recv > 0 or self.validated_peer_addr != null);
+        }
+
+        /// Largest datagram we send: what a queue slot holds, within the limit of
+        /// the peer (RFC 9000 §18.2). Stream data needs about 50 bytes of it for
+        /// headers and the AEAD tag.
+        pub fn maxDatagramSize(self: *const Self) usize {
+            return @min(MAX_SEND_PACKET_SIZE, self.peer_max_udp_payload);
         }
 
         /// Reserve the next send queue slot for zero-copy writes.
@@ -4951,7 +4965,7 @@ pub fn Connection(comptime max_streams: usize) type {
         /// Room for a CRYPTO packet of `epoch`: its data gets this less
         /// cryptoOverhead(). 0 when the anti-amplification limit allows none.
         fn cryptoPacketRoom(self: *const Self, epoch: u8) usize {
-            if (!self.addressLimited()) return MAX_SEND_PACKET_SIZE;
+            if (!self.addressLimited()) return self.maxDatagramSize();
             // The reservation also has the frame header and the AEAD tag on top of
             // the data and the overhead.
             const framing = 32;
@@ -4963,7 +4977,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 const padding = self.countedPadding() -| framing;
                 if (padding > self.cryptoOverhead(epoch)) return padding;
             }
-            return @intCast(@min(room -| framing, MAX_SEND_PACKET_SIZE));
+            return @intCast(@min(room -| framing, self.maxDatagramSize()));
         }
 
         /// Commit a previously reserved send slot with the actual packet length.
@@ -5062,7 +5076,7 @@ pub fn Connection(comptime max_streams: usize) type {
                         @intCast(pn),
                         ct_len, // payload_len = ciphertext + AEAD tag (RFC 9000 §17.2)
                     );
-                    if (hdr_len + ct_len > MAX_SEND_PACKET_SIZE) return error.PacketTooLarge;
+                    if (hdr_len + ct_len > self.maxDatagramSize()) return error.PacketTooLarge;
                     crypto.encryptPayload(ik, pn, slot_buf[0..hdr_len], self.pkt_scratch[0..fpos], slot_buf[hdr_len..][0..ct_len]);
                     crypto.applyHeaderProtection(ik, &slot_buf[0], slot_buf[hdr_len - 4 ..][0..4], slot_buf[hdr_len..][0..16]);
                     self.commitSendSlot(hdr_len + ct_len);
@@ -5087,7 +5101,7 @@ pub fn Connection(comptime max_streams: usize) type {
                         @intCast(pn),
                         ct_len, // payload_len = ciphertext + AEAD tag (RFC 9000 §17.2)
                     );
-                    if (hdr_len + ct_len > MAX_SEND_PACKET_SIZE) return error.PacketTooLarge;
+                    if (hdr_len + ct_len > self.maxDatagramSize()) return error.PacketTooLarge;
                     crypto.encryptPayload(hk, pn, slot_buf[0..hdr_len], self.pkt_scratch[0..fpos], slot_buf[hdr_len..][0..ct_len]);
                     crypto.applyHeaderProtection(hk, &slot_buf[0], slot_buf[hdr_len - 4 ..][0..4], slot_buf[hdr_len..][0..16]);
                     self.commitSendSlot(hdr_len + ct_len);
@@ -5133,7 +5147,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 return err;
             };
             const hdr_len = packet.encodeShortHeader(slot_buf, self.peer_scid[0..self.peer_scid_len], @intCast(pn), self.current_key_phase);
-            if (hdr_len + ct_len > MAX_SEND_PACKET_SIZE) {
+            if (hdr_len + ct_len > self.maxDatagramSize()) {
                 self.hot.tx_pn[2] -= 1;
                 return error.PacketTooLarge;
             }
@@ -5259,21 +5273,23 @@ pub fn Connection(comptime max_streams: usize) type {
 
         /// Queue a PMTUD probe: a PING frame padded to target_size.
         /// Only works in 1-RTT (post-handshake); pre-handshake probes are not supported.
-        /// Determine the next MTU size to probe. Probes: 1200 → 1500 → 2048 → 4096 → MAX_PACKET_SIZE.
+        /// Determine the next MTU size to probe. Probes: 1200 → 1500 → 2048 → 4096 → MAX_PACKET_SIZE,
+        /// but never more than the peer accepts.
         pub fn getNextPmtudSize(self: *const Self) u16 {
-            return switch (self.path_mtu) {
+            const next: u16 = switch (self.path_mtu) {
                 0...1199 => 1200,
                 1200...1499 => 1500,
                 1500...2047 => 2048,
                 2048...4095 => 4096,
                 else => @min(@as(u16, 65535), self.path_mtu *| 2), // exponential growth beyond 4096
             };
+            return @min(next, self.peer_max_udp_payload);
         }
 
         pub fn queuePmtudProbe(self: *Self, target_size: u16) !void {
             if (self.app_keys == null) return error.InvalidState;
             if (target_size < 1200 or target_size > 65535) return error.InvalidSize;
-            if (target_size > MAX_SEND_PACKET_SIZE) return error.PacketTooLarge;
+            if (target_size > self.maxDatagramSize()) return error.PacketTooLarge;
 
             var pos: usize = 0;
             pos += frame.encodeFrame(self.pkt_scratch[pos..], .ping);
@@ -5388,25 +5404,21 @@ pub fn Connection(comptime max_streams: usize) type {
                 break :blk tls_data.len;
             };
 
-            // Initial epoch: ServerHello.
-            if (sh_end > 0) {
-                const n = self.sendCryptoChunk(tls_data[0..sh_end], 0) catch {
-                    // If sending fails (e.g., amplification limit or packet too large),
-                    // treat it as 0 bytes sent and let normal retry mechanisms handle it.
-                    // ServerHello will be retried by PTO mechanism or next client packet
-                    return;
-                };
-                // The limit has no room for it: keep it, and the data after it,
-                // until it does.
+            // Initial epoch: ServerHello, or a ClientHello, which can take more than
+            // one packet.
+            var sent: usize = 0;
+            while (sent < sh_end) {
+                const n = self.sendCryptoChunk(tls_data[sent..sh_end], 0) catch 0;
+                // No room for the rest: keep it, and the data after it, until there is.
                 if (n == 0) {
-                    self.deferServerHello(tls_data[0..sh_end]);
+                    self.deferInitialCrypto(tls_data[sent..sh_end]);
                     self.bufferHsCrypto(tls_data[sh_end..]);
                     return;
                 }
+                sent += n;
             }
 
             // Handshake epoch: EncryptedExtensions + Certificate + CertificateVerify + Finished.
-            var sent: usize = sh_end;
             while (sent < tls_data.len) {
                 const prev_sent = sent;
                 const n = self.sendCryptoChunk(tls_data[sent..], 1) catch {
@@ -5432,8 +5444,8 @@ pub fn Connection(comptime max_streams: usize) type {
             self.tls_pending_hs_offset = 0;
         }
 
-        /// Keep a ServerHello for drainPendingCryptoRetx().
-        fn deferServerHello(self: *Self, data: []const u8) void {
+        /// Keep Initial CRYPTO data for drainPendingCryptoRetx().
+        fn deferInitialCrypto(self: *Self, data: []const u8) void {
             const offset: usize = self.crypto_send_saved_len[0];
             if (self.crypto_pending_retx_count >= MAX_PENDING_RETX) return;
             if (offset + data.len > self.crypto_send_saved[0].len) return;
@@ -5457,7 +5469,7 @@ pub fn Connection(comptime max_streams: usize) type {
         }
 
         fn sendCryptoChunk(self: *Self, data: []const u8, epoch: u8) !usize {
-            // Per-packet data limit: MAX_SEND_PACKET_SIZE minus overhead.
+            // Per-packet data limit: maxDatagramSize() minus overhead.
             // Header worst case: 1 (first) + 4 (version) + 1 (DCID len) + 20 (DCID max) +
             //                    1 (SCID len) + 20 (SCID max) + 3 (token len varint) +
             //                    2 (length varint) + 4 (pn) = ~56-67B
@@ -5514,7 +5526,7 @@ pub fn Connection(comptime max_streams: usize) type {
                         @intCast(pn),
                         ct_len,
                     );
-                    if (hdr_len + ct_len > MAX_SEND_PACKET_SIZE) return error.PacketTooLarge;
+                    if (hdr_len + ct_len > self.maxDatagramSize()) return error.PacketTooLarge;
                     crypto.encryptPayload(ik, pn, slot_buf[0..hdr_len], self.pkt_scratch[0..fpos], slot_buf[hdr_len..][0..ct_len]);
                     crypto.applyHeaderProtection(ik, &slot_buf[0], slot_buf[hdr_len - 4 ..][0..4], slot_buf[hdr_len..][0..16]);
                     self.commitSendSlot(hdr_len + ct_len);
@@ -5551,7 +5563,7 @@ pub fn Connection(comptime max_streams: usize) type {
                         @intCast(pn),
                         ct_len,
                     );
-                    if (hdr_len + ct_len > MAX_SEND_PACKET_SIZE) return error.PacketTooLarge;
+                    if (hdr_len + ct_len > self.maxDatagramSize()) return error.PacketTooLarge;
                     crypto.encryptPayload(hk, pn, slot_buf[0..hdr_len], self.pkt_scratch[0..fpos], slot_buf[hdr_len..][0..ct_len]);
                     crypto.applyHeaderProtection(hk, &slot_buf[0], slot_buf[hdr_len - 4 ..][0..4], slot_buf[hdr_len..][0..16]);
                     self.commitSendSlot(hdr_len + ct_len);
@@ -5652,7 +5664,7 @@ pub fn Connection(comptime max_streams: usize) type {
                         @intCast(pn),
                         ct_len,
                     );
-                    if (hdr_len + ct_len > MAX_SEND_PACKET_SIZE) {
+                    if (hdr_len + ct_len > self.maxDatagramSize()) {
                         self.hot.tx_pn[0] -= 1; // Revert pn if packet too large
                         break;
                     }
@@ -5685,7 +5697,7 @@ pub fn Connection(comptime max_streams: usize) type {
                         @intCast(pn),
                         ct_len,
                     );
-                    if (hdr_len + ct_len > MAX_SEND_PACKET_SIZE) {
+                    if (hdr_len + ct_len > self.maxDatagramSize()) {
                         self.hot.tx_pn[1] -= 1; // Revert pn if packet too large
                         break;
                     }
@@ -6009,7 +6021,7 @@ pub fn Connection(comptime max_streams: usize) type {
         /// Queue stream data again. The peer ID can be longer than when the data was
         /// first sent; bytes that no longer fit follow in a second packet.
         fn retransmitStreamFrame(self: *Self, id: u62, offset: u62, data: []const u8, fin: bool) !void {
-            const budget = MAX_SEND_PACKET_SIZE - (1 + @as(usize, self.peer_scid_len) + 4 + 16);
+            const budget = self.maxDatagramSize() - (1 + @as(usize, self.peer_scid_len) + 4 + 16);
             const n = data.len - (streamFrameLen(id, offset, data.len) -| budget);
             try self.encryptAndEnqueueStreamFrame(id, offset, data[0..n], fin and n == data.len);
             if (n < data.len) self.sq_meta[(self.sq_tail -% 1) & (SEND_QUEUE_DEPTH - 1)].rest = .{ .stream = .{
@@ -6077,7 +6089,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 @intCast(pn),
                 ct_len,
             );
-            if (hdr_len + ct_len > MAX_SEND_PACKET_SIZE) {
+            if (hdr_len + ct_len > self.maxDatagramSize()) {
                 self.hot.tx_pn[2] -= 1;
                 return error.PacketTooLarge;
             }
@@ -6095,18 +6107,44 @@ pub fn Connection(comptime max_streams: usize) type {
             self.storeSendMeta(pn, 2, hdr_len + ct_len, true, fi);
         }
 
+        /// How many of `len` bytes do not fit a packet within the limit of the peer. 0
+        /// when they do not fit a packet of ours either: that is an error.
+        fn streamDataExcess(self: *const Self, id: u62, offset: u62, len: usize) usize {
+            const header: usize = if (self.app_keys != null)
+                1 + @as(usize, self.peer_scid_len) + 4
+            else
+                packet.longHeaderLen(.zero_rtt, self.peer_scid_len, self.ourScidBytes().len, 0, MAX_SEND_PACKET_SIZE);
+            const size = header + streamFrameLen(id, offset, len) + 16;
+            return if (size > MAX_SEND_PACKET_SIZE) 0 else size -| self.maxDatagramSize();
+        }
+
+        /// Queue a STREAM frame in a 1-RTT packet, or a 0-RTT one before those keys exist.
+        fn enqueueStreamFrame(self: *Self, id: u62, offset: u62, data: []const u8, fin: bool) !void {
+            if (self.app_keys != null) return self.encryptAndEnqueueStreamFrame(id, offset, data, fin);
+            return self.encryptAndEnqueueZeroRttStreamFrame(id, offset, data, fin, self.zero_rtt_keys.?);
+        }
+
         fn queueStreamData(self: *Self, id: u62, data: []const u8, fin: bool) !void {
             if (self.app_keys == null and self.zero_rtt_keys == null) return;
 
             const st = (try self.streams.getOrCreate(id)) orelse return;
             const offset: u62 = @intCast(st.send_offset);
+            // Data that fits a packet of ours, but not one the peer accepts, goes in
+            // two packets.
+            const n = data.len - self.streamDataExcess(id, offset, data.len);
+            const second: u62 = @intCast(offset + n);
             // Enqueue the packet first; if the send queue is full this returns an error
             // and no state is changed (send_buf and send_offset remain unmodified).
-            if (self.app_keys != null) {
-                try self.encryptAndEnqueueStreamFrame(id, offset, data, fin);
-            } else if (self.zero_rtt_keys) |zk| {
-                try self.encryptAndEnqueueZeroRttStreamFrame(id, offset, data, fin, zk);
-            } else return;
+            try self.enqueueStreamFrame(id, offset, data[0..n], fin and n == data.len);
+            if (n < data.len) self.enqueueStreamFrame(id, second, data[n..], fin) catch {
+                // No room for it now: it follows when the first one has left.
+                self.sq_meta[(self.sq_tail -% 1) & (SEND_QUEUE_DEPTH - 1)].rest = .{ .stream = .{
+                    .stream_id = id,
+                    .offset = second,
+                    .len = @intCast(data.len - n),
+                    .fin = fin,
+                } };
+            };
             // Only after the packet is successfully queued: buffer for retransmission
             // and advance the send offset.
             _ = st.bufferSendData(data);
@@ -6192,7 +6230,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 @intCast(pn),
                 ct_len,
             );
-            if (hdr_len + ct_len > MAX_SEND_PACKET_SIZE) return;
+            if (hdr_len + ct_len > self.maxDatagramSize()) return;
             crypto.encryptPayload(keys, pn, slot_buf[0..hdr_len], self.pkt_scratch[0..fpos], slot_buf[hdr_len..][0..ct_len]);
             crypto.applyHeaderProtection(keys, &slot_buf[0], slot_buf[hdr_len - 4 ..][0..4], slot_buf[hdr_len..][0..16]);
             self.commitSendSlot(hdr_len + ct_len);
@@ -6680,10 +6718,9 @@ pub fn Connection(comptime max_streams: usize) type {
             if (self.app_keys == null) return false;
 
             // Leave room for Short Header (~13 bytes) + AEAD tag (16 bytes).
-            // Use MAX_SEND_PACKET_SIZE (not MAX_PACKET_SIZE) since pkt_scratch is
-            // sized to MAX_SEND_PACKET_SIZE; using the larger incoming value would
-            // allow fpos to exceed the scratch buffer bounds.
-            const frame_budget = MAX_SEND_PACKET_SIZE - 30;
+            // maxDatagramSize() is at most MAX_SEND_PACKET_SIZE, the size of
+            // pkt_scratch; MAX_PACKET_SIZE would let fpos exceed its bounds.
+            const frame_budget = self.maxDatagramSize() - 30;
             var fpos: usize = 0;
             var fi = loss_recovery_mod.SentFrameInfo{};
             var has_ack_eliciting = false;
