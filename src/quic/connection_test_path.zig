@@ -1768,8 +1768,6 @@ test "handshake: a client without an answer sends little and is closed" {
         const p = try Pair.create(.server, .{}, io);
         defer p.destroy();
         const c = &p.client;
-        // Only the time limit of the handshake is left.
-        c.idle_timeout_i64 = 0;
         var buf: [1500]u8 = undefined;
         var n = c.send(&buf, 0);
         if (server_hello) {
@@ -1778,6 +1776,9 @@ test "handshake: a client without an answer sends little and is closed" {
             try c.receive(buf[0..n], SERVER_ADDR, 0, 0, io);
         }
         while (c.send(&buf, 0) > 0) {}
+        // Isolate the handshake timer after the optional flight can negotiate idle timeout.
+        c.idle_timeout_i64 = 0;
+        c.idle_deadline_ns = null;
         var now: i64 = 0;
         var datagrams: usize = 0;
         while (c.nextTimeout()) |t| {

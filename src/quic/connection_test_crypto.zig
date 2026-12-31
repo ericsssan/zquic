@@ -2387,7 +2387,10 @@ test "crypto retransmit: output to a peer that only acknowledges stays bounded" 
     config.idle_timeout_ns = 120_000_000_000;
     var server = try Connection(16).accept(config, io);
     defer server.deinit();
-    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
+    var client = try Connection(16).connect(.{
+        .insecure_skip_server_verification = true,
+        .idle_timeout_ns = config.idle_timeout_ns,
+    }, io);
     defer client.deinit();
     var out: [1500]u8 = undefined;
     const ms = 1_000_000;
