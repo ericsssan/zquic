@@ -763,6 +763,15 @@ pub const Stream = struct {
         return self.send_acked < self.send_offset or (self.send_fin and !self.fin_acked);
     }
 
+    /// Forget what was sent on a stream we have reset, when the peer has none of it:
+    /// it is not sent again, and only the RESET_STREAM ends our direction. The final
+    /// size stays.
+    pub fn dropSendData(self: *Stream) void {
+        _ = self.send_buf.discard(self.send_buf.readable());
+        self.send_acked = self.send_offset;
+        self.send_fin = false;
+    }
+
     /// Return a peek of buffered send data starting at `offset`.
     /// Returns 0 if offset is below send_acked (already freed).
     pub fn getSendData(self: *const Stream, offset: u64, out: []u8) usize {
@@ -1613,6 +1622,22 @@ test "stream: canSend returns false in closed state" {
     try s.receiveData(0, &.{}, true); // fin on recv side → half_closed_remote then closed
     try testing.expectEqual(StreamState.closed, s.state);
     try testing.expect(!s.canSend(1));
+}
+
+test "stream_reset: dropSendData leaves nothing to send again and keeps the final size" {
+    const testing = std.testing;
+    var s = try Stream.init(0, SEND_BUF_SIZE);
+    defer s.deinit();
+    try testing.expectEqual(@as(usize, 5), s.bufferSendData("hello"));
+    s.onSent(5);
+    s.sendFin();
+    const free = s.sendBufferFree();
+    s.initiateReset(7);
+    s.dropSendData();
+    try testing.expect(!s.hasUnacked());
+    try testing.expectEqual(s.send_offset, s.send_acked);
+    try testing.expectEqual(free + 5, s.sendBufferFree());
+    try testing.expectEqual(@as(u62, 5), s.pending_reset.?.final_size);
 }
 
 test "stream: canSend returns false in reset state" {

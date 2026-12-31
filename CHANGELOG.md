@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Early data after a Retry: the client sends the same ClientHello again with the token, and then all early stream data in new 0-RTT packets (RFC 9000 §17.2.5.3), with congestion control and loss recovery reset (RFC 9002 §6.3). Before, that data could stay unsent when the application sent nothing more and called `tick` only when `nextTimeout` asked for it. A stream that the application reset before the Retry sends only its RESET_STREAM. A RESET_STREAM requested before there are 1-RTT keys is queued when the handshake completes.
 - Idle timeout (RFC 9000 §10.1): both endpoints advertise `Config.idle_timeout_ns` as `max_idle_timeout` and use the smaller nonzero value of the two, or the only nonzero one. A connection can now close sooner than the local setting, and a local value of 0 no longer disables the idle timer when the peer advertises one. The timer is never armed for less than three PTOs (#91).
 - Flow control and stream states (RFC 9000):
   - A flow control or stream limit that the peer's transport parameters leave out is zero, and so is an absent `max_idle_timeout`. The field defaults of `TransportParams` are what an endpoint advertises.

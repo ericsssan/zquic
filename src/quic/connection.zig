@@ -2624,7 +2624,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 else => {
                     // Retry packet: client-mode only.
                     if (raw_pkt_type == .retry and !self.config.is_server) {
-                        self.handleRetry(data, ver, io) catch {};
+                        self.handleRetry(data, ver) catch {};
                     }
                     return data.len;
                 },
@@ -3872,6 +3872,9 @@ pub fn Connection(comptime max_streams: usize) type {
                     self.pending_handshake_done = true;
                 };
             }
+
+            // Streams reset before there were 1-RTT keys. No timer may be due soon.
+            if (self.pending_reset_count > 0) self.flushPendingResets() catch {};
         }
 
         fn advertisedIdleTimeoutMs(timeout_ns: u64) u64 {
@@ -4635,8 +4638,10 @@ pub fn Connection(comptime max_streams: usize) type {
         /// end if `fin`. Returns what could not be queued. `cwnd_limited` keeps the
         /// queue within the congestion window; PTO probes are exempt (RFC 9002 §7.5).
         fn resendRange(self: *Self, st: *stream_mod.Stream, range: stream_mod.ByteRange, fin: bool, cwnd_limited: bool) ?stream_mod.ByteRange {
+            // Before the 1-RTT keys only a client can send stream data, as 0-RTT.
+            if (self.app_keys == null and (self.config.is_server or self.zero_rtt_keys == null)) return range;
             var buf: [MAX_SEND_PACKET_SIZE]u8 = undefined;
-            const budget = self.maxDatagramSize() - (1 + @as(usize, self.peer_scid_len) + 4 + 16);
+            const budget = self.maxDatagramSize() - (self.streamHeaderLen() + 16);
             // Whole multiples of the longest frame, so that a range is cut where the
             // frames were and no short remainder is left over.
             const whole: usize = @max(st.max_frame_len, 1);
@@ -4654,7 +4659,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 const with_fin = wants_fin and offset + n == rest.end;
                 if (n == 0 and !with_fin) return null; // never sent: the buffer ends here
                 if (cwnd_limited and self.bytes_queued + n + 64 > self.congestion.cwnd) return rest;
-                self.encryptAndEnqueueStreamFrame(id, offset, buf[0..n], with_fin) catch return rest;
+                self.enqueueStreamFrame(id, offset, buf[0..n], with_fin) catch return rest;
                 rest.offset += n;
                 if (rest.offset == rest.end) return null;
             }
@@ -5820,9 +5825,9 @@ pub fn Connection(comptime max_streams: usize) type {
         }
 
         /// Handle a Retry packet received by the client (RFC 9000 §17.2.5).
-        /// Verifies the integrity tag, updates the DCID, stores the token, resets TLS,
-        /// and re-queues the ClientHello with the token included in the next Initial.
-        fn handleRetry(self: *Self, data: []const u8, ver: u32, io: std.Io) !void {
+        /// Verifies the integrity tag, updates the DCID, stores the token, and queues
+        /// the same ClientHello, now with the token, and all early data again.
+        fn handleRetry(self: *Self, data: []const u8, ver: u32) !void {
             // Only clients handle Retry, and only during the handshake.
             if (self.config.is_server) return;
             if (self.hot.state != .handshake) return;
@@ -5879,44 +5884,43 @@ pub fn Connection(comptime max_streams: usize) type {
             self.initial_keys = crypto.deriveInitialKeys(scid[0..new_len], ver);
 
             // Continue Initial packet number counter from current value.
-            // RFC 9000 §17.2.5 says the client restarts the connection attempt, but
-            // major implementations (ngtcp2, quic-go) keep the PN monotonically
-            // increasing — which also satisfies the interop runner's trace check
-            // that post-Retry PN > pre-Retry PN.
+            // RFC 9000 §17.2.5.3: a client MUST NOT reset the packet number for any
+            // packet number space after processing a Retry packet.
 
-            // Clear send queue and loss state (discard old Initial packets).
+            // RFC 9002 §6.3: reset congestion control and loss recovery. Nothing sent
+            // so far will be acknowledged.
             self.sq_head = self.sq_tail;
             self.bytes_queued = 0;
             self.sq_meta = @as([SEND_QUEUE_DEPTH]SendMeta, @splat(.{}));
-            self.loss.bytes_in_flight = 0;
+            self.loss.restart();
+            self.congestion = cc_mod.CongestionControl.init();
+            self.pto_deadline_ns = null;
+            self.time_loss_alarm_ns = null;
 
-            // Reset crypto send state for epoch 0.
+            // RFC 9000 §17.2.5.3: the client MUST use the same cryptographic handshake
+            // message. A new ClientHello would also change the 0-RTT keys, which
+            // depend on it. The token can make it need more packets than before.
+            var hello: [32768]u8 = undefined;
+            const hello_len = self.crypto_send_saved_len[0];
+            @memcpy(hello[0..hello_len], self.crypto_send_saved[0][0..hello_len]);
             self.crypto_send_offset[0] = 0;
             self.crypto_send_saved_len[0] = 0;
             self.crypto_acked[0] = .{};
+            self.crypto_retx_pos[0] = 0;
+            self.crypto_pending_retx_count = 0;
+            self.crypto_resent_bytes = 0;
+            self.crypto_resent_ns[0] = null;
+            try self.queueTlsOutput(hello[0..hello_len]);
 
-            // Reset TLS client and re-build ClientHello.
-            var fresh_tls = tls.TlsClient.init(io);
-            if (self.config.alpn.len > 0) {
-                const n = @min(self.config.alpn.len, @as(usize, 32));
-                @memcpy(fresh_tls.alpn[0..n], self.config.alpn[0..n]);
-                fresh_tls.alpn_len = @intCast(n);
+            // All early data goes again after it, in new 0-RTT packets, except that of
+            // a stream we have reset: its RESET_STREAM needs the 1-RTT keys.
+            var it = self.streams.iter();
+            while (it.next()) |st| {
+                if (st.pending_reset != null) st.dropSendData();
+                if (!st.hasUnacked()) continue;
+                self.deferStreamRetx(st.id, st.send_acked, @intCast(st.send_offset - st.send_acked), st.send_fin);
             }
-            if (self.config.session_ticket) |ticket| {
-                fresh_tls.setTicket(ticket);
-            }
-            // Preserve transport params and server-verification settings: a
-            // Retry must never reset the restarted handshake to defaults.
-            switch (self.tls_state) {
-                .client => |*c| fresh_tls.carryConfig(c),
-                else => return,
-            }
-            fresh_tls.current_time_ns = self.current_time_ns;
-            self.tls_state = .{ .client = fresh_tls };
-
-            var ch_buf: [32768]u8 = undefined;
-            const ch_len = try self.tls_state.client.processCrypto(&.{}, &ch_buf, io);
-            try self.queueTlsOutput(ch_buf[0..ch_len]);
+            self.drainPendingStreamRetx();
         }
 
         /// Process an incoming Version Negotiation packet (RFC 9000 §6.2).
@@ -6107,14 +6111,16 @@ pub fn Connection(comptime max_streams: usize) type {
             self.storeSendMeta(pn, 2, hdr_len + ct_len, true, fi);
         }
 
+        /// Header of a packet with stream data: 1-RTT, or 0-RTT before those keys exist.
+        fn streamHeaderLen(self: *const Self) usize {
+            if (self.app_keys != null) return 1 + @as(usize, self.peer_scid_len) + 4;
+            return packet.longHeaderLen(.zero_rtt, self.peer_scid_len, self.ourScidBytes().len, 0, MAX_SEND_PACKET_SIZE);
+        }
+
         /// How many of `len` bytes do not fit a packet within the limit of the peer. 0
         /// when they do not fit a packet of ours either: that is an error.
         fn streamDataExcess(self: *const Self, id: u62, offset: u62, len: usize) usize {
-            const header: usize = if (self.app_keys != null)
-                1 + @as(usize, self.peer_scid_len) + 4
-            else
-                packet.longHeaderLen(.zero_rtt, self.peer_scid_len, self.ourScidBytes().len, 0, MAX_SEND_PACKET_SIZE);
-            const size = header + streamFrameLen(id, offset, len) + 16;
+            const size = self.streamHeaderLen() + streamFrameLen(id, offset, len) + 16;
             return if (size > MAX_SEND_PACKET_SIZE) 0 else size -| self.maxDatagramSize();
         }
 
