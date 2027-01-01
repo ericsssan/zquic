@@ -934,27 +934,34 @@ fn activatePending(transfers: *[MAX_TRANSFERS]FileTransfer, p: *const PendingTra
     t.file = openTransferFile(t, io);
 }
 
+/// The received bytes of a request that is not answered yet, or null. Anything else
+/// is read and dropped: what follows a request, and all data of a stream that only the
+/// client can send on.
+fn requestData(slot: *ConnSlot, stream_id: u62) ?[]const u8 {
+    const st = slot.conn.streams.get(stream_id) orelse return null;
+    // Read the inline borrow if there is one, else peek the ring buffer.
+    const data = st.peekInline() orelse st.recv_buf.peekContiguous();
+    if (data.len == 0) return null;
+    const unanswered = stream_id & 0x3 != 2 and !st.send_fin and
+        for (&slot.transfers) |*t| {
+            if (t.active and t.stream_id == stream_id) break false;
+        } else for (slot.pending[0..slot.pending_count]) |*p| {
+            if (p.stream_id == stream_id) break false;
+        } else true;
+    if (unanswered) return data;
+    if (st.peekInline() != null) st.consumeInline() else st.consumeRecv(st.recv_buf.readable());
+    return null;
+}
+
 /// Parse the HTTP/0.9 request from the stream receive buffer and register a FileTransfer.
 /// Does not send any data — flushTransfers() does the actual I/O.
 /// If all transfer slots are occupied, saves the parsed request in slot.pending for retry.
 fn startTransfer(slot: *ConnSlot, stream_id: u62, www: []const u8, io: std.Io) void {
     const conn = &slot.conn;
     const transfers = &slot.transfers;
-    const st = conn.streams.get(stream_id) orelse return;
-
-    // Read the inline borrow if there is one, else peek the ring buffer.
+    const req = requestData(slot, stream_id) orelse return;
+    const st = conn.streams.get(stream_id).?;
     const is_inline = st.peekInline() != null;
-    const req = st.peekInline() orelse st.recv_buf.peekContiguous();
-    if (req.len == 0) return;
-
-    // If a transfer is already active for this stream, ignore the duplicate event.
-    for (transfers) |*t| {
-        if (t.active and t.stream_id == stream_id) return;
-    }
-    // Also check pending queue for duplicates.
-    for (slot.pending[0..slot.pending_count]) |*p| {
-        if (p.stream_id == stream_id) return;
-    }
 
     // Build the full path, then release the borrow. A request that is refused has an
     // empty path: its answer is sent by flushTransfers(), which tries again.
@@ -1211,33 +1218,11 @@ fn startTransferH3(slot: *ConnSlot, stream_id: u62, www: []const u8, io: std.Io)
     const conn = &slot.conn;
     const transfers = &slot.transfers;
 
-    // Client-initiated unidirectional streams (bit pattern xx10): control/QPACK streams.
-    // Just consume and ignore (static-only QPACK, no dynamic table).
-    if (stream_id & 0x3 == 2) {
-        if (conn.streams.get(stream_id)) |st| {
-            if (st.peekInline()) |_| {
-                st.consumeInline();
-            } else {
-                st.consumeRecv(st.recv_buf.readable());
-            }
-        }
-        return;
-    }
-
-    const st = conn.streams.get(stream_id) orelse return;
-
-    // Read the inline borrow if there is one, else peek the ring buffer.
+    // The client's control and QPACK streams are ignored (static-only QPACK, no
+    // dynamic table).
+    const req_data = requestData(slot, stream_id) orelse return;
+    const st = conn.streams.get(stream_id).?;
     const is_inline = st.peekInline() != null;
-    const req_data = st.peekInline() orelse st.recv_buf.peekContiguous();
-    if (req_data.len == 0) return;
-
-    // Deduplicate
-    for (transfers) |*t| {
-        if (t.active and t.stream_id == stream_id) return;
-    }
-    for (slot.pending[0..slot.pending_count]) |*p| {
-        if (p.stream_id == stream_id) return;
-    }
 
     // Helper to release inline borrow or ring buffer data.
     const release = struct {
@@ -1752,6 +1737,42 @@ test "server: HTTP/3 serves an absolute path and answers a refused one with 404"
         @memcpy(request[header_len..][0..block_len], block[0..block_len]);
         try expectRequest(startTransferH3, request[0 .. header_len + block_len], case.file_path, response[0..response_len]);
     }
+}
+
+test "server: what is not a request to answer is read and dropped" {
+    // More data comes before or after the answer; or the client alone can send on the stream.
+    const Case = enum { before_answer, after_answer, receive_only };
+    for (std.enums.values(Case)) |case| for ([_]bool{ false, true }) |is_h3| {
+        errdefer std.debug.print("{t}, HTTP/3 {}\n", .{ case, is_h3 });
+        var slots: [MAX_CONNS]?*ConnSlot = @splat(null);
+        const slot = try allocateSlot(&slots, .{}, std.testing.io);
+        defer freeSlot(&slots[0], std.testing.io);
+        const keys: quic.crypto.PacketKeys = .{ .key = @splat(1), .iv = @splat(2), .hp = @splat(3), .suite = .aes_128_gcm };
+        slot.conn.app_keys = .{ .client = keys, .server = keys };
+        slot.conn.hot.state = .established;
+        const start = if (is_h3) &startTransferH3 else &startTransfer;
+        const advance = if (is_h3) &advanceTransferOneH3 else &advanceTransferOne;
+        const id: u62 = if (case == .receive_only) 2 else 0;
+        const st = (try slot.conn.streams.getOrCreate(id)).?;
+
+        var request: [64]u8 = undefined;
+        var block: [32]u8 = undefined;
+        const block_len = try qpack.encoder.encode(&[_]qpack.Field{.{ .name = ":path", .value = "file" }}, &block, null);
+        const header_len = try http3.frame.writeHeader(&request, http3.FrameType.headers, block_len);
+        @memcpy(request[header_len..][0..block_len], block[0..block_len]);
+        const first = if (is_h3) request[0 .. header_len + block_len] else "GET file";
+        try st.receiveData(0, first, false);
+        start(slot, id, "/www", std.testing.io);
+        const t = &slot.transfers[0];
+        try std.testing.expectEqual(case != .receive_only, t.active);
+        if (case == .after_answer) try std.testing.expect(advance(&slot.conn, t, std.testing.io));
+        try st.receiveData(first.len, "\x00\x02yz", false);
+        start(slot, id, "/www", std.testing.io);
+        try std.testing.expect(!st.isReadable());
+        if (case == .before_answer) try std.testing.expect(advance(&slot.conn, t, std.testing.io));
+        try std.testing.expect(!t.active and slot.pending_count == 0);
+        try std.testing.expectEqual(case != .receive_only, st.send_fin);
+    };
 }
 
 test "server: a chunk of file data fits one packet the peer accepts" {
