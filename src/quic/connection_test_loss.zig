@@ -435,12 +435,12 @@ test "loss: a reset that the send queue had no room for is sent later" {
     while (c.sq_tail - c.sq_head < conn_mod.SEND_QUEUE_DEPTH) try c.queuePing();
     // Repeated frames still leave one reset to send.
     for (0..300) |pn| try r.deliver(@intCast(pn), &.{.{ .stop_sending = .{ .stream_id = 0, .error_code = 9 } }}, io);
-    try testing.expect(c.streams.get(0).?.pending_reset != null);
     try testing.expectEqual(@as(u8, 1), c.pending_reset_count);
     c.sq_head = c.sq_tail;
     c.tick(1_000_000_001);
-    try testing.expect(c.streams.get(0).?.pending_reset == null);
     try testing.expectEqual(@as(u8, 0), c.pending_reset_count);
+    var kinds: [8]u8 = undefined;
+    try testing.expectEqualStrings("R", sentKinds(r, &kinds));
 }
 
 test "flow control: a repeated RESET_STREAM is charged once" {
@@ -986,7 +986,7 @@ test "stream reset: unread data is dropped until the peer has ended its side" {
     };
 }
 
-test "stream reset: a send-only stream is freed once its data is acknowledged" {
+test "stream reset: a send-only stream is freed by a reset, or once its data is acknowledged" {
     const io = testing.io;
     for ([_]bool{ false, true }) |acked_first| {
         errdefer std.debug.print("acknowledged first: {}\n", .{acked_first});
@@ -1000,8 +1000,6 @@ test "stream reset: a send-only stream is freed once its data is acknowledged" {
             try testing.expectError(error.StreamNotFound, c.resetStream(3, 5));
         } else {
             try c.resetStream(3, 5);
-            try testing.expectEqual(@as(usize, 1), c.streams.count);
-            try ackAll(r, first);
         }
         try testing.expectEqual(@as(usize, 0), c.streams.count);
     }
@@ -1149,7 +1147,7 @@ test "stream reset: data after a reset from both sides is not read" {
         if (acked) try ackAll(r, first);
         try r.deliver(1, &.{streamFrame(0, 6, "ghi", false)}, io);
         try r.deliver(2, &.{resetFrame(0, 9)}, io);
-        try testing.expectEqual(@as(usize, if (acked) 0 else 1), c.streams.count);
+        try testing.expectEqual(@as(usize, 0), c.streams.count);
         _ = dataEvents(c);
         try r.deliver(3, &.{streamFrame(0, 3, "d", false)}, io);
         try expectUnread(c, 0, "");
@@ -1513,6 +1511,7 @@ const Orders = struct {
         };
         try testing.expectEqual(charged + 3000, c.conn_flow.recv_total);
         try testing.expectEqual(@as(usize, 0), c.streams.count);
+        try ackAll(o.r, first); // a reset that is not acknowledged takes up room
     }
 
     /// Run every order of `steps[done..]`. The ACK and the reset follow our FIN, and
@@ -1927,4 +1926,234 @@ test "loss: old probes stay in flight while the address limit holds back a new o
         try testing.expectEqual(@as(usize, 0), c.send(&wire, r.now));
     }
     try testing.expectEqual(before, c.loss.bytes_in_flight);
+}
+
+/// The STREAM (S), RESET_STREAM (R) and PING (P) frames `send` puts on the wire.
+fn sentKinds(r: *Receiver, out: []u8) []const u8 {
+    const c = &r.conn;
+    var wire: [1500]u8 = undefined;
+    var n: usize = 0;
+    while (c.sq_head != c.sq_tail) {
+        if (c.send(&wire, r.now) == 0) {
+            r.now += 1_000_000;
+            continue;
+        }
+        const meta = c.sq_meta[(c.sq_head -% 1) & (conn_mod.SEND_QUEUE_DEPTH - 1)];
+        for (meta.frame_info.frames[0..meta.frame_info.count]) |f| {
+            if (n == out.len) break;
+            out[n] = switch (f) {
+                .stream => 'S',
+                .reset_stream => 'R',
+                .ping => 'P',
+                else => continue,
+            };
+            n += 1;
+        }
+    }
+    return out[0..n];
+}
+
+/// A server without path MTU probes whose handshake is confirmed.
+fn quietServer(io: std.Io) !*Receiver {
+    const r = try Receiver.create(io);
+    r.conn.pmtud_next_probe_ns = std.math.maxInt(i64);
+    r.conn.handshake_confirmed = true;
+    return r;
+}
+
+fn fillSendQueue(c: *Conn) void {
+    while (c.queuePing()) |_| {} else |_| {}
+}
+
+test "stream reset: nothing but the RESET_STREAM is sent, until it is acknowledged" {
+    const io = testing.io;
+    const flags = [_]bool{ false, true };
+    for (flags) |fin| for (flags) |by_peer| for (flags) |waiting| {
+        errdefer std.debug.print("fin {}, STOP_SENDING {}, data lost before the reset {}\n", .{ fin, by_peer, waiting });
+        const r = try quietServer(io);
+        defer r.destroy();
+        const c = &r.conn;
+        var kinds: [256]u8 = undefined;
+        const first = c.hot.tx_pn[2];
+        try c.streamSend(1, "abc", false);
+        try c.streamSend(1, "def", fin);
+        try testing.expectEqualStrings("SS", sentKinds(r, &kinds));
+        if (waiting) {
+            // The data is lost, and the send queue has no room for it until the reset.
+            for (0..3) |_| try c.queuePing();
+            try testing.expectEqualStrings("PPP", sentKinds(r, &kinds));
+            fillSendQueue(c);
+            try ackPacket(c, first + 4);
+            try testing.expect(c.stream_pending_retx_count > 0);
+            // Empty the queue without an ACK or a timer, which would send the data.
+            _ = sentKinds(r, &kinds);
+            c.loss.sent.discardEpochInflight(2, &c.loss.bytes_in_flight);
+        }
+        if (by_peer)
+            try r.deliver(0, &.{.{ .stop_sending = .{ .stream_id = 1, .error_code = 7 } }}, io)
+        else
+            try c.resetStream(1, 7);
+        try testing.expectEqualStrings("R", sentKinds(r, &kinds));
+        // A second reset sends nothing: the content must not change.
+        try c.resetStream(1, 8);
+        c.tick(r.now);
+        try testing.expectEqualStrings("", sentKinds(r, &kinds));
+
+        // Lost twice, the second time with a full send queue.
+        for (flags) |full| {
+            for (0..3) |_| try c.queuePing();
+            try testing.expectEqualStrings("PPP", sentKinds(r, &kinds));
+            const newest = c.hot.tx_pn[2] - 1;
+            if (full) fillSendQueue(c);
+            try ackPacket(c, newest);
+            if (full) {
+                try testing.expectEqual(@as(u8, 1), c.pending_reset_count);
+                _ = sentKinds(r, &kinds);
+                c.tick(r.now);
+            }
+            try testing.expectEqualStrings("R", sentKinds(r, &kinds));
+            const reset = c.findReset(1).?.*.?;
+            try testing.expectEqual(@as(u62, 7), reset.error_code);
+            try testing.expectEqual(@as(u62, 6), reset.final_size);
+        }
+        try ackPacket(c, c.hot.tx_pn[2] - 1);
+        try testing.expect(c.findReset(1) == null);
+        for (0..5) |_| {
+            r.now += 1_000_000_000;
+            c.tick(r.now);
+            const sent = sentKinds(r, &kinds);
+            try testing.expect(std.mem.indexOfAny(u8, sent, "SR") == null);
+        }
+    };
+}
+
+test "stream reset: a silent peer gets the RESET_STREAM from each probe, and no data" {
+    for ([_]bool{ false, true }) |fin| {
+        const r = try quietServer(testing.io);
+        defer r.destroy();
+        const c = &r.conn;
+        var kinds: [64]u8 = undefined;
+        try c.streamSend(1, "abc", fin);
+        try c.resetStream(1, 7);
+        try testing.expectEqualStrings("SR", sentKinds(r, &kinds));
+        for (0..10) |_| {
+            const probes = c.idle_ping_count;
+            while (c.idle_ping_count == probes) {
+                r.now = c.nextTimeout().?;
+                c.tick(r.now);
+            }
+            try testing.expectEqualStrings("R", sentKinds(r, &kinds));
+        }
+    }
+}
+
+test "stream reset: copies of a RESET_STREAM that fall out of the sent table are not replaced" {
+    const r = try quietServer(testing.io);
+    defer r.destroy();
+    const c = &r.conn;
+    c.idle_timeout_i64 = 0;
+    var kinds: [64]u8 = undefined;
+    for ([_]u62{ 3, 7, 11 }) |id| {
+        try c.streamSend(id, "x", false);
+        try c.resetStream(id, 7);
+    }
+    _ = sentKinds(r, &kinds);
+    // The sent table holds 1024 packets. Every probe is still one packet.
+    while (c.hot.tx_pn[2] < 2500) {
+        r.now = c.nextTimeout().?;
+        c.tick(r.now);
+        try testing.expect(sentKinds(r, &kinds).len <= 1);
+    }
+}
+
+test "stream reset: the slot is free before the RESET_STREAM is acknowledged" {
+    const r = try quietServer(testing.io);
+    defer r.destroy();
+    const c = &r.conn;
+    var kinds: [8]u8 = undefined;
+    try c.streamSend(3, "abc", false);
+    try c.resetStream(3, 7);
+    try testing.expectEqual(@as(usize, 0), c.streams.count);
+    try testing.expectEqualStrings("SR", sentKinds(r, &kinds));
+    // The packet is as large as a PING probe.
+    const size = c.sq_meta[(c.sq_head -% 1) & (conn_mod.SEND_QUEUE_DEPTH - 1)].size;
+    for (0..3) |_| try c.queuePing();
+    try testing.expectEqual(c.sq_meta[c.sq_head & (conn_mod.SEND_QUEUE_DEPTH - 1)].size, size);
+    _ = sentKinds(r, &kinds);
+    try ackPacket(c, c.hot.tx_pn[2] - 1);
+    try testing.expectEqualStrings("R", sentKinds(r, &kinds));
+}
+
+test "stream reset: a RESET_STREAM held back by the address limit is sent when the limit allows it" {
+    const r = try quietServer(testing.io);
+    defer r.destroy();
+    const c = &r.conn;
+    var kinds: [8]u8 = undefined;
+    const first = c.hot.tx_pn[2];
+    try c.streamSend(3, "abc", false);
+    try ackAll(r, first);
+    try testing.expectEqual(@as(?i64, null), c.pto_deadline_ns);
+    c.path_validated = false;
+    c.bytes_unvalidated_recv = 10;
+    c.bytes_unvalidated_sent = 30;
+    try testing.expectError(error.AmplificationLimitExceeded, c.resetStream(3, 7));
+    try testing.expectEqual(@as(usize, 0), c.streams.count);
+    // Nothing is in flight, so only the timer brings the connection back.
+    try testing.expect(c.pto_deadline_ns != null);
+    c.path_validated = true;
+    r.now = c.nextTimeout().?;
+    c.tick(r.now);
+    try testing.expect(std.mem.endsWith(u8, sentKinds(r, &kinds), "R"));
+}
+
+test "stream reset: with no room for another reset the stream waits for an ACK" {
+    const r = try quietServer(testing.io);
+    defer r.destroy();
+    const c = &r.conn;
+    var kinds: [64]u8 = undefined;
+    var id: u62 = 3;
+    for (0..c.resets.len) |_| {
+        try c.streamSend(id, "x", false);
+        try c.resetStream(id, 7);
+        id += 4;
+    }
+    const oldest = c.hot.tx_pn[2];
+    try testing.expectEqual(@as(usize, 0), c.streams.count);
+    _ = sentKinds(r, &kinds);
+
+    try c.streamSend(id, "x", false);
+    try c.resetStream(id, 7);
+    try testing.expectEqual(@as(usize, 1), c.streams.count);
+    try testing.expectEqualStrings("S", sentKinds(r, &kinds));
+    try ackPacket(c, oldest - 1);
+    try testing.expectEqual(@as(usize, 0), c.streams.count);
+    try testing.expect(c.findReset(id) != null);
+}
+
+test "stream reset: a RESET_STREAM acknowledged together with the loss of an older copy is not sent again" {
+    const r = try quietServer(testing.io);
+    defer r.destroy();
+    const c = &r.conn;
+    var kinds: [8]u8 = undefined;
+    try c.streamSend(3, "x", false);
+    try c.resetStream(3, 7);
+    try testing.expectEqualStrings("SR", sentKinds(r, &kinds));
+    try testing.expect(c.probeControl());
+    for (0..2) |_| try c.queuePing();
+    try testing.expectEqualStrings("RPP", sentKinds(r, &kinds));
+    const last = c.hot.tx_pn[2] - 1;
+    var ranges: [32]frame.AckRange = @splat(.{ .gap = 0, .ack_range = 0 });
+    ranges[0].ack_range = 2; // the probe and both PINGs
+    try c.processAck(.{
+        .largest_acked = @intCast(last),
+        .ack_delay = 0,
+        .ranges = ranges,
+        .range_count = 1,
+        .ect0 = 0,
+        .ect1 = 0,
+        .ecn_ce = 0,
+        .has_ecn = false,
+    }, 2);
+    try testing.expectEqual(@as(u8, 0), c.pending_reset_count);
+    try testing.expectEqualStrings("", sentKinds(r, &kinds));
 }

@@ -403,7 +403,8 @@ pub const Stream = struct {
     send_fin: bool,
     /// FIN has been acknowledged by the remote.
     fin_acked: bool,
-    /// Pending RESET_STREAM to send (set by initiateReset / onStopSendingReceived).
+    /// RESET_STREAM to send. The connection takes it over and sends it until it is
+    /// acknowledged.
     pending_reset: ?struct { error_code: u62, final_size: u62 },
     /// Pending STOP_SENDING error code (set when we want to stop receiving).
     pending_stop: ?u62,
@@ -740,9 +741,10 @@ pub const Stream = struct {
         self.lost = .{ .offset = @min(old.offset, range.offset), .end = @max(old.end, range.end) };
     }
 
-    /// The first part of `range` that the peer has not acknowledged. It starts at
-    /// `range.end` when there is none.
+    /// The first part of `range` that still has to reach the peer. It starts at
+    /// `range.end` when there is none, as on a stream we have reset.
     pub fn firstUnacked(self: *const Stream, range: ByteRange) ByteRange {
+        if (self.send_reset) return .{ .offset = range.end, .end = range.end };
         const acked = self.sack_ranges[0..self.sack_count];
         var part: ByteRange = .{ .offset = @max(range.offset, self.send_acked), .end = range.end };
         for (acked) |r| {
@@ -758,18 +760,23 @@ pub const Stream = struct {
         return part;
     }
 
-    /// Whether data or a FIN that was sent is not acknowledged yet.
+    /// Whether data or a FIN that was sent still has to reach the peer. After a
+    /// reset none does (RFC 9000 §3.1).
     pub fn hasUnacked(self: *const Stream) bool {
+        if (self.send_reset) return false;
         return self.send_acked < self.send_offset or (self.send_fin and !self.fin_acked);
     }
 
-    /// Count what was sent on a stream we have reset as acknowledged, the FIN as well:
-    /// it is not sent again, and only the RESET_STREAM ends our direction. The final
-    /// size stays.
-    pub fn dropSendData(self: *Stream) void {
-        _ = self.send_buf.discard(self.send_buf.readable());
-        self.send_acked = self.send_offset;
-        self.fin_acked = true;
+    /// Whether a FIN that was sent has to go again when it is lost.
+    pub fn owesFin(self: *const Stream) bool {
+        return !self.fin_acked and !self.send_reset;
+    }
+
+    /// Whether the stream is not needed any more to send: the peer has all data and
+    /// the FIN, or the connection has taken over the RESET_STREAM.
+    pub fn sendEnded(self: *const Stream) bool {
+        if (self.send_reset) return self.pending_reset == null;
+        return self.fin_acked and self.send_acked >= self.send_offset;
     }
 
     /// Return a peek of buffered send data starting at `offset`.
@@ -802,6 +809,13 @@ pub const Stream = struct {
 
     /// Handle an incoming STOP_SENDING frame — we respond by resetting the stream.
     pub fn onStopSendingReceived(self: *Stream, error_code: u62) void {
+        self.queueReset(error_code);
+    }
+
+    /// The content of a RESET_STREAM must not change (RFC 9000 §13.3), so only the
+    /// first reset gives the error code.
+    fn queueReset(self: *Stream, error_code: u62) void {
+        if (self.send_reset) return;
         self.send_reset = true;
         self.pending_reset = .{
             .error_code = error_code,
@@ -812,11 +826,7 @@ pub const Stream = struct {
     /// Initiate a local reset of this stream.
     pub fn initiateReset(self: *Stream, error_code: u62) void {
         if (self.send_fin or self.peer_reset) self.drop_unread = true;
-        self.send_reset = true;
-        self.pending_reset = .{
-            .error_code = error_code,
-            .final_size = @intCast(self.send_offset),
-        };
+        self.queueReset(error_code);
         switch (self.state) {
             .open, .half_closed_remote => self.state = .reset,
             .half_closed_local => self.state = .closed,
@@ -1624,20 +1634,26 @@ test "stream: canSend returns false in closed state" {
     try testing.expect(!s.canSend(1));
 }
 
-test "stream_reset: dropSendData leaves nothing to send again and keeps the final size" {
+test "stream_reset: a reset leaves nothing to send again, and its content stays" {
     const testing = std.testing;
     var s = try Stream.init(0, SEND_BUF_SIZE);
     defer s.deinit();
     try testing.expectEqual(@as(usize, 5), s.bufferSendData("hello"));
     s.onSent(5);
+    s.send_fin = true;
     s.sendFin();
-    const free = s.sendBufferFree();
+    try testing.expect(s.hasUnacked() and s.owesFin());
     s.initiateReset(7);
-    s.dropSendData();
-    try testing.expect(!s.hasUnacked());
-    try testing.expectEqual(s.send_offset, s.send_acked);
-    try testing.expectEqual(free + 5, s.sendBufferFree());
+    try testing.expect(!s.hasUnacked() and !s.owesFin());
+    try testing.expectEqual(@as(u64, 5), s.firstUnacked(.{ .offset = 0, .end = 5 }).offset);
+    // A second reset, also one the peer asks for, does not change the first.
+    s.onStopSendingReceived(8);
+    s.initiateReset(9);
+    try testing.expectEqual(@as(u62, 7), s.pending_reset.?.error_code);
     try testing.expectEqual(@as(u62, 5), s.pending_reset.?.final_size);
+    try testing.expect(!s.sendEnded());
+    s.pending_reset = null;
+    try testing.expect(s.sendEnded());
 }
 
 test "stream: canSend returns false in reset state" {
