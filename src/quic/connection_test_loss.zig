@@ -1877,10 +1877,18 @@ test "loss: unanswered probes do not fill the congestion window" {
         try testing.expect(c.send(&wire, r.now) > 0);
         const size = c.loss.bytes_in_flight;
         var sent: usize = 0;
+        var bytes: usize = size;
         while (sent < 600) {
             r.now = c.nextTimeout().?;
             c.tick(r.now);
-            while (c.send(&wire, r.now) > 0) sent += 1;
+            while (true) {
+                const n = c.send(&wire, r.now);
+                if (n == 0) break;
+                sent += 1;
+                bytes += n;
+            }
+            // The first 30 probes all count, also the ones older than 5 s.
+            if (c.idle_ping_count < 30) try testing.expectEqual(bytes, c.loss.bytes_in_flight);
         }
         try testing.expect(sent * size > c.congestion.cwnd);
         try testing.expect(c.loss.bytes_in_flight <= 2 * (size + 21));
@@ -1891,4 +1899,32 @@ test "loss: unanswered probes do not fill the congestion window" {
         try ackPacket(c, c.hot.tx_pn[2] - 1);
         try testing.expectEqual(credit, c.pending_max_data);
     }
+}
+
+test "loss: old probes stay in flight while the address limit holds back a new one" {
+    const r = try Receiver.create(testing.io);
+    defer r.destroy();
+    const c = &r.conn;
+    c.pmtud_next_probe_ns = std.math.maxInt(i64);
+    c.handshake_confirmed = true;
+    c.idle_timeout_i64 = 0;
+    var wire: [1500]u8 = undefined;
+    try c.queuePing();
+    try testing.expect(c.send(&wire, r.now) > 0);
+    while (c.idle_ping_count < 30) {
+        r.now = c.nextTimeout().?;
+        c.tick(r.now);
+        _ = c.send(&wire, r.now);
+    }
+    c.path_validated = false;
+    c.bytes_unvalidated_recv = 10;
+    c.bytes_unvalidated_sent = 30;
+    const before = c.loss.bytes_in_flight;
+    const start = r.now;
+    while (r.now < start + 20_000_000_000) {
+        r.now = c.nextTimeout().?;
+        c.tick(r.now);
+        try testing.expectEqual(@as(usize, 0), c.send(&wire, r.now));
+    }
+    try testing.expectEqual(before, c.loss.bytes_in_flight);
 }
