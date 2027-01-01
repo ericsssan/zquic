@@ -817,6 +817,8 @@ pub fn Connection(comptime max_streams: usize) type {
 
         // Pending retransmit flags
         pending_handshake_done: bool,
+        /// The PTO fired in this tick(): what is queued is a probe.
+        probing: bool = false,
         /// Packet number of the most recently sent HANDSHAKE_DONE (epoch 2).
         /// Non-null while the packet is still in the sent table (not yet ACKed).
         /// Used by PTO to detect unacknowledged HANDSHAKE_DONE without relying
@@ -1873,17 +1875,11 @@ pub fn Connection(comptime max_streams: usize) type {
             // transfer completes so fast that the first PTO never gets a chance to
             // fire before the congestion window empties.
             if (self.hsdone_retransmit_deadline_ns) |d| {
-                if (now_ns >= d and self.handshake_done_pn != null and
-                    !self.pending_handshake_done)
-                {
+                if (now_ns >= d and (self.handshake_done_pn != null or self.pending_handshake_done)) {
                     self.pending_handshake_done = true;
-                    // Exponential backoff: double the interval each time, capped at 1s.
-                    const elapsed = now_ns - d;
-                    _ = elapsed;
-                    const base_ns = self.loss.ptoDeadline(self.cached_max_ack_delay_ns) orelse
-                        (now_ns + 200_000_000); // fallback 200ms if no PTO
-                    const interval = @min(base_ns - now_ns, 1_000_000_000);
-                    self.hsdone_retransmit_deadline_ns = now_ns + interval;
+                    // For a frame that cannot be queued below: try again after a PTO,
+                    // at most 1 s from now.
+                    self.hsdone_retransmit_deadline_ns = @min(self.nextPtoFromNow(), now_ns +| 1_000_000_000);
                 }
             }
 
@@ -1912,6 +1908,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 if (self.pto_deadline_ns) |d| {
                     if (now_ns >= d) {
                         self.loss.onPtoFired();
+                        self.probing = true;
                         if (self.hot.state == .established) {
                             // RFC 9001 §4.1.2: server MUST retransmit HANDSHAKE_DONE until ACKed.
                             // Normal loss detection (packet/time threshold) cannot detect a lost
@@ -2145,6 +2142,7 @@ pub fn Connection(comptime max_streams: usize) type {
                     self.pending_handshake_done = false;
                 } else |_| {}
             }
+            self.probing = false;
 
             self.closeReadStreams();
 
@@ -3727,6 +3725,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 error.MmapFailed,
                 error.TooManyStreams,
                 error.SendQueueFull,
+                error.SentTableFull,
                 error.PacketTooLarge,
                 => return 0x01, // INTERNAL_ERROR
                 error.FlowControlViolation => return 0x03, // FLOW_CONTROL_ERROR
@@ -3904,6 +3903,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 // With a full send queue it goes out later.
                 self.queueHandshakeDone(false) catch {
                     self.pending_handshake_done = true;
+                    self.hsdone_retransmit_deadline_ns = self.nextPtoFromNow();
                 };
             }
 
@@ -4332,7 +4332,7 @@ pub fn Connection(comptime max_streams: usize) type {
 
         fn isOwed(self: *Self) bool {
             if (self.bytes_queued > 0 or self.crypto_pending_retx_count > 0 or self.streamRetxPending() or
-                self.pending_reset_count > 0) return true;
+                self.pending_reset_count > 0 or self.pending_new_session_ticket) return true;
             var it = self.streams.iter();
             while (it.next()) |st| if (st.hasUnacked()) return true;
             return false;
@@ -4544,8 +4544,9 @@ pub fn Connection(comptime max_streams: usize) type {
                 },
                 .max_data, .max_streams_bidi, .max_streams_uni, .max_stream_data, .reset_stream => self.retryControl(frame_info),
                 // Only a PING that was never sent: a lost one needs no repair
-                // (RFC 9000 §13.3), and the PTO sends the next.
-                .ping => if (admitted) self.queuePing() catch return false,
+                // (RFC 9000 §13.3), and the PTO sends the next. With the slot in use
+                // it is dropped.
+                .ping => if (admitted) self.queuePing() catch |err| return err == error.SentTableFull,
                 .connection_close => {
                     self.queueConnectionClose() catch {};
                 },
@@ -5212,6 +5213,12 @@ pub fn Connection(comptime max_streams: usize) type {
             const ak = self.app_keys orelse return error.NoAppKeys;
 
             const pn = self.hot.tx_pn[2];
+            // A control frame, unless it is a probe, waits while its packet would take
+            // the slot of an unacknowledged one in the sent table. The frames of that
+            // one would have to be sent again, and would push out the next.
+            if (fi) |info| if (ack_eliciting and info.frames[0] != .stream and !self.probing and
+                self.loss.sent.slots[loss_recovery_mod.SentPacketTable.slotIndex(pn, 2)].valid)
+                return error.SentTableFull;
             self.hot.tx_pn[2] += 1;
 
             const ct_len = plaintext_len + 16;
