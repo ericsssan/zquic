@@ -278,15 +278,9 @@ test "close: a full send queue at handshake completion delays HANDSHAKE_DONE" {
     try testing.expectEqual(conn_mod.ConnState.established, server.hot.state);
     try testing.expect(server.pending_handshake_done);
 
-    // Still full when the timer is due: it is set again.
-    const first = server.nextTimeout().?;
-    try testing.expect(first > NOW and first < NOW + 2_000_000_000);
-    server.tick(first);
-    try testing.expect(server.pending_handshake_done);
+    // No timer is needed: send() queues it when the queue is empty.
     server.sq_tail = server.sq_head;
-    const second = server.nextTimeout().?;
-    try testing.expect(second > first and second <= first + 1_000_000_000);
-    server.tick(second);
+    try testing.expect(server.send(&buf, NOW) > 0);
     try testing.expect(!server.pending_handshake_done);
 }
 

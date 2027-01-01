@@ -2295,6 +2295,28 @@ test "pair: VN — client switches v1→v2 when VN lists only v2" {
     try testing.expectEqual(ConnState.established, server.hot.state);
 }
 
+test "sent table: version negotiation forgets the packets of the first attempt" {
+    const io = std.testing.io;
+    const testing = std.testing;
+    var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 3 });
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
+    client.current_time_ns = sim.now_ns;
+    sim.drainEndpointSend(&client, .c2s);
+    const sent = client.loss.sent.used(0);
+    const in_flight = client.loss.bytes_in_flight;
+    try testing.expect(sent > 0);
+
+    var vn_buf: [64]u8 = undefined;
+    const client_scid = client.local_cid.bytes;
+    const fake_server_scid = @as([8]u8, @splat(0xCC));
+    const vn_len = buildVnPacket(&vn_buf, &client_scid, &fake_server_scid, &[_]u32{packet_mod.QUIC_VERSION_2});
+    try client.receive(vn_buf[0..vn_len], CLIENT_ADDR, sim.now_ns, 0, io);
+    try testing.expect(client.vn_handled);
+    sim.drainEndpointSend(&client, .c2s);
+    try testing.expectEqual(sent, client.loss.sent.used(0));
+    try testing.expectEqual(in_flight, client.loss.bytes_in_flight);
+}
+
 // ---------------------------------------------------------------------------
 // PTO stalled-tail probe must fit in pkt_scratch
 // ---------------------------------------------------------------------------

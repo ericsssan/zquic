@@ -441,10 +441,11 @@ test "retransmit: acked stream frame advances send_acked" {
         .fin = false,
     } };
     fi.count = 1;
-    ack_result.acked_frames[0] = fi;
-    ack_result.acked_frame_count = 1;
+    conn.loss.sent.frame_info[0] = fi;
+    ack_result.acked_slots[0] = 0;
+    ack_result.acked_count = 1;
 
-    conn.processAckedFrames(ack_result);
+    conn.processAckedFrames(&ack_result);
 
     try testing.expectEqual(@as(u64, 11), st.send_acked);
 }
@@ -468,10 +469,11 @@ test "retransmit: acked FIN on closed stream triggers stream reclamation" {
         .fin = true,
     } };
     fi.count = 1;
-    ack_result.acked_frames[0] = fi;
-    ack_result.acked_frame_count = 1;
+    conn.loss.sent.frame_info[0] = fi;
+    ack_result.acked_slots[0] = 0;
+    ack_result.acked_count = 1;
 
-    conn.processAckedFrames(ack_result);
+    conn.processAckedFrames(&ack_result);
 
     // Stream should have been reclaimed
     try testing.expectEqual(@as(?*stream_mod.Stream, null), conn.streams.get(4));
@@ -504,8 +506,9 @@ test "retransmit: lost data retransmitted before FIN ACK frees stream" {
     var acked_fi = loss_recovery_mod.SentFrameInfo{};
     acked_fi.frames[0] = .{ .stream = .{ .stream_id = 4, .offset = 2, .len = 0, .fin = true } };
     acked_fi.count = 1;
-    result.acked_frames[0] = acked_fi;
-    result.acked_frame_count = 1;
+    conn.loss.sent.frame_info[0] = acked_fi;
+    result.acked_slots[0] = 0;
+    result.acked_count = 1;
 
     // Step 1: processLostFrames must see the stream (app_keys==null so retransmit
     // silently no-ops, but the lookup must succeed — stream must not be freed yet).
@@ -514,7 +517,7 @@ test "retransmit: lost data retransmitted before FIN ACK frees stream" {
 
     // Step 2: processAckedFrames sees the FIN ACK but must NOT free the stream yet:
     // send_acked (0) < send_offset (2) — the lost data has not been re-ACKed.
-    conn.processAckedFrames(result);
+    conn.processAckedFrames(&result);
     try testing.expect(conn.streams.get(4) != null); // stream still alive after FIN ACK
 
     // Step 3: Simulate the retransmitted data being ACKed (a later ACK).
@@ -522,10 +525,11 @@ test "retransmit: lost data retransmitted before FIN ACK frees stream" {
     var data_acked_fi = loss_recovery_mod.SentFrameInfo{};
     data_acked_fi.frames[0] = .{ .stream = .{ .stream_id = 4, .offset = 0, .len = 2, .fin = false } };
     data_acked_fi.count = 1;
-    data_ack_result.acked_frames[0] = data_acked_fi;
-    data_ack_result.acked_frame_count = 1;
+    conn.loss.sent.frame_info[0] = data_acked_fi;
+    data_ack_result.acked_slots[0] = 0;
+    data_ack_result.acked_count = 1;
 
-    conn.processAckedFrames(data_ack_result);
+    conn.processAckedFrames(&data_ack_result);
     // Now send_acked == send_offset and fin_acked is true: stream should be reclaimed.
     try testing.expectEqual(@as(?*stream_mod.Stream, null), conn.streams.get(4));
 }

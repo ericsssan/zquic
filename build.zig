@@ -10,8 +10,8 @@ pub fn build(b: *std.Build) void {
     const congestion_cubic = congestion == .cubic;
     const qlog_metrics = b.option(bool, "qlog_metrics", "Enable opt-in congestion metrics logging in the interop client") orelse false;
 
-    const send_queue_depth = b.option(usize, "send_queue_depth", "Send queue ring buffer depth (power of 2, default 256)") orelse 256;
-    const max_sent = b.option(usize, "max_sent", "Sent packet tracking depth (power of 2, default 2048)") orelse 2048;
+    const send_queue_depth = b.option(usize, "send_queue_depth", "Send queue ring buffer depth (power of 2, default 256); at least an eighth of max_sent, to have that many packets in flight") orelse 256;
+    const max_sent = b.option(usize, "max_sent", "Sent packet tracking depth (power of 2, default 2048); limits the 1-RTT packets in flight") orelse 2048;
     const send_buf_size = b.option(usize, "send_buf_size", "Per-stream send buffer size in bytes (power of 2, default 65536). Set to 2x BDP for high-throughput links.") orelse 65536;
 
     const build_options = b.addOptions();
@@ -203,6 +203,23 @@ pub fn build(b: *std.Build) void {
         const run = b.addRunArtifact(t);
         test_step.dependOn(&run.step);
     }
+
+    // A table with room for more packets than a u16 counts
+    const large_options = b.addOptions();
+    large_options.addOption(bool, "congestion_cubic", congestion_cubic);
+    large_options.addOption(bool, "qlog_metrics", false);
+    large_options.addOption(usize, "send_queue_depth", 16384);
+    large_options.addOption(usize, "max_sent", 131072);
+    large_options.addOption(usize, "send_buf_size", send_buf_size);
+    const large_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/quic/connection_test_largetable.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    large_test_mod.addOptions("build_options", large_options);
+    const large_test = b.addTest(.{ .root_module = large_test_mod, .filters = &.{"65,535 open packets"} });
+    large_test.stack_size = 256 * 1024 * 1024;
+    test_step.dependOn(&b.addRunArtifact(large_test).step);
 
     // tools/server.zig needs the zquic import
     const server_test_mod = b.createModule(.{

@@ -2416,7 +2416,7 @@ test "crypto retransmit: output to a peer that only acknowledges stays bounded" 
             while (next_pn[epoch] < server.hot.tx_pn[epoch]) : (next_pn[epoch] += 1) {
                 const pn = next_pn[epoch];
                 if (server.loss.sent.get(pn, @intCast(epoch)) == null) continue;
-                const fi = server.loss.sent.frame_info[loss_recovery_mod.SentPacketTable.slotIndex(pn, @intCast(epoch))];
+                const fi = server.loss.sent.frame_info[server.loss.sent.find(pn, @intCast(epoch)).?];
                 for (fi.frames[0..fi.count]) |f| {
                     if (f != .crypto_frame or f.crypto_frame.offset == 0) continue;
                     try ackPacket(&server, @intCast(pn), @intCast(epoch));
@@ -2503,7 +2503,7 @@ test "crypto retransmit: a client with its ClientHello acknowledged probes with 
     try std.testing.expectEqual(@as(usize, 1200), n);
     const pn = client.hot.tx_pn[0] - 1;
     try std.testing.expect(client.loss.sent.get(pn, 0) != null);
-    const idx = loss_recovery_mod.SentPacketTable.slotIndex(pn, 0);
+    const idx = client.loss.sent.find(pn, 0).?;
     try std.testing.expect(client.loss.sent.frame_info[idx].frames[0] == .ping);
 }
 
