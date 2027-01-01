@@ -172,6 +172,8 @@ const MAX_PENDING_RETX = 128;
 /// Datagrams a PTO sends before the handshake is confirmed (RFC 9002 §6.2.4).
 const PTO_PROBES = 2;
 const MAX_IDLE_PTO_PROBES = 30;
+/// Time between probes without stream data once MAX_IDLE_PTO_PROBES are used up.
+const SLOW_PROBE_INTERVAL_NS = 5_000_000_000;
 /// Keep short-header probes above common peer stateless reset size thresholds.
 const MIN_APP_PROBE_PAYLOAD = 21;
 comptime {
@@ -602,8 +604,10 @@ pub fn Connection(comptime max_streams: usize) type {
         /// Stream ID with an active inline borrow (at most one at a time).
         inline_borrow_stream: ?u62 = null,
         /// Consecutive PTO probes without stream data, including credit probes.
-        /// Reset when stream data makes progress.
+        /// Reset when a packet is acknowledged.
         idle_ping_count: u8 = 0,
+        /// When the last of them was sent.
+        idle_probe_ns: i64 = 0,
 
         // Peer stream limits (updated by MAX_STREAMS frames and transport params)
         peer_max_streams_bidi: u62,
@@ -1952,13 +1956,16 @@ pub fn Connection(comptime max_streams: usize) type {
                                         if (!self.probeStalledStreamTail()) {
                                             // An outstanding credit update can unblock the peer.
                                             // Share the idle probe budget with PINGs.
-                                            if (self.idle_ping_count < MAX_IDLE_PTO_PROBES) {
+                                            // It is refilled when something is acknowledged. Once
+                                            // used up the probes get rare but go on: whatever was
+                                            // lost is found with the ACK of one (RFC 9002 §6.2.4).
+                                            const slow = self.idle_probe_ns +| SLOW_PROBE_INTERVAL_NS;
+                                            if (self.idle_ping_count < MAX_IDLE_PTO_PROBES or now_ns >= slow) {
                                                 if (!self.probeFlowCredit()) self.queuePing() catch {};
-                                                self.idle_ping_count += 1;
+                                                self.idle_ping_count = @min(self.idle_ping_count + 1, MAX_IDLE_PTO_PROBES);
+                                                self.idle_probe_ns = now_ns;
                                             } else {
-                                                // PTO fired but no probe sent: advance deadline to
-                                                // avoid busy-looping with a stale past deadline.
-                                                self.pto_deadline_ns = self.current_time_ns +| @as(i64, 5_000_000_000);
+                                                self.pto_deadline_ns = slow;
                                             }
                                         }
                                     } else {
@@ -4180,6 +4187,7 @@ pub fn Connection(comptime max_streams: usize) type {
 
             // Feed acknowledgement data to congestion controller
             if (result.newly_acked > 0) {
+                self.idle_ping_count = 0;
                 self.congestion.onAckReceived(
                     result.delivery_rate_sample,
                     result.largest_acked_sent_ns,
@@ -4490,9 +4498,9 @@ pub fn Connection(comptime max_streams: usize) type {
                     self.pending_handshake_done = true;
                 },
                 .max_data, .max_streams_bidi, .max_streams_uni, .max_stream_data => self.retryFlowCredit(frame_info),
-                .ping => {
-                    self.queuePing() catch return !admitted;
-                },
+                // Only a PING that was never sent: a lost one needs no repair
+                // (RFC 9000 §13.3), and the PTO sends the next.
+                .ping => if (admitted) self.queuePing() catch return false,
                 .reset_stream => |rs| {
                     self.queueResetStream(rs.stream_id, rs.error_code, rs.final_size) catch return !admitted;
                 },
