@@ -23,6 +23,8 @@ const QueuedPacket = struct {
     data: [MAX_DGRAM]u8,
     len: usize,
     delivery_ns: i64,
+    /// Position in the order of sending, for packets that are due together.
+    seq: u64,
     dir: Direction,
 };
 
@@ -54,6 +56,7 @@ pub const NetSim = struct {
     now_ns: i64,
     queue: [MAX_QUEUE]QueuedPacket,
     queue_len: usize,
+    next_seq: u64 = 0,
     prng: std.Random.DefaultPrng,
 
     pub fn init(config: NetSimConfig) NetSim {
@@ -83,6 +86,8 @@ pub const NetSim = struct {
         @memcpy(pkt.data[0..data.len], data);
         pkt.len = data.len;
         pkt.dir = dir;
+        pkt.seq = self.next_seq;
+        self.next_seq += 1;
 
         // Reorder: some packets get extra delay, arriving after later packets
         var delay = self.config.delay_ns;
@@ -106,7 +111,8 @@ pub const NetSim = struct {
         self.queue_len += 1;
     }
 
-    /// Deliver the next packet (earliest delivery time). Returns null if queue
+    /// Deliver the next packet: the earliest delivery time, and among packets due
+    /// at the same time the one that was sent first. Returns null if queue
     /// is empty or no packet is ready (all delivery times in the future).
     /// Advances `now_ns` to the delivery time.
     ///
@@ -118,8 +124,11 @@ pub const NetSim = struct {
         var min_idx: usize = 0;
         var min_time: i64 = self.queue[0].delivery_ns;
         for (1..self.queue_len) |i| {
-            if (self.queue[i].delivery_ns < min_time) {
-                min_time = self.queue[i].delivery_ns;
+            const pkt = &self.queue[i];
+            if (pkt.delivery_ns < min_time or
+                (pkt.delivery_ns == min_time and pkt.seq < self.queue[min_idx].seq))
+            {
+                min_time = pkt.delivery_ns;
                 min_idx = i;
             }
         }
@@ -698,4 +707,47 @@ fn minOptional(a: ?i64, b: ?i64) ?i64 {
     if (a == null) return b;
     if (b == null) return a;
     return @min(a.?, b.?);
+}
+
+/// Deliver everything and collect the first byte of each packet.
+fn deliverAll(sim: *NetSim, out: []u8) []const u8 {
+    var n: usize = 0;
+    while (sim.deliver()) |pkt| : (n += 1) out[n] = pkt.data[0];
+    return out[0..n];
+}
+
+test "netsim: packets due at the same time arrive in the order of sending" {
+    var sim = NetSim.init(.{});
+    var out: [MAX_QUEUE]u8 = undefined;
+    for (0..MAX_QUEUE) |i| sim.send(&.{@intCast(i)}, if (i % 3 == 0) .s2c else .c2s);
+    for (deliverAll(&sim, &out), 0..) |byte, i| try std.testing.expectEqual(i, byte);
+    try std.testing.expectEqual(0, sim.queue_len);
+
+    // Also when packets are sent between deliveries.
+    for (0..3) |i| sim.send(&.{@intCast(i)}, .c2s);
+    try std.testing.expectEqual(0, sim.deliver().?.data[0]);
+    sim.config.delay_ns = 0;
+    for (3..6) |i| sim.send(&.{@intCast(i)}, .c2s);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5 }, deliverAll(&sim, &out));
+}
+
+test "netsim: only the packets picked by reorder_pct arrive late" {
+    for ([_]u8{ 0, 20 }) |pct| {
+        var sim = NetSim.init(.{ .reorder_pct = pct });
+        var late: [MAX_QUEUE]bool = @splat(false);
+        for (0..MAX_QUEUE) |i| {
+            sim.send(&.{@intCast(i)}, .c2s);
+            late[i] = sim.queue[i].delivery_ns != sim.now_ns + sim.config.delay_ns;
+        }
+        try std.testing.expectEqual(pct > 0, std.mem.indexOfScalar(bool, &late, true) != null);
+        var out: [MAX_QUEUE]u8 = undefined;
+        const got = deliverAll(&sim, &out);
+        var n: usize = 0;
+        for ([_]bool{ false, true }) |second| for (late, 0..) |is_late, i| {
+            if (is_late != second) continue;
+            try std.testing.expectEqual(i, got[n]);
+            n += 1;
+        };
+        try std.testing.expectEqual(MAX_QUEUE, n);
+    }
 }
