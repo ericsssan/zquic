@@ -163,6 +163,12 @@ fn requestFilePath(buf: []u8, www: []const u8, req_path: []const u8) ?[]const u8
     return std.fmt.bufPrint(buf, "{s}{s}", .{ www, req_path }) catch null;
 }
 
+/// Null, and so an answer without a file, also for a refused request (empty path).
+fn openTransferFile(t: *const FileTransfer, io: std.Io) ?std.Io.File {
+    if (t.path_len == 0) return null;
+    return std.Io.Dir.openFileAbsolute(io, t.path[0..t.path_len], .{}) catch null;
+}
+
 /// Extract the DCID from a QUIC packet's first few bytes.
 /// Returns null if the packet is malformed or too short.
 fn extractDcid(data: []const u8) ?[CID_LEN]u8 {
@@ -925,7 +931,7 @@ fn activatePending(transfers: *[MAX_TRANSFERS]FileTransfer, p: *const PendingTra
     t.h3_headers_sent = false;
     @memcpy(t.path[0..p.path_len], p.path[0..p.path_len]);
     t.path_len = p.path_len;
-    t.file = std.Io.Dir.openFileAbsolute(io, t.path[0..t.path_len], .{}) catch null;
+    t.file = openTransferFile(t, io);
 }
 
 /// Parse the HTTP/0.9 request from the stream receive buffer and register a FileTransfer.
@@ -950,33 +956,15 @@ fn startTransfer(slot: *ConnSlot, stream_id: u62, www: []const u8, io: std.Io) v
         if (p.stream_id == stream_id) return;
     }
 
-    // Helper to release the borrow/consume after parsing.
-    const consumeFn = struct {
-        fn consume(s: *quic.stream.Stream, inline_: bool, len: usize) void {
-            if (inline_) s.consumeInline() else s.consumeRecv(len);
-        }
-    }.consume;
-
-    if (!std.mem.startsWith(u8, req, "GET ")) {
-        consumeFn(st, is_inline, req.len);
-        conn.streamSend(stream_id, &.{}, true) catch {};
-        return;
-    }
-    const eol = std.mem.indexOf(u8, req, "\r\n") orelse {
-        consumeFn(st, is_inline, req.len);
-        conn.streamSend(stream_id, &.{}, true) catch {};
-        return;
-    };
-    const path = req[4..eol]; // e.g. "/index.html"
-
-    // Build full path, then release borrow (path copied to full_path_buf).
+    // Build the full path, then release the borrow. A request that is refused has an
+    // empty path: its answer is sent by flushTransfers(), which tries again.
     var full_path_buf: [512]u8 = undefined;
-    const full_path = requestFilePath(&full_path_buf, www, path) orelse {
-        consumeFn(st, is_inline, req.len);
-        conn.streamSend(stream_id, &.{}, true) catch {};
-        return;
+    const full_path: []const u8 = blk: {
+        if (!std.mem.startsWith(u8, req, "GET ")) break :blk "";
+        const eol = std.mem.indexOf(u8, req, "\r\n") orelse break :blk "";
+        break :blk requestFilePath(&full_path_buf, www, req[4..eol]) orelse "";
     };
-    consumeFn(st, is_inline, req.len);
+    if (is_inline) st.consumeInline() else st.consumeRecv(req.len);
 
     // Find or allocate a transfer slot.
     var free_slot: ?*FileTransfer = null;
@@ -1006,7 +994,7 @@ fn startTransfer(slot: *ConnSlot, stream_id: u62, www: []const u8, io: std.Io) v
     @memcpy(t.path[0..full_path.len], full_path);
     t.path_len = full_path.len;
     // Open the file once at transfer start; keep it open across multiple chunks.
-    t.file = std.Io.Dir.openFileAbsolute(io, t.path[0..t.path_len], .{}) catch null;
+    t.file = openTransferFile(t, io);
 }
 
 /// Try to advance all active file transfers using round-robin interleaving.
@@ -1089,23 +1077,21 @@ fn advanceTransferOne(conn: *Conn, t: *FileTransfer, io: std.Io) bool {
 /// Core transfer logic shared by hq-interop and H3 paths.
 fn advanceTransferGeneric(conn: *Conn, t: *FileTransfer, io: std.Io, is_h3: bool) bool {
     const file = t.file orelse {
-        if (is_h3) {
+        if (is_h3 and !t.h3_headers_sent) {
             // No file → send H3 404 HEADERS + FIN
-            if (!t.h3_headers_sent) {
-                var hdr_buf: [128]u8 = undefined;
-                const hdr_len = buildH3Headers(&hdr_buf, 404);
-                if (hdr_len == 0) {
-                    t.active = false;
-                    return false;
-                }
-                conn.streamSend(t.stream_id, hdr_buf[0..hdr_len], true) catch return false;
-                t.h3_headers_sent = true;
+            var hdr_buf: [128]u8 = undefined;
+            const hdr_len = buildH3Headers(&hdr_buf, 404);
+            if (hdr_len == 0) {
+                t.active = false;
+                return false;
             }
+            conn.streamSend(t.stream_id, hdr_buf[0..hdr_len], true) catch return false;
+            t.h3_headers_sent = true;
             t.active = false;
             return true;
         }
-        // hq-interop: no file → send FIN so client gets a clean close
-        // instead of waiting until idle timeout.
+        // hq-interop without a file, or a file that could not be read on: send FIN so
+        // the client gets a clean close instead of waiting until idle timeout.
         conn.streamSend(t.stream_id, &.{}, true) catch return false;
         t.active = false;
         return true;
@@ -1142,10 +1128,8 @@ fn advanceTransferGeneric(conn: *Conn, t: *FileTransfer, io: std.Io, is_h3: bool
     }
     const r = file.readPositionalAll(io, data_buf[0..read_limit], t.offset) catch {
         file.close(io);
-        t.file = null;
-        conn.streamSend(t.stream_id, &.{}, true) catch {};
-        t.active = false;
-        return false;
+        t.file = null; // the FIN goes in the next pass
+        return true;
     };
 
     if (r == 0) {
@@ -1310,13 +1294,8 @@ fn startTransferH3(slot: *ConnSlot, stream_id: u62, www: []const u8, io: std.Io)
     };
     // Build filesystem path, then release ring buffer.
     var full_path_buf: [512]u8 = undefined;
-    const full_path = requestFilePath(&full_path_buf, www, req_path) orelse {
-        release(st, is_inline, req_data.len);
-        var hdr_buf: [128]u8 = undefined;
-        const hdr_len = buildH3Headers(&hdr_buf, 404);
-        conn.streamSend(stream_id, hdr_buf[0..hdr_len], true) catch {};
-        return;
-    };
+    // Without a path flushTransfers() answers with a 404.
+    const full_path = requestFilePath(&full_path_buf, www, req_path) orelse "";
     release(st, is_inline, req_data.len);
 
     // Allocate transfer slot
@@ -1343,7 +1322,7 @@ fn startTransferH3(slot: *ConnSlot, stream_id: u62, www: []const u8, io: std.Io)
     t.offset = 0;
     @memcpy(t.path[0..full_path.len], full_path);
     t.path_len = full_path.len;
-    t.file = std.Io.Dir.openFileAbsolute(io, t.path[0..t.path_len], .{}) catch null;
+    t.file = openTransferFile(t, io);
     t.h3_headers_sent = false;
 }
 
@@ -1704,7 +1683,7 @@ test "server: retired CID no longer maps to the connection slot" {
 
 /// Deliver `request` on stream 0 of an established connection and pass it to
 /// `start`. With a `file_path`, check the transfer it created. Without one, check
-/// that no transfer was created and that the stream ended after `response`.
+/// that the stream ends after `response`, also when nothing can be sent at first.
 fn expectRequest(
     start: *const fn (*ConnSlot, u62, []const u8, std.Io) void,
     request: []const u8,
@@ -1726,8 +1705,15 @@ fn expectRequest(
         try std.testing.expectEqualStrings(path, t.path[0..t.path_len]);
         try std.testing.expect(!st.send_fin);
     } else {
-        try std.testing.expect(!t.active);
-        try std.testing.expect(st.send_fin);
+        const advance: *const fn (*Conn, *FileTransfer, std.Io) bool =
+            if (start == &startTransferH3) advanceTransferOneH3 else advanceTransferOne;
+        const cwnd = slot.conn.congestion.cwnd;
+        slot.conn.congestion.cwnd = 0;
+        try std.testing.expect(!advance(&slot.conn, t, std.testing.io));
+        try std.testing.expect(t.active and !st.send_fin);
+        slot.conn.congestion.cwnd = cwnd;
+        try std.testing.expect(advance(&slot.conn, t, std.testing.io));
+        try std.testing.expect(!t.active and st.send_fin);
         var sent: [128]u8 = undefined;
         const sent_len = st.getSendData(0, &sent);
         try std.testing.expectEqualSlices(u8, response, sent[0..sent_len]);
