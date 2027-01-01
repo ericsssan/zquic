@@ -2491,3 +2491,24 @@ test "sent table: a queued PING that must be built again is dropped while its sl
     try testing.expectEqual(@as(usize, 0), c.sendQueueLen());
     try testing.expectEqual(@as(u64, 0), c.bytes_queued);
 }
+
+test "close: tick() queues no HANDSHAKE_DONE and no session ticket after CONNECTION_CLOSE" {
+    const r = try quietServer(testing.io);
+    defer r.destroy();
+    const c = &r.conn;
+    c.pending_handshake_done = true;
+    c.tick(r.now);
+    _ = try Control.drain(r);
+    c.pending_handshake_done = true;
+    c.pending_new_session_ticket = true;
+    c.nst_saved_len = 50;
+    c.hsdone_retransmit_deadline_ns = r.now; // due before the closing period ends
+    try c.close(0, false, "");
+    try testing.expectEqual(@as(usize, 1), try Control.drain(r));
+    for (0..10) |_| {
+        r.now = @max(r.now, c.nextTimeout() orelse break);
+        c.tick(r.now);
+        try testing.expectEqual(@as(usize, 0), try Control.drain(r));
+    } else return error.TimerStaysDue;
+    try testing.expectEqual(conn_mod.ConnState.closed, c.hot.state);
+}

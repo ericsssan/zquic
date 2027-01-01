@@ -1824,6 +1824,7 @@ pub fn Connection(comptime max_streams: usize) type {
             self.path_validation_deadline_ns = null;
             self.time_loss_alarm_ns = null;
             self.pto_deadline_ns = null;
+            self.hsdone_retransmit_deadline_ns = null;
         }
 
         /// Drive timer events. Call when `nextTimeout()` deadline has passed.
@@ -1855,6 +1856,9 @@ pub fn Connection(comptime max_streams: usize) type {
                     self.events.push(.idle_timed_out);
                 }
             }
+
+            // Only CONNECTION_CLOSE is sent now, in answer to a packet (RFC 9000 §10.2.1).
+            if (self.isClosed()) return;
 
             if (self.path_validation_deadline_ns) |d| {
                 if (now_ns >= d) {
