@@ -1681,3 +1681,128 @@ test "timer: a waiting PATH_CHALLENGE is repeated by the backoff only" {
     try testing.expect(challenges >= 3 and challenges <= 12);
     try testing.expect(c.loss.pto_count <= 12);
 }
+
+test "loss: a transfer finishes when the path gets slower" {
+    const io = testing.io;
+    const total = 65536;
+    // A 0.1 ms round trip first, so the time threshold is at its minimum of 1 ms.
+    var sim = NetSim.init(.{ .delay_ns = 50_000 });
+    const server = try testing.allocator.create(Conn);
+    defer testing.allocator.destroy(server);
+    try server.acceptInto(.{}, io);
+    defer server.deinit();
+    const client = try testing.allocator.create(Conn);
+    defer testing.allocator.destroy(client);
+    try client.connectInto(.{ .insecure_skip_server_verification = true }, io);
+    defer client.deinit();
+    try testing.expect(try sim.runPairHandshake(client, server, io));
+    try client.streamSend(0, "GET", true);
+    try sim.runPairFor(client, server, io, 10_000_000);
+
+    sim.config.delay_ns = 1_500_000;
+    const start_ns = sim.now_ns;
+    const step_ns = 100_000;
+    var queued: usize = 0;
+    var received: usize = 0;
+    var datagrams: usize = 0;
+    var step: usize = 0;
+    while (received < total and sim.now_ns < start_ns + 1_000_000_000) : (step += 1) {
+        while (queued < total) {
+            const n = @min(1200, total - queued);
+            const data: [1200]u8 = @splat(0xab);
+            server.streamSend(0, data[0..n], queued + n == total) catch break;
+            queued += n;
+        }
+        // The client has packets of its own to send.
+        if (step % 4 == 0) {
+            try client.sendEncryptedAck(2);
+            try client.queuePing();
+        }
+        sim.drainEndpointSend(client, .c2s);
+        const sent_before = server.pkts_sent;
+        sim.drainEndpointSend(server, .s2c);
+        datagrams += server.pkts_sent - sent_before;
+        const until = sim.now_ns + step_ns;
+        while (sim.nextDeliveryTime()) |at| {
+            if (at > until) break;
+            const pkt = sim.deliver().?;
+            switch (pkt.dir) {
+                .c2s => try server.receive(pkt.data, CLIENT_ADDR, sim.now_ns, 0, io),
+                .s2c => try client.receive(pkt.data, SERVER_ADDR, sim.now_ns, 0, io),
+            }
+        }
+        sim.advanceTo(until);
+        client.tick(sim.now_ns);
+        server.tick(sim.now_ns);
+        var buf: [4096]u8 = undefined;
+        while (true) {
+            const n = client.streamRecv(0, &buf);
+            if (n == 0) break;
+            received += n;
+        }
+    }
+    try testing.expectEqual(@as(usize, total), received);
+    // Nothing was lost, so little is sent twice.
+    try testing.expect(datagrams < 200);
+}
+
+test "loss: a lost end of a stream is sent again by the PTO" {
+    const io = testing.io;
+    for (0..2) |i| {
+        const p = try Pair.create(io, 1);
+        defer p.destroy();
+        const total = 5000;
+        if (i == 1) try p.ends[0].streamSend(0, "", false); // the client opens the stream
+        try p.sim.runPairFor(&p.ends[0], &p.ends[1], io, 100_000_000);
+        for (0..3) |_| try testing.expect(p.queue(i, 0, 1000, total));
+        p.flush();
+        try testing.expectEqual(p.ends[i].sq_head, p.ends[i].sq_tail);
+
+        // The last two packets and the FIN are lost.
+        p.sim.advanceTo(p.sim.now_ns + 1_000_000);
+        p.sim.config.outage_from_ns = p.sim.now_ns;
+        p.sim.config.outage_until_ns = p.sim.now_ns + 1;
+        for (0..2) |_| try testing.expect(p.queue(i, 0, 1000, total));
+        p.flush();
+        try testing.expectEqual(p.ends[i].sq_head, p.ends[i].sq_tail);
+
+        const deadline = p.sim.now_ns + 1_000_000_000;
+        while (!p.flows[i][0].ended) {
+            try testing.expect(p.sim.now_ns < deadline);
+            try p.step(io);
+            try p.readAll(i, 0, total);
+            p.flush();
+        }
+    }
+}
+
+test "loss: each flight of CRYPTO data is sent again when all of it is lost" {
+    const io = testing.io;
+    const ms = 1_000_000;
+    const ticket_key: [32]u8 = @splat(0x31);
+    // ClientHello at 0 ms, server flight at 10 ms, Finished at 20 ms, and
+    // HANDSHAKE_DONE and NewSessionTicket at 30 ms.
+    for (0..4) |flight| {
+        errdefer std.debug.print("flight {d}\n", .{flight});
+        var sim = NetSim.init(.{ .delay_ns = 10 * ms });
+        sim.config.outage_from_ns = sim.now_ns + @as(i64, @intCast(flight)) * 10 * ms;
+        sim.config.outage_until_ns = sim.config.outage_from_ns + 5 * ms;
+        const server = try testing.allocator.create(Conn);
+        defer testing.allocator.destroy(server);
+        try server.acceptInto(.{ .ticket_key = &ticket_key }, io);
+        defer server.deinit();
+        server.current_time_ns = sim.now_ns;
+        const client = try testing.allocator.create(Conn);
+        defer testing.allocator.destroy(client);
+        try client.connectInto(.{ .insecure_skip_server_verification = true }, io);
+        defer client.deinit();
+        client.current_time_ns = sim.now_ns;
+
+        try testing.expect(try sim.runPairHandshake(client, server, io));
+        server.tick(sim.now_ns); // queues the ticket
+        try sim.runPairFor(client, server, io, 1000 * ms);
+        try testing.expect(server.handshake_confirmed and client.handshake_confirmed);
+        try testing.expect(client.getSessionTicket() != null);
+        try testing.expectEqual(@as(?u64, null), server.handshake_done_pn);
+    }
+}
