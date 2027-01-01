@@ -817,6 +817,8 @@ pub fn Connection(comptime max_streams: usize) type {
 
         // Pending retransmit flags
         pending_handshake_done: bool,
+        /// The PTO fired in this tick(): what is queued is a probe.
+        probing: bool = false,
         /// Packet number of the most recently sent HANDSHAKE_DONE (epoch 2).
         /// Non-null while the packet is still in the sent table (not yet ACKed).
         /// Used by PTO to detect unacknowledged HANDSHAKE_DONE without relying
@@ -1744,7 +1746,8 @@ pub fn Connection(comptime max_streams: usize) type {
             const pto = self.pto_deadline_ns orelse std.math.maxInt(i64);
             const drain = self.drain_deadline_ns orelse std.math.maxInt(i64);
             const tl = self.time_loss_alarm_ns orelse std.math.maxInt(i64);
-            const hsdone = self.hsdone_retransmit_deadline_ns orelse std.math.maxInt(i64);
+            // While HANDSHAKE_DONE waits to be queued, the PTO is the timer for it.
+            const hsdone = if (self.pending_handshake_done) std.math.maxInt(i64) else self.hsdone_retransmit_deadline_ns orelse std.math.maxInt(i64);
             const validation = if (self.path_validation_deadline_ns) |d| @min(d, self.path_challenge_resend_ns) else std.math.maxInt(i64);
             const pacing: i64 = if (self.sq_head != self.sq_tail)
                 self.congestion.pacing.nextSendTime() orelse std.math.maxInt(i64)
@@ -1912,6 +1915,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 if (self.pto_deadline_ns) |d| {
                     if (now_ns >= d) {
                         self.loss.onPtoFired();
+                        self.probing = true;
                         if (self.hot.state == .established) {
                             // RFC 9001 §4.1.2: server MUST retransmit HANDSHAKE_DONE until ACKed.
                             // Normal loss detection (packet/time threshold) cannot detect a lost
@@ -2145,6 +2149,7 @@ pub fn Connection(comptime max_streams: usize) type {
                     self.pending_handshake_done = false;
                 } else |_| {}
             }
+            self.probing = false;
 
             self.closeReadStreams();
 
@@ -3727,6 +3732,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 error.MmapFailed,
                 error.TooManyStreams,
                 error.SendQueueFull,
+                error.SentTableFull,
                 error.PacketTooLarge,
                 => return 0x01, // INTERNAL_ERROR
                 error.FlowControlViolation => return 0x03, // FLOW_CONTROL_ERROR
@@ -5212,6 +5218,12 @@ pub fn Connection(comptime max_streams: usize) type {
             const ak = self.app_keys orelse return error.NoAppKeys;
 
             const pn = self.hot.tx_pn[2];
+            // A control frame, unless it is a probe, waits while its packet would take
+            // the slot of an unacknowledged one in the sent table. The frames of that
+            // one would have to be sent again, and would push out the next.
+            if (fi) |info| if (ack_eliciting and info.frames[0] != .stream and !self.probing and
+                self.loss.sent.slots[loss_recovery_mod.SentPacketTable.slotIndex(pn, 2)].valid)
+                return error.SentTableFull;
             self.hot.tx_pn[2] += 1;
 
             const ct_len = plaintext_len + 16;
