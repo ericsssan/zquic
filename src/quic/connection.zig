@@ -4729,7 +4729,7 @@ pub fn Connection(comptime max_streams: usize) type {
             const table = &self.loss.sent;
             const to_find = table.valid_per_epoch[2]; // 1-RTT epoch
             if (to_find == 0) return false;
-            var found: u16 = 0;
+            var found: u32 = 0;
             // Find the oldest valid 1-RTT packet with stream frame info.
             var best_pn: u64 = std.math.maxInt(u64);
             var best_idx: ?usize = null;

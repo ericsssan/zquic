@@ -204,6 +204,23 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&run.step);
     }
 
+    // A table with room for more packets than a u16 counts
+    const large_options = b.addOptions();
+    large_options.addOption(bool, "congestion_cubic", congestion_cubic);
+    large_options.addOption(bool, "qlog_metrics", false);
+    large_options.addOption(usize, "send_queue_depth", 16384);
+    large_options.addOption(usize, "max_sent", 131072);
+    large_options.addOption(usize, "send_buf_size", send_buf_size);
+    const large_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/quic/connection_test_largetable.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    large_test_mod.addOptions("build_options", large_options);
+    const large_test = b.addTest(.{ .root_module = large_test_mod, .filters = &.{"65,535 open packets"} });
+    large_test.stack_size = 256 * 1024 * 1024;
+    test_step.dependOn(&b.addRunArtifact(large_test).step);
+
     // tools/server.zig needs the zquic import
     const server_test_mod = b.createModule(.{
         .root_source_file = b.path("tools/server.zig"),
