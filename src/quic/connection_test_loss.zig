@@ -2189,12 +2189,15 @@ test "stream table: with the table full a new stream of the peer waits for a slo
         const last = c.hot.tx_pn[2] - 1;
         try testing.expectEqual(@as(usize, 16), c.streams.count);
         const f = if (by_reset) resetFrame(0, 0) else streamFrame(0, 0, "abc", true);
+        c.idle_ping_count = 5;
         for (0..3) |pn| {
             try r.deliver(@intCast(pn), &.{f}, io);
             try testing.expect(!try r.acked(pn));
             try testing.expect(c.streams.get(0) == null);
         }
+        // Data that is refused counts neither for the window nor as progress.
         try testing.expectEqual(@as(u64, 0), c.conn_flow.recv_total);
+        try testing.expectEqual(@as(u8, 5), c.idle_ping_count);
 
         // One slot gets free, and the data that comes again takes it.
         if (full == .open) try c.resetStream(3, 7) else for (first..last + 1) |pn| try ackPacket(c, pn);
