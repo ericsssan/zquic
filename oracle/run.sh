@@ -695,7 +695,8 @@ rebindport_case() { # <impl> <sport> <pport>
   rm -rf "$d/out"; mkdir -p "$d/out"; local capf="$d/capture.txt"
   # Shell timestamps only on the pass path. rebindport_failed reads these locals.
   local started=$SECONDS server_ready= client_start= client_end= rc=
-  TESTCASE=transfer CERTS="$CERTS" WWW="$WWW" PORT="$sport" "$ZQUIC_SERVER" >"$d/zsrv.log" 2>&1 & local sp=$!
+  cp /proc/net/snmp "$d/udp-before" 2>/dev/null || rm -f "$d/udp-before"
+  TRANSFER_DEBUG=1 TESTCASE=transfer CERTS="$CERTS" WWW="$WWW" PORT="$sport" "$ZQUIC_SERVER" >"$d/zsrv.log" 2>&1 & local sp=$!
   _HARNESS_PIDS+=("$sp")
   wait_listen "$sp" "$sport" || { stop "$sp"; rebindport_failed server_not_ready "rebindport (no server bind)"; return; }
   server_ready=$((SECONDS - started))

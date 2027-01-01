@@ -27,9 +27,11 @@ write_rebind_diagnostics() {
     fi
   fi
   rebind_log_events "$d/zsrv.log" server "$observed"
+  rebind_send_state "$d/zsrv.log"
+  rebind_traffic "$d/capture.txt"
 
-  # These are runner-wide snapshots at collection time. UDP values are
-  # cumulative namespace counters and cannot attribute drops to this case.
+  # These are runner-wide snapshots. UDP values are cumulative namespace
+  # counters and cannot attribute drops to this case.
   if [ -r /proc/loadavg ]; then
     LC_ALL=C awk '
       NR == 1 && $1 ~ /^[0-9]+\.[0-9]+$/ && $2 ~ /^[0-9]+\.[0-9]+$/ &&
@@ -38,24 +40,44 @@ write_rebind_diagnostics() {
       }
     ' /proc/loadavg
   fi
-  if [ -r /proc/net/snmp ]; then
-    LC_ALL=C awk '
-      $1 == "Udp:" && !header {
-        for (i = 2; i <= NF; i++) column[$i] = i
-        header = 1
-        next
+  rebind_udp before "$d/udp-before"
+  rebind_udp after /proc/net/snmp
+}
+
+# UDP counters of a copy of /proc/net/snmp.
+rebind_udp() {
+  [ -r "$2" ] || return 0
+  LC_ALL=C awk -v when="$1" '
+    $1 == "Udp:" && !header {
+      for (i = 2; i <= NF; i++) column[$i] = i
+      header = 1
+      next
+    }
+    $1 == "Udp:" {
+      count = split("InDatagrams OutDatagrams InErrors RcvbufErrors SndbufErrors", names, " ")
+      for (i = 1; i <= count; i++) {
+        field = column[names[i]]
+        if (field > 1 && field <= NF && $field ~ /^[0-9]+$/)
+          printf "runner_udp_%s %s=%s\n", when, names[i], $field
       }
-      $1 == "Udp:" {
-        count = split("InDatagrams OutDatagrams InErrors RcvbufErrors SndbufErrors", names, " ")
-        for (i = 1; i <= count; i++) {
-          field = column[names[i]]
-          if (field > 1 && field <= NF && $field ~ /^[0-9]+$/)
-            printf "runner_udp %s=%s\n", names[i], $field
-        }
-        exit
-      }
-    ' /proc/net/snmp
-  fi
+      exit
+    }
+  ' "$2"
+}
+
+# Datagrams and bytes that reached the proxy, per direction.
+rebind_traffic() {
+  [ -f "$1" ] || return 0
+  LC_ALL=C awk '
+    $2 == "DGRAM" && ($1 == "c2s" || $1 == "s2c") { n[$1]++; bytes[$1] += $3 }
+    END { for (d in n) printf "proxy_%s datagrams=%d bytes=%d\n", d, n[d], bytes[d] }
+  ' "$1"
+}
+
+# The last send states the server printed (TRANSFER_DEBUG), numbers only.
+rebind_send_state() {
+  [ -f "$1" ] || return 0
+  tail -c 16384 "$1" | LC_ALL=C grep -E '^\[XFER\]( [a-z_]+=-?[0-9]+)+$' | tail -n 4
 }
 
 # Inspect at most 16 KiB per log and emit at most eight observation records.

@@ -56,9 +56,10 @@ server (#133).
 When an Oracle matrix case fails in CI, the job summary shows the case totals
 and the `oracle-diagnostics` artifact is retained for seven days. A failed
 `rebindport` case adds relative lifecycle timings, a bounded set of allowlisted
-client, server, and proxy observations, and Linux runner load and UDP counters
-sampled after failure. The runner counters are cumulative and shared across the
-runner's network namespace. The artifact contains only those text summaries.
+client, server, and proxy observations, the last send states of the server, the
+datagrams and bytes per direction at the proxy, Linux runner load sampled after
+failure, and UDP counters from before the case and after failure. The runner
+counters are cumulative and shared across the runner's network namespace. The artifact contains only those text summaries.
 
 ## Adding a test case
 
