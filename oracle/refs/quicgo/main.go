@@ -57,10 +57,11 @@ func runClient(args []string) {
 	useV2 := fs.Bool("v2", false, "use QUIC v2 (RFC 9369) instead of v1")
 	useResumption := fs.Bool("resumption", false, "make two sequential connections; second resumes with session ticket (PSK)")
 	noClose := fs.Bool("no-close", false, "exit without sending CONNECTION_CLOSE (lets server's idle timer fire)")
+	keepAlive := fs.Duration("keepalive", 0, "send a PING when nothing has arrived for this long; 0 = never")
 	_ = fs.Parse(args)
 	rest := fs.Args()
 	if len(rest) < 2 {
-		fatal("usage: quicgo client [-ca file] [-v2] [-resumption] [-no-close] <outdir> <url>...")
+		fatal("usage: quicgo client [-ca file] [-v2] [-resumption] [-no-close] [-keepalive duration] <outdir> <url>...")
 	}
 	outdir, urls := rest[0], rest[1:]
 
@@ -99,7 +100,7 @@ func runClient(args []string) {
 	// the second DialAddr call without any extra client-side bookkeeping.
 	tlsConf.ClientSessionCache = tls.NewLRUClientSessionCache(4)
 
-	quicConf := &quic.Config{}
+	quicConf := &quic.Config{KeepAlivePeriod: *keepAlive}
 	if *useV2 {
 		quicConf.Versions = []quic.Version{quic.Version2}
 	}

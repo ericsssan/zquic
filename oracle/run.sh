@@ -247,7 +247,7 @@ ref_client() { # <impl> <port> <outdir> <path...>
   local impl=$1 port=$2 out=$3; shift 3
   local urls=() p; for p in "$@"; do urls+=("https://127.0.0.1:$port$p"); done
   case "$impl" in
-    quicgo) exec "$BIN/quicgo" client -ca "$CERTS/ca.pem" "$out" "${urls[@]}" ;;
+    quicgo) exec "$BIN/quicgo" client -ca "$CERTS/ca.pem" -keepalive "${CLIENT_KEEPALIVE:-0}" "$out" "${urls[@]}" ;;
     ngtcp2) exec "$BIN/ngtcp2-client" -q --download="$out" --exit-on-all-streams-close 127.0.0.1 "$port" "${urls[@]}" ;;
     quiche) exec "$BIN/quiche-client" --no-verify --wire-version 00000001 --http-version HTTP/0.9 --dump-responses "$out" "${urls[@]}" ;;
     quiche-h3) exec "$BIN/quiche-client" --no-verify --wire-version 00000001 --http-version HTTP/3 --dump-responses "$out" "${urls[@]}" ;;
@@ -703,7 +703,10 @@ rebindport_case() { # <impl> <sport> <pport>
   _HARNESS_PIDS+=("$px")
   wait_listen "$px" "$pport" || { stop "$sp" "$px"; rebindport_failed proxy_not_ready "rebindport (no proxy bind)"; return; }
   client_start=$((SECONDS - started))
-  to "$CLIENT_TIMEOUT" ref_client "$impl" "$pport" "$d/out" /big.bin >"$d/cli.log" 2>&1; rc=$?
+  # A client that has sent its request and acknowledged all it received is silent.
+  # If everything the server has in flight then goes to the old port, only a packet
+  # of the client can show the new one, so let it send a PING after 1 s.
+  CLIENT_KEEPALIVE=1s to "$CLIENT_TIMEOUT" ref_client "$impl" "$pport" "$d/out" /big.bin >"$d/cli.log" 2>&1; rc=$?
   client_end=$((SECONDS - started))
   stop "$sp" "$px"
   if [ $rc -eq 124 ]; then
