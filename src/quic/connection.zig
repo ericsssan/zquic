@@ -6320,6 +6320,11 @@ pub fn Connection(comptime max_streams: usize) type {
                 st.pending_reset = null;
                 self.closeIfDone(st);
             }
+            // Only CONNECTION_CLOSE is sent now (RFC 9000 §10.2), and no PTO may be armed.
+            if (self.isClosed()) {
+                self.pending_reset_count = 0;
+                return;
+            }
             var refused: ?anyerror = null;
             for (&self.resets) |*slot| {
                 const rs = if (slot.*) |*rs| rs else continue;

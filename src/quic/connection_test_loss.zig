@@ -2106,6 +2106,29 @@ test "stream reset: a RESET_STREAM held back by the address limit is sent when t
     try testing.expect(std.mem.endsWith(u8, sentKinds(r, &kinds), "R"));
 }
 
+test "stream reset: a reset after the connection was closed sends nothing and sets no timer" {
+    for ([_]bool{ false, true }) |by_peer| for ([_]bool{ false, true }) |full| {
+        errdefer std.debug.print("closed by the peer {}, full send queue {}\n", .{ by_peer, full });
+        const r = try quietServer(testing.io);
+        defer r.destroy();
+        const c = &r.conn;
+        try c.streamSend(3, "abc", false);
+        if (by_peer)
+            try r.deliverAny(0, &.{.{ .connection_close = .{ .error_code = 0, .frame_type = 0, .reason = "", .is_app = false } }}, testing.io)
+        else
+            try c.close(0, false, "");
+        try testing.expect(c.isClosed());
+        if (full) fillSendQueue(c);
+        const queued = c.sq_tail;
+        c.resetStream(3, 7) catch {};
+        try testing.expectEqual(queued, c.sq_tail);
+        try testing.expectEqual(@as(?i64, null), c.pto_deadline_ns);
+        r.now = c.nextTimeout().?;
+        c.tick(r.now);
+        if (c.nextTimeout()) |due| try testing.expect(due > r.now);
+    };
+}
+
 test "stream reset: with no room for another reset the stream waits for an ACK" {
     const r = try quietServer(testing.io);
     defer r.destroy();
