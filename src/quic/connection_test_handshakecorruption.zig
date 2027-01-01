@@ -86,25 +86,14 @@ test "sent table: different epochs use different indices — no cross-epoch evic
     try testing.expect(table.get(5, 1) != null);
 }
 
-test "sent table: same-epoch never collides for pn < region size" {
-    const MAX_SENT = loss_recovery_mod.MAX_SENT;
-    for (0..3) |epoch| {
-        var seen = @as([MAX_SENT]bool, @splat(false));
-        for (0..loss_recovery_mod.SentPacketTable.EPOCH_SIZES[epoch]) |pn| {
-            const idx = loss_recovery_mod.SentPacketTable.slotIndex(@intCast(pn), @intCast(epoch));
-            if (seen[idx]) return error.TestUnexpectedResult;
-            seen[idx] = true;
-        }
-    }
-}
-
-test "sent table: no cross-epoch collision for pn < region size" {
-    for (0..loss_recovery_mod.SentPacketTable.EPOCH_SIZES[0]) |pn| {
-        const idx0 = loss_recovery_mod.SentPacketTable.slotIndex(@intCast(pn), 0);
-        const idx1 = loss_recovery_mod.SentPacketTable.slotIndex(@intCast(pn), 1);
-        const idx2 = loss_recovery_mod.SentPacketTable.slotIndex(@intCast(pn), 2);
-        if (idx0 == idx1 or idx0 == idx2 or idx1 == idx2) return error.TestUnexpectedResult;
-    }
+test "sent table: full regions of all epochs share no slot" {
+    const Table = loss_recovery_mod.SentPacketTable;
+    var table = Table.init();
+    for (0..3) |epoch| for (0..Table.EPOCH_SIZES[epoch]) |pn| {
+        const evicted = table.add(.{ .pn = pn, .sent_ns = 0, .size = 1, .epoch = @intCast(epoch), .ack_eliciting = true, .in_flight = true, .valid = true }, .{});
+        try testing.expect(evicted == null);
+    };
+    for (0..3) |epoch| for (0..Table.EPOCH_SIZES[epoch]) |pn| try testing.expect(table.get(pn, @intCast(epoch)) != null);
 }
 
 test "sent table: Initial and Handshake coexist, ACK one without affecting other" {

@@ -11,7 +11,7 @@ pub fn build(b: *std.Build) void {
     const qlog_metrics = b.option(bool, "qlog_metrics", "Enable opt-in congestion metrics logging in the interop client") orelse false;
 
     const send_queue_depth = b.option(usize, "send_queue_depth", "Send queue ring buffer depth (power of 2, default 256)") orelse 256;
-    const max_sent = b.option(usize, "max_sent", "Sent packet tracking depth (power of 2, default 2048)") orelse 2048;
+    const max_sent = b.option(usize, "max_sent", "Sent packet tracking depth (power of 2, default 2048); limits the 1-RTT packets in flight") orelse 2048;
     const send_buf_size = b.option(usize, "send_buf_size", "Per-stream send buffer size in bytes (power of 2, default 65536). Set to 2x BDP for high-throughput links.") orelse 65536;
 
     const build_options = b.addOptions();

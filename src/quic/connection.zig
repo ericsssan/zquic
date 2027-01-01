@@ -1781,7 +1781,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 self.sent_handshake_packet = true;
                 self.loss.resetPtoCount();
             }
-            if (meta.ack_eliciting) self.recoverEvicted(meta.pn, meta.epoch);
+            if (meta.ack_eliciting) self.recoverEvicted(meta.epoch);
             self.loss.onPacketSent(meta.pn, meta.epoch, meta.size, meta.ack_eliciting, now_ns, meta.queued_ns, meta.frame_info);
             for (meta.frame_info.frames[0..meta.frame_info.count]) |fi| {
                 if (fi == .retire_connection_id) {
@@ -1792,15 +1792,29 @@ pub fn Connection(comptime max_streams: usize) type {
             }
         }
 
-        /// The sent table reuses the slot of an older packet for `pn`. When that
-        /// packet is still unacknowledged, its ACK can no longer be matched, so its
-        /// frames are treated as lost. Nothing is queued for Initial and Handshake
-        /// packets: the PTO sends their CRYPTO data from the saved copy.
-        fn recoverEvicted(self: *Self, pn: u64, epoch: u8) void {
+        /// Slots of the sent table that 1-RTT packets use, or will once they are sent.
+        fn openPackets(self: *const Self) usize {
+            return self.loss.sent.used(2) + self.sendQueueLen();
+        }
+
+        /// Only probes are queued now.
+        fn sentTableFull(self: *const Self) bool {
+            return self.openPackets() >= loss_recovery_mod.SentPacketTable.EPOCH_SIZES[2];
+        }
+
+        /// Stream data, new or lost, leaves the last slots to the other frames.
+        fn streamDataWaits(self: *const Self) bool {
+            return self.openPackets() >= loss_recovery_mod.SentPacketTable.DATA_LIMIT;
+        }
+
+        /// The sent table is full and a probe is sent: the oldest packet makes room. An
+        /// ACK of it can no longer be matched, so its frames are treated as lost.
+        /// Nothing is queued for Initial and Handshake packets: the PTO sends their
+        /// CRYPTO data from the saved copy.
+        fn recoverEvicted(self: *Self, epoch: u8) void {
             const sent = &self.loss.sent;
-            const idx = loss_recovery_mod.SentPacketTable.slotIndex(pn, epoch);
-            if (epoch < 2 or !sent.slots[idx].valid) return;
-            const fi = sent.frame_info[idx];
+            if (epoch < 2) return;
+            const fi = sent.frame_info[sent.oldestIfFull(epoch) orelse return];
             var unused: [0]u8 = .{};
             for (fi.frames[0..fi.count]) |f| {
                 // `resets` keeps the packet number of a RESET_STREAM.
@@ -1956,7 +1970,8 @@ pub fn Connection(comptime max_streams: usize) type {
                                 // them to pending_retx with offsets already below send_acked:
                                 // drain discards all of them, then we must still probe the
                                 // actually-missing in-flight packet (RFC 9002 §6.2).
-                                if (!self.streamRetxPending()) {
+                                // So it must when the lost ranges wait for the sent table.
+                                if (!self.streamRetxPending() or self.streamDataWaits()) {
                                     if (!self.probeUnackedStreamData()) {
                                         // No in-flight stream packet to probe. Before falling to
                                         // idle PINGs, send unacknowledged data or a lone FIN again:
@@ -2232,7 +2247,10 @@ pub fn Connection(comptime max_streams: usize) type {
             // Retransmissions (processLostFrames) bypass this check so loss recovery
             // is never blocked by a temporarily-reduced cwnd after a loss event.
             // Estimate packet size as data.len + 64 bytes of header/AEAD overhead.
-            if (self.loss.bytes_in_flight + self.bytes_queued + data.len + 64 > self.congestion.cwnd) {
+            // The sent table must keep every open packet until its ACK arrives.
+            if (self.loss.bytes_in_flight + self.bytes_queued + data.len + 64 > self.congestion.cwnd or
+                self.streamDataWaits())
+            {
                 return error.CongestionWindowFull;
             }
             // Clear app-limited flag: we are actively sending.
@@ -4244,7 +4262,7 @@ pub fn Connection(comptime max_streams: usize) type {
             self.ackControl(&result);
             if (epoch == 2) self.ackResets(ranges_buf[0..range_count], ack.largest_acked);
             self.processLostFrames(result);
-            self.processAckedFrames(result);
+            self.processAckedFrames(&result);
             // Retransmissions that processLostFrames deferred (lost bytes exceeded
             // cwnd, typical right after a multiplicative decrease) must go out as
             // the ACK clock opens room, ahead of new stream data.  Draining them
@@ -4274,7 +4292,8 @@ pub fn Connection(comptime max_streams: usize) type {
         }
 
         fn noteCryptoAcked(self: *Self, result: *const loss_recovery_mod.AckResult, epoch: u8) void {
-            for (result.acked_frames[0..result.acked_frame_count]) |fi| {
+            for (result.acked_slots[0..result.acked_count]) |idx| {
+                const fi = &self.loss.sent.frame_info[idx];
                 for (fi.frames[0..fi.count]) |f| {
                     if (f != .crypto_frame) continue;
                     const saved_len: u64 = self.crypto_send_saved_len[epoch];
@@ -4343,7 +4362,8 @@ pub fn Connection(comptime max_streams: usize) type {
         /// Record ACKs of credit and resets before processing losses from the same ACK
         /// frame. An acknowledged probe supersedes the original frame.
         fn ackControl(self: *Self, result: *const loss_recovery_mod.AckResult) void {
-            for (result.acked_frames[0..result.acked_frame_count]) |*fi| {
+            for (result.acked_slots[0..result.acked_count]) |idx| {
+                const fi = &self.loss.sent.frame_info[idx];
                 for (fi.frames[0..fi.count]) |info| switch (info) {
                     .max_data => |v| self.acked_max_data = @max(self.acked_max_data, v),
                     .max_streams_bidi => |v| self.acked_max_streams_bidi = @max(self.acked_max_streams_bidi, v),
@@ -4379,8 +4399,9 @@ pub fn Connection(comptime max_streams: usize) type {
             self.pending_reset_count +|= 1;
         }
 
-        pub fn processAckedFrames(self: *Self, result: loss_recovery_mod.AckResult) void {
-            for (result.acked_frames[0..result.acked_frame_count]) |fi| {
+        pub fn processAckedFrames(self: *Self, result: *const loss_recovery_mod.AckResult) void {
+            for (result.acked_slots[0..result.acked_count]) |idx| {
+                const fi = &self.loss.sent.frame_info[idx];
                 for (fi.frames[0..fi.count]) |frame_info| {
                     switch (frame_info) {
                         .retire_connection_id => |seq| {
@@ -4445,30 +4466,6 @@ pub fn Connection(comptime max_streams: usize) type {
             self.unread_ended_streams = false;
             var it = self.streams.iter();
             while (it.next()) |st| self.closeIfDone(st);
-        }
-
-        /// Declare all in-flight packets in `epoch` as lost: invalidate their
-        /// sent-table entries, reset bytes_in_flight, and queue their stream
-        /// frames for retransmission.  Used on path migration to clean up
-        /// packets that were sent to the old address and will never be ACKed.
-        fn declareEpochLost(self: *Self, epoch: u8) void {
-            const sent = &self.loss.sent;
-            for (&sent.slots, 0..) |*slot, idx| {
-                if (!slot.valid or slot.epoch != epoch) continue;
-                if (slot.in_flight) {
-                    self.loss.bytes_in_flight -|= slot.size;
-                }
-                // Queue stream frames from this packet for retransmission.
-                const fi = sent.frame_info[idx];
-                for (fi.frames[0..fi.count]) |f| {
-                    switch (f) {
-                        .stream => |s| self.deferStreamRetx(s.stream_id, s.offset, s.len, s.fin),
-                        else => {},
-                    }
-                }
-                slot.valid = false;
-                if (epoch < 3) sent.valid_per_epoch[epoch] -|= 1;
-            }
         }
 
         pub fn processLostFrames(self: *Self, result: loss_recovery_mod.AckResult) void {
@@ -4537,8 +4534,8 @@ pub fn Connection(comptime max_streams: usize) type {
                 },
                 .max_data, .max_streams_bidi, .max_streams_uni, .max_stream_data, .reset_stream => self.retryControl(frame_info),
                 // Only a PING that was never sent: a lost one needs no repair
-                // (RFC 9000 §13.3), and the PTO sends the next. With the slot in use
-                // it is dropped.
+                // (RFC 9000 §13.3), and the PTO sends the next. With the sent
+                // table full it is dropped.
                 .ping => if (admitted) self.queuePing() catch |err| return err == error.SentTableFull,
                 .connection_close => {
                     self.queueConnectionClose() catch {};
@@ -4722,7 +4719,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 n -= streamFrameLen(id, offset, n) -| budget;
                 const with_fin = wants_fin and offset + n == rest.end;
                 if (n == 0 and !with_fin) return null; // never sent: the buffer ends here
-                if (cwnd_limited and self.bytes_queued + n + 64 > self.congestion.cwnd) return rest;
+                if (cwnd_limited and (self.bytes_queued + n + 64 > self.congestion.cwnd or self.streamDataWaits())) return rest;
                 self.enqueueStreamFrame(id, offset, buf[0..n], with_fin) catch return rest;
                 rest.offset += n;
                 if (rest.offset == rest.end) return null;
@@ -5206,26 +5203,18 @@ pub fn Connection(comptime max_streams: usize) type {
             const ak = self.app_keys orelse return error.NoAppKeys;
 
             const pn = self.hot.tx_pn[2];
-            // A control frame, unless it is a probe, waits while its packet would take
-            // the slot of an unacknowledged one in the sent table. The frames of that
-            // one would have to be sent again, and would push out the next.
-            if (fi) |info| if (ack_eliciting and info.frames[0] != .stream and !self.probing and
-                self.loss.sent.slots[loss_recovery_mod.SentPacketTable.slotIndex(pn, 2)].valid)
-                return error.SentTableFull;
+            // The sent table keeps a packet until it is acknowledged or lost. Only a
+            // probe may push one out.
+            if (ack_eliciting and !self.probing and self.sentTableFull()) return error.SentTableFull;
             self.hot.tx_pn[2] += 1;
+            errdefer self.hot.tx_pn[2] -= 1;
 
             const ct_len = plaintext_len + 16;
             // Reserve a send queue slot and encrypt directly into it,
             // eliminating a ~1452-byte memcpy per packet.
-            const slot_buf = self.reserveSendSlot(ct_len + 5 + self.peer_scid_len) catch |err| {
-                self.hot.tx_pn[2] -= 1;
-                return err;
-            };
+            const slot_buf = try self.reserveSendSlot(ct_len + 5 + self.peer_scid_len);
             const hdr_len = packet.encodeShortHeader(slot_buf, self.peer_scid[0..self.peer_scid_len], @intCast(pn), self.current_key_phase);
-            if (hdr_len + ct_len > self.maxDatagramSize()) {
-                self.hot.tx_pn[2] -= 1;
-                return error.PacketTooLarge;
-            }
+            if (hdr_len + ct_len > self.maxDatagramSize()) return error.PacketTooLarge;
             const tx_keys = if (self.config.is_server) ak.server else ak.client;
             crypto.encryptPayload(tx_keys, pn, slot_buf[0..hdr_len], self.pkt_scratch[0..plaintext_len], slot_buf[hdr_len..][0..ct_len]);
             crypto.applyHeaderProtection(tx_keys, &slot_buf[0], slot_buf[hdr_len - 4 ..][0..4], slot_buf[hdr_len..][0..16]);
@@ -5423,7 +5412,6 @@ pub fn Connection(comptime max_streams: usize) type {
         /// retransmits don't reset the clock because idle_sent_ae is already true.
         fn queueHandshakeDone(self: *Self, is_retransmit: bool) !void {
             _ = is_retransmit;
-            const pn = self.hot.tx_pn[2]; // pn of the packet about to be sent
             var pos: usize = 0;
             pos += frame.encodeFrame(self.pkt_scratch[pos..], .handshake_done);
             const advertise_alt = self.config.preferred_addr_ipv4 == null and !self.alt_local_cid_retired;
@@ -5441,7 +5429,7 @@ pub fn Connection(comptime max_streams: usize) type {
             var fi = loss_recovery_mod.SentFrameInfo{};
             fi.frames[0] = .handshake_done;
             fi.count = 1;
-            _ = try self.sendShortHeaderPacket(pos, fi, true);
+            const pn = try self.sendShortHeaderPacket(pos, fi, true);
             if (advertise_alt) self.alt_local_cid_issued = true;
             self.handshake_done_pn = pn;
             // Arm the HSDONE retransmit timer: if this HSDONE is not ACKed by the
@@ -6043,6 +6031,7 @@ pub fn Connection(comptime max_streams: usize) type {
 
             // Reset packet number and send queue.
             self.hot.tx_pn[0] = 0;
+            self.loss.sent.discardEpochInflight(0, &self.loss.bytes_in_flight);
             self.sq_head = self.sq_tail;
             self.bytes_queued = 0;
             self.sq_meta = @as([SEND_QUEUE_DEPTH]SendMeta, @splat(.{}));
@@ -6150,6 +6139,7 @@ pub fn Connection(comptime max_streams: usize) type {
             } });
             const pn = self.hot.tx_pn[2]; // 0-RTT shares the 1-RTT PN space (epoch 2)
             self.hot.tx_pn[2] += 1;
+            errdefer self.hot.tx_pn[2] -= 1;
             const ct_len = fpos + 16;
             const slot_buf = try self.reserveSendSlot(ct_len + 30);
             const hdr_len = packet.encodeLongHeader(
@@ -6163,7 +6153,6 @@ pub fn Connection(comptime max_streams: usize) type {
                 ct_len,
             );
             if (hdr_len + ct_len > self.maxDatagramSize()) {
-                self.hot.tx_pn[2] -= 1;
                 return error.PacketTooLarge;
             }
             crypto.encryptPayload(zk, pn, slot_buf[0..hdr_len], self.pkt_scratch[0..fpos], slot_buf[hdr_len..][0..ct_len]);
@@ -6522,8 +6511,9 @@ pub fn Connection(comptime max_streams: usize) type {
             }
             // A PATH_RESPONSE is ack-eliciting (RFC 9002 §2): when it is lost, the PTO
             // sends a PING, which adds to the address limit of the peer that waits.
-            // A lost PATH_CHALLENGE has its own timer.
-            _ = try self.sendShortHeaderPacket(fpos, null, path_frame == .response);
+            // A lost PATH_CHALLENGE has its own timer. With the sent table full there is
+            // a PTO already, and the PATH_RESPONSE takes no slot.
+            _ = try self.sendShortHeaderPacket(fpos, null, path_frame == .response and !self.sentTableFull());
             if (ack_len > 0) {
                 self.rx.acked = true;
                 if (path_frame == .challenge) self.path_challenge_due = false;

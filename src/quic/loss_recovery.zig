@@ -2,7 +2,7 @@
 //!
 //! Implements:
 //!   - RTT estimation (§5)
-//!   - Sent packet tracking via O(1) ring buffer (modular index on pn)
+//!   - Sent packet tracking in a ring buffer per packet number space
 //!   - Packet-threshold and time-threshold loss detection (§6.1)
 //!   - PTO calculation (§6.2)
 
@@ -22,19 +22,16 @@ pub const MAX_SENT: usize = build_options.max_sent; // Ring buffer capacity (pow
 comptime {
     if (MAX_SENT < 4 or (MAX_SENT & (MAX_SENT - 1)) != 0)
         @compileError("max_sent must be a power of 2 >= 4");
-    if (MAX_SENT / 2 > std.math.maxInt(u32))
-        @compileError("max_sent too large: EPOCH_SIZES[2] would overflow u32 valid_per_epoch counter");
+    if (MAX_SENT > std.math.maxInt(u32))
+        @compileError("max_sent too large: a slot index has to fit u32");
 }
 pub const MAX_FRAMES_PER_PACKET: usize = 4;
 // Per-ACK capacity for lost frame tracking.
 // Lost frames: detectLoss defers packets that don't fit to the next alarm round
 // (see detectLoss — skips eviction instead of silently dropping retransmit info).
 pub const MAX_LOSS_EVENTS: usize = 64;
-// Acked frames: must cover the largest epoch's sent buffer (EPOCH_SIZES[2] = MAX_SENT/2)
-// so that a single ACK covering all in-flight packets never overflows.  Overflow
-// silently drops frame info, preventing send_acked from advancing (same class of
-// bug as SACK overflow — permanent stream buffer stall).
-pub const MAX_ACKED_FRAMES: usize = MAX_SENT / 2; // must cover EPOCH_SIZES[2] = MAX_SENT/2
+// Acked packets: one ACK can cover every packet of the largest epoch.
+pub const MAX_ACKED_PACKETS: usize = SentPacketTable.EPOCH_SIZES[2];
 
 // ---------------------------------------------------------------------------
 // FrameInfo — per-frame metadata for retransmission
@@ -117,7 +114,7 @@ pub const RttEstimator = struct {
 };
 
 // ---------------------------------------------------------------------------
-// Sent Packet Table — O(1) ring buffer
+// Sent Packet Table — one ring buffer per packet number space
 // ---------------------------------------------------------------------------
 
 pub const SentPacket = struct {
@@ -171,8 +168,10 @@ pub const AckResult = struct {
     lost_frame_count: usize = 0,
     /// Epoch for each lost packet (parallel to lost_frames)
     lost_epochs: [MAX_LOSS_EVENTS]u8 = undefined,
-    acked_frames: [MAX_ACKED_FRAMES]SentFrameInfo = undefined,
-    acked_frame_count: usize = 0,
+    /// Slots of the acknowledged packets. Their frame_info stays until the next
+    /// packet is sent.
+    acked_slots: [MAX_ACKED_PACKETS]u32 = undefined,
+    acked_count: usize = 0,
     /// Delivery rate sample for BBR (computed by LossRecovery.onAckReceived).
     delivery_rate_sample: DeliveryRateSample = .{},
     // Internal: delivery snapshot from the highest-pn acked packet.
@@ -193,7 +192,7 @@ const DeliverySnapshot = struct {
 /// Returned by remove() — carries both the packet metadata and its frame info.
 pub const RemovedPacket = struct {
     pkt: SentPacket,
-    fi: SentFrameInfo,
+    fi: *const SentFrameInfo,
 };
 
 pub const SentPacketTable = struct {
@@ -203,6 +202,12 @@ pub const SentPacketTable = struct {
     /// Enables early exit in detectLoss() and lastAckElicitingNs() once all
     /// valid entries for an epoch have been visited.
     valid_per_epoch: [3]u32,
+    /// Packets are kept in the order of their numbers, nearly always the order they
+    /// were sent in. The n-th packet of an epoch uses slot n modulo the size of its
+    /// region; those from `first` up to `next` are in the table, and `first` is open.
+    /// A packet that only carries an ACK is not tracked and takes no slot.
+    first: [3]u64 = @splat(0),
+    next: [3]u64 = @splat(0),
 
     pub fn init() SentPacketTable {
         var t: SentPacketTable = undefined;
@@ -211,37 +216,99 @@ pub const SentPacketTable = struct {
         }
         for (&t.frame_info) |*fi| fi.* = .{};
         t.valid_per_epoch = .{ 0, 0, 0 };
+        t.first = @splat(0);
+        t.next = @splat(0);
         return t;
     }
 
-    /// Compute the table index for a (pn, epoch) pair.
-    /// Partitions the table into 3 regions (one per epoch) to prevent
-    /// cross-epoch collisions: Handshake pkn N and 1-RTT pkn N must never
-    /// share an index, otherwise one evicts the other and loss recovery breaks.
-    /// Epoch 0/1 each get MAX_SENT/4 slots; epoch 2 gets MAX_SENT/2 slots (1-RTT bulk).
-    pub const EPOCH_REGION_SIZE: usize = MAX_SENT / 4; // slots per Initial/Handshake epoch
+    /// One region per epoch: packet number spaces must not share slots.
+    /// A handshake needs few packets, so most slots are for 1-RTT.
+    pub const EPOCH_REGION_SIZE: usize = @max(1, MAX_SENT / 16); // slots per Initial/Handshake epoch
     pub const EPOCH_OFFSETS = [3]usize{ 0, EPOCH_REGION_SIZE, EPOCH_REGION_SIZE * 2 };
-    pub const EPOCH_SIZES = [3]usize{ EPOCH_REGION_SIZE, EPOCH_REGION_SIZE, EPOCH_REGION_SIZE * 2 };
+    pub const EPOCH_SIZES = [3]usize{ EPOCH_REGION_SIZE, EPOCH_REGION_SIZE, MAX_SENT - EPOCH_REGION_SIZE * 2 };
+    /// Stream data waits once the 1-RTT packets from the oldest open one on are this
+    /// many. The rest is for control frames.
+    pub const DATA_LIMIT: usize = EPOCH_SIZES[2] - @max(1, EPOCH_SIZES[2] / 8);
 
-    pub fn slotIndex(pn: u64, epoch: u8) usize {
-        const e: usize = @min(epoch, 2);
-        return EPOCH_OFFSETS[e] + (pn % EPOCH_SIZES[e]);
+    /// Slot of the n-th packet of `epoch`.
+    fn slotOf(n: u64, epoch: u8) usize {
+        return EPOCH_OFFSETS[epoch] + @as(usize, @intCast(n % EPOCH_SIZES[epoch]));
     }
 
-    /// O(1) add. Modular index from (pn, epoch). Evicts any previous occupant.
-    /// Returns the evicted packet (if any) so the caller can adjust bytes_in_flight.
-    pub fn add(self: *SentPacketTable, pkt: SentPacket, fi: SentFrameInfo) ?SentPacket {
-        const idx = slotIndex(pkt.pn, pkt.epoch);
-        const evicted: ?SentPacket = if (self.slots[idx].valid) self.slots[idx] else null;
-        // Decrement evicted slot's epoch count before overwriting.
-        if (evicted) |ev| {
-            if (ev.epoch < 3) self.valid_per_epoch[ev.epoch] -|= 1;
+    /// Number of slots from the oldest open packet to the newest one.
+    pub fn used(self: *const SentPacketTable, epoch: u8) usize {
+        return @intCast(self.next[epoch] - self.first[epoch]);
+    }
+
+    /// The slot whose packet makes room for the next one, if that one is still open.
+    pub fn oldestIfFull(self: *const SentPacketTable, epoch: u8) ?usize {
+        return if (self.used(epoch) < EPOCH_SIZES[epoch]) null else slotOf(self.first[epoch], epoch);
+    }
+
+    /// Position of the first packet numbered `pn` or higher, or `next`.
+    fn lowerBound(self: *const SentPacketTable, pn: u64, epoch: u8) u64 {
+        var low = self.first[epoch];
+        var high = self.next[epoch];
+        if (low == high) return high;
+        // Each position has a higher number than the one before, which bounds it on
+        // both sides. Without untracked packets the two meet.
+        const first_pn = self.slots[slotOf(low, epoch)].pn;
+        const last_pn = self.slots[slotOf(high - 1, epoch)].pn;
+        if (pn <= first_pn) return low;
+        if (pn > last_pn) return high;
+        high = @min(high - 1, low + (pn - first_pn));
+        low = @max(low, self.next[epoch] - 1 -| (last_pn - pn));
+        while (low < high) {
+            const mid = low + (high - low) / 2;
+            if (self.slots[slotOf(mid, epoch)].pn < pn) low = mid + 1 else high = mid;
         }
+        return low;
+    }
+
+    /// Slot of an open packet.
+    pub fn find(self: *const SentPacketTable, pn: u64, epoch: u8) ?usize {
+        const n = self.lowerBound(pn, epoch);
+        if (n == self.next[epoch]) return null;
+        const idx = slotOf(n, epoch);
+        return if (self.slots[idx].valid and self.slots[idx].pn == pn) idx else null;
+    }
+
+    fn close(self: *SentPacketTable, idx: usize, epoch: u8) void {
+        self.slots[idx].valid = false;
+        self.valid_per_epoch[epoch] -= 1;
+    }
+
+    /// Let go of the closed packets before the oldest open one.
+    fn trim(self: *SentPacketTable, epoch: u8) void {
+        while (self.first[epoch] < self.next[epoch] and !self.slots[slotOf(self.first[epoch], epoch)].valid)
+            self.first[epoch] += 1;
+    }
+
+    /// Add a packet. With a full table the oldest one makes room: it is returned, so
+    /// that the caller can adjust bytes_in_flight.
+    pub fn add(self: *SentPacketTable, pkt: SentPacket, fi: SentFrameInfo) ?SentPacket {
+        const e = pkt.epoch;
+        var evicted: ?SentPacket = null;
+        if (self.oldestIfFull(e)) |idx| {
+            evicted = self.slots[idx];
+            self.close(idx, e);
+            self.trim(e);
+        }
+        // A packet that stayed queued while the peer moved between addresses can leave
+        // after one with a higher number. Those move up.
+        var n = self.next[e];
+        while (n > self.first[e]) : (n -= 1) {
+            const before = slotOf(n - 1, e);
+            if (self.slots[before].pn < pkt.pn) break;
+            self.slots[slotOf(n, e)] = self.slots[before];
+            self.frame_info[slotOf(n, e)] = self.frame_info[before];
+        }
+        const idx = slotOf(n, e);
         self.slots[idx] = pkt;
         self.slots[idx].valid = true;
         self.frame_info[idx] = fi;
-        // Increment count for the new packet's epoch.
-        if (pkt.epoch < 3) self.valid_per_epoch[pkt.epoch] += 1;
+        self.next[e] += 1;
+        self.valid_per_epoch[e] += 1;
         return evicted;
     }
 
@@ -260,69 +327,62 @@ pub const SentPacketTable = struct {
     /// longer be acknowledged by the peer, so keeping them inflates bif and blocks
     /// new stream sends once the congestion window fills with phantom in-flight bytes.
     pub fn discardEpochInflight(self: *SentPacketTable, epoch: u8, bif: *u64) void {
-        for (&self.slots) |*slot| {
-            if (!slot.valid or slot.epoch != epoch) continue;
-            if (slot.in_flight) {
-                bif.* = if (bif.* >= slot.size) bif.* - slot.size else 0;
-            }
+        for (self.first[epoch]..self.next[epoch]) |n| {
+            const slot = &self.slots[slotOf(n, epoch)];
+            if (!slot.valid) continue;
+            if (slot.in_flight) bif.* -|= slot.size;
             slot.valid = false;
             slot.in_flight = false;
-            if (epoch < 3) self.valid_per_epoch[epoch] -|= 1;
         }
+        self.valid_per_epoch[epoch] = 0;
+        self.first[epoch] = self.next[epoch];
     }
 
-    /// O(1) lookup. Returns null if slot is empty or belongs to a different pn/epoch.
+    /// Returns null if the packet is not open: never tracked, acknowledged or lost.
     pub fn get(self: *const SentPacketTable, pn: u64, epoch: u8) ?SentPacket {
-        const idx = slotIndex(pn, epoch);
-        const slot = self.slots[idx];
-        if (slot.valid and slot.pn == pn and slot.epoch == epoch) return slot;
-        return null;
+        return self.slots[self.find(pn, epoch) orelse return null];
     }
 
-    /// O(1) remove. Returns the removed packet and its frame info, or null if not found.
+    /// Returns the removed packet and its frame info, or null if it is not open.
     pub fn remove(self: *SentPacketTable, pn: u64, epoch: u8) ?RemovedPacket {
-        const idx = slotIndex(pn, epoch);
-        const slot = self.slots[idx];
-        if (slot.valid and slot.pn == pn and slot.epoch == epoch) {
-            self.slots[idx].valid = false;
-            if (epoch < 3) self.valid_per_epoch[epoch] -|= 1;
-            return .{ .pkt = slot, .fi = self.frame_info[idx] };
-        }
-        return null;
+        const idx = self.find(pn, epoch) orelse return null;
+        self.close(idx, epoch);
+        self.trim(epoch);
+        return .{ .pkt = self.slots[idx], .fi = &self.frame_info[idx] };
     }
 
-    /// ACK all packets in [low, high] inclusive for the given epoch.  O(range_size).
+    /// ACK all open packets in [low, high] inclusive for the given epoch. The peer can
+    /// repeat every number since the start; only those in the table cost time.
     pub fn ackRange(self: *SentPacketTable, low: u64, high: u64, epoch: u8, result: *AckResult, bif: *u64) void {
         if (low > high) return;
-        var pn = low;
-        while (pn <= high) : (pn += 1) {
-            if (self.remove(pn, epoch)) |entry| {
-                result.newly_acked += 1;
-                result.bytes_acked += entry.pkt.size;
-                if (entry.pkt.in_flight) {
-                    bif.* = if (bif.* >= entry.pkt.size) bif.* - entry.pkt.size else 0;
-                }
-                if (result.acked_frame_count < MAX_ACKED_FRAMES) {
-                    result.acked_frames[result.acked_frame_count] = entry.fi;
-                    result.acked_frame_count += 1;
-                }
-                // Track the highest-pn acked packet's delivery metadata for rate computation.
-                if (entry.pkt.pn >= result.delivery_snap.pn) {
-                    result.delivery_snap = .{
-                        .pn = entry.pkt.pn,
-                        .delivered = entry.pkt.delivered,
-                        .delivered_ns = entry.pkt.delivered_ns,
-                        .first_sent_ns = entry.pkt.first_sent_ns,
-                        .sent_ns = entry.pkt.sent_ns, // wire time
-                        .is_app_limited = entry.pkt.is_app_limited,
-                    };
-                }
+        var n = self.lowerBound(low, epoch);
+        while (n < self.next[epoch]) : (n += 1) {
+            const idx = slotOf(n, epoch);
+            const pkt = &self.slots[idx];
+            if (pkt.pn > high) break;
+            if (!pkt.valid) continue;
+            self.close(idx, epoch);
+            result.newly_acked += 1;
+            result.bytes_acked += pkt.size;
+            if (pkt.in_flight) bif.* -|= pkt.size;
+            result.acked_slots[result.acked_count] = @intCast(idx);
+            result.acked_count += 1;
+            // Track the highest-pn acked packet's delivery metadata for rate computation.
+            if (pkt.pn >= result.delivery_snap.pn) {
+                result.delivery_snap = .{
+                    .pn = pkt.pn,
+                    .delivered = pkt.delivered,
+                    .delivered_ns = pkt.delivered_ns,
+                    .first_sent_ns = pkt.first_sent_ns,
+                    .sent_ns = pkt.sent_ns, // wire time
+                    .is_app_limited = pkt.is_app_limited,
+                };
             }
         }
+        self.trim(epoch);
     }
 
-    /// Scan all slots for packets in the given epoch that are now considered lost.
-    /// Uses valid_per_epoch to exit early once all valid slots for this epoch are visited.
+    /// Find the packets of the given epoch that are now considered lost.
     pub fn detectLoss(
         self: *SentPacketTable,
         largest_acked: u64,
@@ -332,17 +392,14 @@ pub const SentPacketTable = struct {
         result: *AckResult,
         bif: *u64,
     ) void {
-        // Snapshot the count before the loop; we decrement valid_per_epoch as packets
-        // are declared lost, but to_find must not change so the early-exit stays correct.
-        const to_find: u32 = if (epoch < 3) self.valid_per_epoch[epoch] else 0;
-        var found: u32 = 0;
-        for (&self.slots, 0..) |*slot, idx| {
-            if (found >= to_find) break; // early exit: all valid slots for this epoch visited
-            if (!slot.valid or slot.epoch != epoch) continue; // per packet number space
-            found += 1;
-            // RFC 9002 §6.1: only a packet sent before an acknowledged one can be
-            // lost. A later one is still on its way, however old it is.
-            if (slot.pn > largest_acked) continue;
+        // RFC 9002 §6.1: only a packet sent before an acknowledged one can be
+        // lost. A later one is still on its way, however old it is.
+        const end = self.next[epoch];
+        for (self.first[epoch]..end) |n| {
+            const idx = slotOf(n, epoch);
+            const slot = &self.slots[idx];
+            if (slot.pn > largest_acked) break;
+            if (!slot.valid) continue;
 
             // Packet threshold: pn + K_PACKET_THRESHOLD <= largest_acked
             const pkt_threshold_lost = slot.pn + K_PACKET_THRESHOLD <= largest_acked;
@@ -358,9 +415,8 @@ pub const SentPacketTable = struct {
                 // If the retransmit buffer is full, leave this packet in the sent
                 // table so the next PTO or time-loss alarm re-detects and retransmits
                 // it. Evicting without retransmitting would permanently lose the data.
-                if (result.lost_frame_count >= MAX_LOSS_EVENTS) continue;
-                slot.valid = false;
-                if (epoch < 3) self.valid_per_epoch[epoch] -|= 1;
+                if (result.lost_frame_count >= MAX_LOSS_EVENTS) break;
+                self.close(idx, epoch);
                 result.newly_lost += 1;
                 result.bytes_lost += slot.size;
                 if (slot.in_flight) {
@@ -380,6 +436,7 @@ pub const SentPacketTable = struct {
                 }
             }
         }
+        self.trim(epoch);
     }
 
     /// Return the earliest alarm time at which time-threshold loss detection could
@@ -391,20 +448,15 @@ pub const SentPacketTable = struct {
         time_threshold_ns: u64,
         epoch: u8,
     ) ?i64 {
-        const to_find: u32 = if (epoch < 3) self.valid_per_epoch[epoch] else 0;
-        if (to_find == 0) return null;
-        var found: u32 = 0;
         var earliest: ?i64 = null;
         const tns_capped: i64 = @intCast(@min(time_threshold_ns, @as(u64, std.math.maxInt(i64))));
-        for (self.slots) |slot| {
-            if (found >= to_find) break;
-            if (!slot.valid or slot.epoch != epoch) continue;
-            found += 1;
+        for (self.first[epoch]..self.next[epoch]) |n| {
+            const slot = &self.slots[slotOf(n, epoch)];
             // Only packets behind largest_acked are candidates for time-threshold loss.
-            if (slot.pn < largest_acked) {
-                const alarm = slot.sent_ns +| tns_capped;
-                if (earliest == null or alarm < earliest.?) earliest = alarm;
-            }
+            if (slot.pn >= largest_acked) break;
+            if (!slot.valid) continue;
+            const alarm = slot.sent_ns +| tns_capped;
+            if (earliest == null or alarm < earliest.?) earliest = alarm;
         }
         return earliest;
     }
@@ -508,9 +560,7 @@ pub const LossRecovery = struct {
         // their slot would evict in-flight ack-eliciting packets from the ring buffer,
         // silently zeroing bytes_in_flight and disarming PTO (loss recovery bug).
         if (ack_eliciting) {
-            // add() evicts any existing occupant at pn % MAX_SENT.
-            // If the evicted packet was still in flight, subtract its size from
-            // bytes_in_flight to avoid double-counting.
+            // A packet that makes room no longer counts as in flight.
             if (self.sent.add(.{
                 .pn = pn,
                 .sent_ns = now_ns,
@@ -867,6 +917,7 @@ test "sent_table: onPacketSent increments bytes_in_flight; ackRange decrements i
     try testing.expectEqual(@as(u64, 0), lr.bytes_in_flight);
     try testing.expectEqual(@as(u32, 1), result.newly_acked);
     try testing.expectEqual(@as(u64, 1200), result.bytes_acked);
+    try testing.expectEqual(@as(usize, 0), lr.sent.used(0));
 }
 
 test "loss_detection: packet threshold — pn 1-7 declared lost when largest_acked=10" {
@@ -1148,7 +1199,7 @@ test "frame_info: detectLoss populates lost_frames in AckResult" {
     }
 }
 
-test "frame_info: acked packets appear in acked_frames not lost_frames" {
+test "frame_info: acked packets appear in acked_slots not lost_frames" {
     const testing = std.testing;
     var lr = LossRecovery.init();
 
@@ -1161,9 +1212,9 @@ test "frame_info: acked packets appear in acked_frames not lost_frames" {
     const result = lr.onAckReceived(1, 0, &ranges, 0, 0, 25_000_000);
 
     try testing.expectEqual(@as(u32, 1), result.newly_acked);
-    try testing.expectEqual(@as(usize, 1), result.acked_frame_count);
+    try testing.expectEqual(@as(usize, 1), result.acked_count);
     try testing.expectEqual(@as(usize, 0), result.lost_frame_count);
-    switch (result.acked_frames[0].frames[0]) {
+    switch (lr.sent.frame_info[result.acked_slots[0]].frames[0]) {
         .ping => {},
         else => try testing.expect(false),
     }
@@ -1198,9 +1249,9 @@ test "sent_table: power-of-two slot collision evicts correctly" {
     lr.onPacketSent(0, 0, 1200, true, 1_000, 1_000, .{});
     try testing.expect(lr.sent.get(0, 0) != null);
 
-    lr.onPacketSent(MAX_SENT, 0, 1200, true, 2_000, 2_000, .{}); // maps to slot 0, evicts pn=0
+    for (1..SentPacketTable.EPOCH_SIZES[0] + 1) |pn| lr.onPacketSent(pn, 0, 1200, true, 2_000, 2_000, .{}); // the last one evicts pn=0
     try testing.expectEqual(@as(?SentPacket, null), lr.sent.get(0, 0)); // pn=0 gone
-    try testing.expect(lr.sent.get(MAX_SENT, 0) != null); // pn=256 present
+    try testing.expect(lr.sent.get(SentPacketTable.EPOCH_SIZES[0], 0) != null);
 }
 
 test "sent_table: different epochs use different slots (no cross-epoch eviction)" {
@@ -1210,6 +1261,25 @@ test "sent_table: different epochs use different slots (no cross-epoch eviction)
     _ = table.add(.{ .pn = 5, .sent_ns = 0, .size = 100, .epoch = 2, .ack_eliciting = true, .in_flight = true, .valid = true }, .{});
     try testing.expect(table.get(5, 0) != null); // NOT evicted
     try testing.expect(table.get(5, 2) != null); // also present
+}
+
+test "sent_table: a packet that is sent late is found by its number" {
+    const testing = std.testing;
+    var lr = LossRecovery.init();
+    var fi: SentFrameInfo = .{ .count = 1 };
+    for ([_]u64{ 1, 2, 5, 6, 9, 4, 3 }) |pn| {
+        fi.frames[0] = .{ .max_data = @intCast(pn) };
+        lr.onPacketSent(pn, 2, 100, true, 0, 0, fi);
+    }
+    for ([_]u64{ 1, 2, 3, 4, 5, 6, 9 }) |pn| {
+        try testing.expectEqual(pn, lr.sent.get(pn, 2).?.pn);
+        try testing.expectEqual(@as(u62, @intCast(pn)), lr.sent.frame_info[lr.sent.find(pn, 2).?].frames[0].max_data);
+    }
+    for ([_]u64{ 0, 7, 8, 10 }) |pn| try testing.expect(lr.sent.get(pn, 2) == null);
+    const result = lr.onAckReceived(5, 0, &.{.{ .low = 3, .high = 5 }}, 2, 0, 0);
+    try testing.expectEqual(@as(u32, 3), result.newly_acked);
+    try testing.expectEqual(@as(u32, 2), result.newly_lost);
+    try testing.expectEqual(@as(u64, 200), lr.bytes_in_flight);
 }
 
 test "frame_info: ring buffer eviction preserves new packet frame info" {
@@ -1284,13 +1354,15 @@ test "valid_per_epoch: same-epoch eviction decrements and increments correctly" 
     _ = table.add(.{ .pn = 0, .sent_ns = 0, .size = 100, .epoch = 0, .ack_eliciting = true, .in_flight = true, .valid = true }, .{});
     try testing.expectEqual(@as(u16, 1), table.valid_per_epoch[0]);
 
-    // Add pn=256 in epoch 0 (same slot, same epoch → evicts)
-    _ = table.add(.{ .pn = MAX_SENT, .sent_ns = 0, .size = 100, .epoch = 0, .ack_eliciting = true, .in_flight = true, .valid = true }, .{});
-    try testing.expectEqual(@as(u16, 1), table.valid_per_epoch[0]); // evicted + added = 1
+    // Fill the region; one packet more evicts the first.
+    const size = SentPacketTable.EPOCH_SIZES[0];
+    for (1..size + 1) |pn| _ = table.add(.{ .pn = pn, .sent_ns = 0, .size = 100, .epoch = 0, .ack_eliciting = true, .in_flight = true, .valid = true }, .{});
+    try testing.expectEqual(@as(u32, size), table.valid_per_epoch[0]);
+    try testing.expect(table.get(0, 0) == null and table.get(1, 0) != null);
 
     // Cross-epoch: pn=0 epoch 1 uses different slot, no eviction
     _ = table.add(.{ .pn = 0, .sent_ns = 0, .size = 100, .epoch = 1, .ack_eliciting = true, .in_flight = true, .valid = true }, .{});
-    try testing.expectEqual(@as(u16, 1), table.valid_per_epoch[0]); // unchanged
+    try testing.expectEqual(@as(u32, size), table.valid_per_epoch[0]); // unchanged
     try testing.expectEqual(@as(u16, 1), table.valid_per_epoch[1]); // new
 }
 

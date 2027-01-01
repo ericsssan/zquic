@@ -10,6 +10,7 @@ const frame = @import("frame.zig");
 const packet = @import("packet.zig");
 const cid_mod = @import("connection_id.zig");
 const NetSim = @import("netsim.zig").NetSim;
+const SentTable = @import("loss_recovery.zig").SentPacketTable;
 const Conn = conn_mod.Connection(16);
 const SocketAddr = conn_mod.SocketAddr;
 
@@ -248,6 +249,21 @@ fn ackPacket(c: *Conn, pn: u64) !void {
     }, 2);
 }
 
+fn ackSpan(c: *Conn, low: u64, high: u64) !void {
+    var ranges: [32]frame.AckRange = @splat(.{ .gap = 0, .ack_range = 0 });
+    ranges[0].ack_range = @intCast(high - low);
+    try c.processAck(.{
+        .largest_acked = @intCast(high),
+        .ack_delay = 0,
+        .ranges = ranges,
+        .range_count = 1,
+        .ect0 = 0,
+        .ect1 = 0,
+        .ecn_ce = 0,
+        .has_ecn = false,
+    }, 2);
+}
+
 /// Send `frames` frames of 90 bytes and lose every second one, then acknowledge
 /// all that is sent afterwards until the whole stream is acknowledged.
 fn loseEverySecond(frames: usize, cwnd: u64) !void {
@@ -413,17 +429,118 @@ test "loss: a probe with a frame whose start was acknowledged sends the rest" {
     try expectRest(r);
 }
 
-test "loss: data is sent again when the sent table reuses its slot" {
+test "sent table: packets with only an ACK do not push out open ones" {
     const r = try Receiver.create(testing.io);
     defer r.destroy();
     const c = &r.conn;
-    try c.streamSend(0, "data", false);
     var out: [1500]u8 = undefined;
+    const first = c.hot.tx_pn[2];
+    for (0..3) |_| {
+        try c.streamSend(0, "data", false);
+        try testing.expect(c.send(&out, 1_000_000_000) > 0);
+        c.hot.tx_pn[2] += SentTable.EPOCH_SIZES[2] - 1; // the numbers of 1,791 ACKs
+    }
+    try testing.expectEqual(@as(u8, 0), c.stream_pending_retx_count);
+    for (0..3) |i| {
+        const pn = first + i * SentTable.EPOCH_SIZES[2];
+        try testing.expect(c.loss.sent.get(pn, 2) != null and c.loss.sent.get(pn + 1, 2) == null);
+    }
+    // One ACK range that also covers the numbers in between.
+    try ackSpan(c, first + 1, c.hot.tx_pn[2] - 1);
+    try testing.expectEqual(@as(u8, 1), c.stream_pending_retx_count + @as(u8, @intCast(c.sendQueueLen())));
+    try testing.expect(c.loss.sent.get(first, 2) == null);
+}
+
+test "sent table: a packet that leaves after a newer one is still known" {
+    const r = try quietServer(testing.io);
+    defer r.destroy();
+    const c = &r.conn;
+    var out: [1500]u8 = undefined;
+    const first = c.hot.tx_pn[2];
+    for (0..2) |_| try c.queuePing();
+    // The peer has moved: the first packet has to be counted against the limit of the
+    // new address, which has no room, and the second goes to another address.
+    c.path_validated = false;
+    c.bytes_unvalidated_recv = 10;
+    c.bytes_unvalidated_sent = 30;
+    const mask = conn_mod.SEND_QUEUE_DEPTH - 1;
+    c.sq_meta[c.sq_head & mask].uncounted = true;
+    c.sq_meta[(c.sq_head +% 1) & mask].dest = .{ .v4 = .{ .addr = .{ 10, 9, 9, 9 }, .port = 1 } };
+    try testing.expect(c.send(&out, r.now) > 0);
+    try testing.expect(c.loss.sent.get(first, 2) == null and c.loss.sent.get(first + 1, 2) != null);
+    // It moves again, and the first packet may go as it is.
+    c.path_validated = true;
+    c.sq_meta[c.sq_head & mask].uncounted = false;
+    try testing.expect(c.send(&out, r.now) > 0);
+    for ([_]u64{ first, first + 1 }) |pn| try testing.expect(c.loss.sent.get(pn, 2) != null);
+    try ackSpan(c, first, first + 1);
+    try testing.expectEqual(@as(u64, 0), c.loss.bytes_in_flight);
+}
+
+test "sent table: new data waits at the limit, and every open packet is still known" {
+    const r = try Receiver.create(testing.io);
+    defer r.destroy();
+    const c = &r.conn;
+    c.congestion.cwnd = 1 << 30;
+    c.peer_max_streams_uni = 100;
+    var out: [1500]u8 = undefined;
+    const first = c.hot.tx_pn[2];
+    var written: u64 = 0;
+    while (c.streamSend(0, "0123456789", false)) |_| : (written += 1) {
+        c.congestion.pacing.tokens = 1 << 30;
+        // The last ten are only queued: they count as well.
+        if (written < SentTable.DATA_LIMIT - 10) try testing.expect(c.send(&out, 1_000_000_000) > 0);
+    } else |err| try testing.expectEqual(error.CongestionWindowFull, err);
+    try testing.expectEqual(@as(u64, SentTable.DATA_LIMIT), written);
+    while (c.send(&out, 1_000_000_000) > 0) {}
+    for (first..first + written) |pn| try testing.expect(c.loss.sent.get(pn, 2) != null);
+    // A control frame still goes, and the ACK of the first packet lets data go on.
+    try c.queuePing();
+    c.congestion.pacing.tokens = 1 << 30;
     try testing.expect(c.send(&out, 1_000_000_000) > 0);
-    c.hot.tx_pn[2] += @import("loss_recovery.zig").SentPacketTable.EPOCH_SIZES[2] - 1;
-    try c.streamSend(4, "more", false);
-    try testing.expect(c.send(&out, 1_000_000_000) > 0);
-    try testing.expectEqual(@as(u8, 1), c.stream_pending_retx_count);
+    try testing.expectError(error.CongestionWindowFull, c.streamSend(0, "0123456789", false));
+    try ackPacket(c, first);
+    try ackPacket(c, first + 1);
+    try c.streamSend(0, "0123456789", false);
+}
+
+test "sent table: with every slot in use a PTO still probes, and an ACK recovers all data" {
+    const r = try quietServer(testing.io);
+    defer r.destroy();
+    const c = &r.conn;
+    c.idle_timeout_i64 = 0;
+    c.congestion.cwnd = 1 << 30;
+    var out: [1500]u8 = undefined;
+    while (c.streamSend(0, "0123456789", false)) |_| {
+        c.congestion.pacing.tokens = 1 << 30;
+        _ = c.send(&out, r.now);
+    } else |_| {}
+    const size = c.streams.get(0).?.send_offset;
+    // The peer is silent: two packets for each PTO, also once the table is full.
+    for (0..1000) |_| {
+        r.now = c.nextTimeout().?;
+        c.tick(r.now);
+        c.congestion.pacing.tokens = 1 << 30;
+        var sent: usize = 0;
+        while (c.send(&out, r.now) > 0) sent += 1;
+        try testing.expect(sent >= 1 and sent <= 2);
+    }
+    try testing.expectEqual(@as(u32, SentTable.EPOCH_SIZES[2]), c.loss.sent.valid_per_epoch[2]);
+    // It is back, and acknowledges each packet from now on.
+    for (0..40) |_| {
+        try ackPacket(c, c.hot.tx_pn[2] - 1);
+        for (0..200) |_| {
+            r.now += 1_000_000;
+            const from = c.hot.tx_pn[2];
+            if (c.nextTimeout()) |t| if (t <= r.now) c.tick(r.now);
+            c.congestion.pacing.tokens = 1 << 30;
+            while (c.send(&out, r.now) > 0) {}
+            if (c.hot.tx_pn[2] > from) try ackSpan(c, from, c.hot.tx_pn[2] - 1);
+        }
+        if (c.streams.get(0).?.send_acked == size) break;
+    }
+    try testing.expectEqual(size, c.streams.get(0).?.send_acked);
+    try testing.expectEqual(@as(u64, 0), c.loss.bytes_in_flight);
 }
 
 test "loss: a reset that the send queue had no room for is sent later" {
@@ -2079,8 +2196,7 @@ test "stream reset: copies of a RESET_STREAM that fall out of the sent table are
     try c.streamSend(3, "x", false);
     try c.resetStream(3, 7);
     _ = sentKinds(r, &kinds);
-    // The sent table holds 1024 packets.
-    while (c.hot.tx_pn[2] < 2500) {
+    while (c.hot.tx_pn[2] < SentTable.EPOCH_SIZES[2] + 700) {
         r.now = c.nextTimeout().?;
         c.tick(r.now);
         try testing.expect(sentKinds(r, &kinds).len <= 1);
@@ -2140,9 +2256,13 @@ test "stream reset: a RESET_STREAM whose ACK arrives after its slot in the sent 
         try c.resetStream(3, 7);
         const pn = c.hot.tx_pn[2] - 1;
         _ = sentKinds(r, &kinds);
-        c.hot.tx_pn[2] += @import("loss_recovery.zig").SentPacketTable.EPOCH_SIZES[2] - 1;
-        try c.streamSend(7, "x", false);
-        try testing.expectEqualStrings("S", sentKinds(r, &kinds));
+        // Probes push it out.
+        c.probing = true;
+        for (0..SentTable.EPOCH_SIZES[2]) |_| {
+            try c.queuePing();
+            try testing.expectEqualStrings("P", sentKinds(r, &kinds));
+        }
+        c.probing = false;
         try testing.expect(c.loss.sent.get(pn, 2) == null and c.findReset(3) != null);
         // An ACK of an older packet says nothing about it.
         try ackPacket(c, pn - 1);
@@ -2340,7 +2460,7 @@ const Control = enum {
         }
     }
 
-    const TABLE = @import("loss_recovery.zig").SentPacketTable.EPOCH_SIZES[2];
+    const TABLE = SentTable.EPOCH_SIZES[2];
 
     /// Call send() until it returns 0. Returns the number of datagrams.
     fn drain(r: *Receiver) !usize {
@@ -2441,8 +2561,7 @@ test "sent table: an ACK sends the control frames that waited" {
 
 test "loss: a lost HANDSHAKE_DONE is sent again at once, also when nothing else is in flight" {
     const TABLE = Control.TABLE;
-    // Lost by the ACK of three later packets; or its slot used again by stream data,
-    // with every other slot in use as well.
+    // Lost by the ACK of three later packets; or pushed out of a full table by a probe.
     for ([_]usize{ 3, TABLE }) |later| {
         errdefer std.debug.print("later packets: {d}\n", .{later});
         const r = try quietServer(testing.io);
@@ -2464,7 +2583,11 @@ test "loss: a lost HANDSHAKE_DONE is sent again at once, also when nothing else 
             }
         }
         c.congestion.cwnd = 1_000_000;
-        try c.streamSend(1, "data", false);
+        if (later == TABLE) {
+            c.probing = true;
+            try c.queuePing();
+            c.probing = false;
+        } else try c.streamSend(1, "data", false);
         while (c.sendQueueLen() > 0) : (r.now += 1_000_000) _ = try Control.drain(r);
         try testing.expectEqual(later != 3, c.pending_handshake_done);
         if (later == TABLE) try testing.expectEqual(@as(u32, TABLE), c.loss.sent.valid_per_epoch[2]);
@@ -2493,7 +2616,7 @@ test "loss: an acknowledged HANDSHAKE_DONE is not sent again when a copy of it s
     try testing.expect(!try sentWithin5s(r, .handshake_done));
 }
 
-test "sent table: a queued PING that must be built again is dropped while its slot is in use" {
+test "sent table: a queued PING that must be built again is dropped while the table is full" {
     const r = try Control.fullTable(.max_data);
     defer r.destroy();
     const c = &r.conn;
@@ -2527,4 +2650,60 @@ test "close: tick() queues no HANDSHAKE_DONE and no session ticket after CONNECT
         try testing.expectEqual(@as(usize, 0), try Control.drain(r));
     } else return error.TimerStaysDue;
     try testing.expectEqual(conn_mod.ConnState.closed, c.hot.state);
+}
+
+test "sent table: stream data, new or lost, leaves room for control frames" {
+    const r = try quietServer(testing.io);
+    defer r.destroy();
+    const c = &r.conn;
+    c.congestion.cwnd = 1 << 30;
+    try r.deliver(0, &.{streamFrame(0, 0, "x", false)}, testing.io);
+    var byte: [1]u8 = undefined;
+    _ = c.streamRecv(0, &byte);
+    _ = try Control.drain(r);
+    const first = c.hot.tx_pn[2];
+    while (c.streamSend(1, "0123456789", false)) |_| {
+        c.congestion.pacing.tokens = 1 << 30;
+        _ = try Control.drain(r);
+    } else |err| try testing.expectEqual(error.CongestionWindowFull, err);
+    // The oldest packet is open, and all after it that are acknowledged or lost still
+    // take a slot.
+    try ackPacket(c, first + 1);
+    try ackSpan(c, first + 50, first + 60);
+    c.congestion.pacing.tokens = 1 << 30;
+    while (c.sendQueueLen() > 0) : (r.now += 1_000_000) _ = try Control.drain(r);
+    while (c.streamSend(1, "0123456789", false)) |_| {
+        c.congestion.pacing.tokens = 1 << 30;
+        _ = try Control.drain(r);
+    } else |_| {}
+    try testing.expect(c.loss.sent.used(2) <= SentTable.DATA_LIMIT);
+
+    c.local_max_streams_bidi += 1;
+    for ([_]Control{ .max_data, .max_stream_data, .max_streams_bidi, .handshake_done }) |kind| {
+        try kind.request(c);
+        const at = r.now;
+        try testing.expect(try sentWithin5s(r, switch (kind) {
+            inline else => |k| if (@hasField(FrameKind, @tagName(k))) @field(FrameKind, @tagName(k)) else unreachable,
+        }));
+        try testing.expectEqual(at, r.now);
+    }
+}
+
+test "sent table: with the table full a PATH_RESPONSE is sent and pushes nothing out" {
+    const r = try Control.fullTable(.max_data);
+    defer r.destroy();
+    const c = &r.conn;
+    const oldest = c.loss.sent.slots[c.loss.sent.oldestIfFull(2).?].pn;
+    const in_flight = c.loss.bytes_in_flight;
+    try r.deliver(1, &.{.{ .path_challenge = .{ .data = @splat(3) } }}, testing.io);
+    var sent: usize = 0;
+    const from = c.sq_head;
+    while (c.sendQueueLen() > 0) : (r.now += 1_000_000) _ = try Control.drain(r);
+    var i = from;
+    while (i != c.sq_head) : (i +%= 1) {
+        if (c.sq_meta[i & (conn_mod.SEND_QUEUE_DEPTH - 1)].path_frame == .response) sent += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), sent);
+    try testing.expect(c.loss.sent.get(oldest, 2) != null);
+    try testing.expectEqual(in_flight, c.loss.bytes_in_flight);
 }
