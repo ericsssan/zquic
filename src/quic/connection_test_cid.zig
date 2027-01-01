@@ -398,6 +398,28 @@ fn openWindow(p: *Pair, io: std.Io) !void {
     try testing.expectEqual(st.recv_max, st.last_sent_max_stream_data);
 }
 
+test "CID rotation: of a stream that was reset only the RESET_STREAM is sent to the new ID" {
+    const io = testing.io;
+    // Stream 1 keeps its slot, as the peer can still send on it.
+    for ([_]u62{ 1, 3 }) |id| {
+        const p = try Pair.established(io);
+        defer p.destroy();
+        try p.server.streamSend(id, "abc", true);
+        try p.server.resetStream(id, 7);
+        try p.rotate(1, 8, CLIENT_ADDR, io);
+        var buf: [1500]u8 = undefined;
+        var resets: usize = 0;
+        while (p.server.send(&buf, p.now) > 0) {
+            const meta = p.server.sq_meta[(p.server.sq_head -% 1) & (conn_mod.SEND_QUEUE_DEPTH - 1)];
+            for (meta.frame_info.frames[0..meta.frame_info.count]) |f| {
+                try testing.expect(f != .stream);
+                if (f == .reset_stream) resets += 1;
+            }
+        }
+        try testing.expectEqual(@as(usize, 1), resets);
+    }
+}
+
 test "MAX_STREAM_DATA: sent again when its queued packet is discarded by a rotation" {
     const io = testing.io;
     const p = try Pair.established(io);
