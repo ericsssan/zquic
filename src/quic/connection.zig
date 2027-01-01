@@ -1746,8 +1746,7 @@ pub fn Connection(comptime max_streams: usize) type {
             const pto = self.pto_deadline_ns orelse std.math.maxInt(i64);
             const drain = self.drain_deadline_ns orelse std.math.maxInt(i64);
             const tl = self.time_loss_alarm_ns orelse std.math.maxInt(i64);
-            // While HANDSHAKE_DONE waits to be queued, the PTO is the timer for it.
-            const hsdone = if (self.pending_handshake_done) std.math.maxInt(i64) else self.hsdone_retransmit_deadline_ns orelse std.math.maxInt(i64);
+            const hsdone = self.hsdone_retransmit_deadline_ns orelse std.math.maxInt(i64);
             const validation = if (self.path_validation_deadline_ns) |d| @min(d, self.path_challenge_resend_ns) else std.math.maxInt(i64);
             const pacing: i64 = if (self.sq_head != self.sq_tail)
                 self.congestion.pacing.nextSendTime() orelse std.math.maxInt(i64)
@@ -1876,17 +1875,11 @@ pub fn Connection(comptime max_streams: usize) type {
             // transfer completes so fast that the first PTO never gets a chance to
             // fire before the congestion window empties.
             if (self.hsdone_retransmit_deadline_ns) |d| {
-                if (now_ns >= d and self.handshake_done_pn != null and
-                    !self.pending_handshake_done)
-                {
+                if (now_ns >= d and (self.handshake_done_pn != null or self.pending_handshake_done)) {
                     self.pending_handshake_done = true;
-                    // Exponential backoff: double the interval each time, capped at 1s.
-                    const elapsed = now_ns - d;
-                    _ = elapsed;
-                    const base_ns = self.loss.ptoDeadline(self.cached_max_ack_delay_ns) orelse
-                        (now_ns + 200_000_000); // fallback 200ms if no PTO
-                    const interval = @min(base_ns - now_ns, 1_000_000_000);
-                    self.hsdone_retransmit_deadline_ns = now_ns + interval;
+                    // For a frame that cannot be queued below: try again after a PTO,
+                    // at most 1 s from now.
+                    self.hsdone_retransmit_deadline_ns = @min(self.nextPtoFromNow(), now_ns +| 1_000_000_000);
                 }
             }
 
@@ -3910,6 +3903,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 // With a full send queue it goes out later.
                 self.queueHandshakeDone(false) catch {
                     self.pending_handshake_done = true;
+                    self.hsdone_retransmit_deadline_ns = self.nextPtoFromNow();
                 };
             }
 
@@ -4338,7 +4332,7 @@ pub fn Connection(comptime max_streams: usize) type {
 
         fn isOwed(self: *Self) bool {
             if (self.bytes_queued > 0 or self.crypto_pending_retx_count > 0 or self.streamRetxPending() or
-                self.pending_reset_count > 0) return true;
+                self.pending_reset_count > 0 or self.pending_new_session_ticket) return true;
             var it = self.streams.iter();
             while (it.next()) |st| if (st.hasUnacked()) return true;
             return false;
@@ -4550,8 +4544,9 @@ pub fn Connection(comptime max_streams: usize) type {
                 },
                 .max_data, .max_streams_bidi, .max_streams_uni, .max_stream_data, .reset_stream => self.retryControl(frame_info),
                 // Only a PING that was never sent: a lost one needs no repair
-                // (RFC 9000 §13.3), and the PTO sends the next.
-                .ping => if (admitted) self.queuePing() catch return false,
+                // (RFC 9000 §13.3), and the PTO sends the next. With the slot in use
+                // it is dropped.
+                .ping => if (admitted) self.queuePing() catch |err| return err == error.SentTableFull,
                 .connection_close => {
                     self.queueConnectionClose() catch {};
                 },

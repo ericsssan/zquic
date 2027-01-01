@@ -2379,44 +2379,115 @@ test "sent table: with a silent peer control frames wait, and only probes are se
     }
 }
 
+/// Whether a packet with `kind` is sent within 5 s. tick() is called only when
+/// nextTimeout() is due.
+fn sentWithin5s(r: *Receiver, kind: FrameKind) !bool {
+    const c = &r.conn;
+    const end = r.now + 5_000_000_000;
+    while (true) {
+        const first = c.sq_head;
+        _ = try Control.drain(r);
+        var i = first;
+        while (i != c.sq_head) : (i +%= 1) {
+            const info = c.sq_meta[i & (conn_mod.SEND_QUEUE_DEPTH - 1)].frame_info;
+            for (info.frames[0..info.count]) |f| if (f == kind) return true;
+        }
+        r.now = @max(r.now, c.nextTimeout() orelse return false);
+        if (r.now > end) return false;
+        c.tick(r.now);
+    }
+}
+
+const FrameKind = std.meta.Tag(@import("loss_recovery.zig").FrameInfo);
+
+/// Deliver an ACK of `low` to the newest packet.
+fn deliverAckFrom(r: *Receiver, pn: u32, low: u64) !void {
+    const largest = r.conn.hot.tx_pn[2] - 1;
+    var ack: frame.AckFrame = .{
+        .largest_acked = @intCast(largest),
+        .ack_delay = 0,
+        .ranges = @splat(.{ .gap = 0, .ack_range = 0 }),
+        .range_count = 1,
+        .ect0 = 0,
+        .ect1 = 0,
+        .ecn_ce = 0,
+        .has_ecn = false,
+    };
+    ack.ranges[0].ack_range = @intCast(largest - low);
+    try r.deliver(pn, &.{.{ .ack = ack }}, testing.io);
+}
+
 test "sent table: an ACK sends the control frames that waited" {
     for (std.enums.values(Control)) |kind| {
         errdefer std.debug.print("frame: {s}\n", .{@tagName(kind)});
+        // The ACK covers a HANDSHAKE_DONE as well. See the next test.
+        if (kind == .handshake_done) continue;
         const r = try kind.fullTable();
         defer r.destroy();
         const c = &r.conn;
         kind.request(c) catch |err| try testing.expectEqual(error.SentTableFull, err);
-        c.tick(r.now);
         try testing.expectEqual(@as(usize, 0), try Control.drain(r));
 
-        var ack: frame.AckFrame = .{
-            .largest_acked = @intCast(c.hot.tx_pn[2] - 1),
-            .ack_delay = 0,
-            .ranges = @splat(.{ .gap = 0, .ack_range = 0 }),
-            .range_count = 1,
-            .ect0 = 0,
-            .ect1 = 0,
-            .ecn_ce = 0,
-            .has_ecn = false,
-        };
-        ack.ranges[0].ack_range = ack.largest_acked;
-        try r.deliver(1, &.{.{ .ack = ack }}, testing.io);
+        try deliverAckFrom(r, 1, 0);
         if (kind == .ping) try c.queuePing();
-        c.tick(r.now);
-        const first = c.sq_head;
-        _ = try Control.drain(r);
-        const expected: std.meta.Tag(@import("loss_recovery.zig").FrameInfo) = switch (kind) {
+        try testing.expect(try sentWithin5s(r, switch (kind) {
             .session_ticket => .crypto_frame,
-            inline else => |k| @field(std.meta.Tag(@import("loss_recovery.zig").FrameInfo), @tagName(k)),
-        };
-        var found = false;
-        var i = first;
-        while (i != c.sq_head) : (i +%= 1) {
-            const info = c.sq_meta[i & (conn_mod.SEND_QUEUE_DEPTH - 1)].frame_info;
-            for (info.frames[0..info.count]) |f| found = found or f == expected;
-        }
-        try testing.expect(found);
+            inline else => |k| @field(FrameKind, @tagName(k)),
+        }));
         try c.streamSend(5, "data", false);
         try testing.expectEqual(@as(usize, 1), try Control.drain(r));
     }
+}
+
+test "loss: a lost HANDSHAKE_DONE is sent again when nothing else is in flight" {
+    const TABLE = Control.TABLE;
+    // Lost by the ACK of three later packets; its slot used again by stream data;
+    // and that with every other slot in use as well.
+    for ([_]usize{ 3, 1, TABLE }) |later| {
+        errdefer std.debug.print("later packets: {d}\n", .{later});
+        const r = try quietServer(testing.io);
+        defer r.destroy();
+        const c = &r.conn;
+        c.idle_timeout_i64 = 60_000_000_000;
+        try r.deliver(0, &.{streamFrame(0, 0, "x", false)}, testing.io);
+        _ = try Control.drain(r);
+        c.pending_handshake_done = true;
+        c.tick(r.now);
+        try testing.expectEqual(@as(usize, 1), try Control.drain(r));
+        const done = c.handshake_done_pn.?;
+
+        if (later == 1) c.hot.tx_pn[2] += TABLE - 1;
+        for (1..later) |_| {
+            try c.queuePing();
+            while (c.sendQueueLen() > 0) {
+                _ = try Control.drain(r);
+                r.now += 1_000_000;
+            }
+        }
+        c.congestion.cwnd = 1_000_000;
+        try c.streamSend(1, "data", false);
+        while (c.sendQueueLen() > 0) : (r.now += 1_000_000) _ = try Control.drain(r);
+        try testing.expectEqual(later != 3, c.pending_handshake_done);
+        if (later == TABLE) try testing.expectEqual(@as(u32, TABLE), c.loss.sent.valid_per_epoch[2]);
+
+        r.now += 20_000_000;
+        try deliverAckFrom(r, 1, if (later == 1) c.hot.tx_pn[2] - 1 else done + 1);
+        try testing.expectEqual(@as(u64, 0), c.loss.bytes_in_flight);
+        try testing.expect(try sentWithin5s(r, .handshake_done));
+    }
+}
+
+test "sent table: a queued PING that must be built again is dropped while its slot is in use" {
+    const r = try Control.fullTable(.max_data);
+    defer r.destroy();
+    const c = &r.conn;
+    c.probing = true;
+    try c.queuePing();
+    c.probing = false;
+    // The peer retires the ID that the packet is addressed to.
+    c.sq_meta[c.sq_head & (conn_mod.SEND_QUEUE_DEPTH - 1)].dcid_sequence = 0;
+    c.peer_cid_retire_prior = 1;
+    try testing.expectEqual(@as(usize, 0), try Control.drain(r));
+    try testing.expectEqual(@as(usize, 0), c.sendQueueLen());
+    try testing.expectEqual(@as(u64, 0), c.bytes_queued);
 }
