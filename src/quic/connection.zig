@@ -1700,14 +1700,7 @@ pub fn Connection(comptime max_streams: usize) type {
             self.drainPendingCryptoRetx();
             self.flushCidRetirements();
             if (self.pending_reset_count > 0) self.flushPendingResets() catch {};
-            if (self.hot.state == .established) {
-                if (self.pending_handshake_done) {
-                    if (self.queueHandshakeDone(true)) {
-                        self.pending_handshake_done = false;
-                    } else |_| {}
-                }
-                self.flushControlFrames() catch {};
-            }
+            if (self.hot.state == .established) self.flushControlFrames() catch {};
         }
 
         /// Swap the first packet that can be sent as it is to the head of the queue.
@@ -2140,12 +2133,8 @@ pub fn Connection(comptime max_streams: usize) type {
                 } else |_| {}
             }
 
-            // Flush pending retransmits.
-            if (self.pending_handshake_done) {
-                if (self.queueHandshakeDone(true)) {
-                    self.pending_handshake_done = false;
-                } else |_| {}
-            }
+            // Here, and not with the other control frames below, it can be a probe.
+            self.flushHandshakeDone() catch {};
             self.probing = false;
 
             self.closeReadStreams();
@@ -3907,7 +3896,6 @@ pub fn Connection(comptime max_streams: usize) type {
                 // With a full send queue it goes out later.
                 self.queueHandshakeDone(false) catch {
                     self.pending_handshake_done = true;
-                    self.hsdone_retransmit_deadline_ns = self.nextPtoFromNow();
                 };
             }
 
@@ -4399,6 +4387,7 @@ pub fn Connection(comptime max_streams: usize) type {
                             if (self.findCidRetirement(seq)) |slot| slot.* = null;
                         },
                         .handshake_done => {
+                            self.pending_handshake_done = false;
                             self.handshake_done_pn = null;
                             self.hsdone_retransmit_deadline_ns = null;
                         },
@@ -6828,7 +6817,14 @@ pub fn Connection(comptime max_streams: usize) type {
         /// MAX_DATA: tracked in SentFrameInfo (loss recovery sets pending_max_data on loss).
         /// MAX_STREAM_DATA: tracked too; on loss the watermark is reset so it is sent again.
         pub fn flushControlFrames(self: *Self) !void {
+            try self.flushHandshakeDone();
             while (try self.flushControlPacket(0)) {}
+        }
+
+        fn flushHandshakeDone(self: *Self) !void {
+            if (!self.pending_handshake_done) return;
+            try self.queueHandshakeDone(true);
+            self.pending_handshake_done = false;
         }
 
         /// Queue one batch of credit updates. Returns true if more updates are due.

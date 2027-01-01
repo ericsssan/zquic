@@ -2439,11 +2439,11 @@ test "sent table: an ACK sends the control frames that waited" {
     }
 }
 
-test "loss: a lost HANDSHAKE_DONE is sent again when nothing else is in flight" {
+test "loss: a lost HANDSHAKE_DONE is sent again at once, also when nothing else is in flight" {
     const TABLE = Control.TABLE;
-    // Lost by the ACK of three later packets; its slot used again by stream data;
-    // and that with every other slot in use as well.
-    for ([_]usize{ 3, 1, TABLE }) |later| {
+    // Lost by the ACK of three later packets; or its slot used again by stream data,
+    // with every other slot in use as well.
+    for ([_]usize{ 3, TABLE }) |later| {
         errdefer std.debug.print("later packets: {d}\n", .{later});
         const r = try quietServer(testing.io);
         defer r.destroy();
@@ -2456,7 +2456,6 @@ test "loss: a lost HANDSHAKE_DONE is sent again when nothing else is in flight" 
         try testing.expectEqual(@as(usize, 1), try Control.drain(r));
         const done = c.handshake_done_pn.?;
 
-        if (later == 1) c.hot.tx_pn[2] += TABLE - 1;
         for (1..later) |_| {
             try c.queuePing();
             while (c.sendQueueLen() > 0) {
@@ -2471,10 +2470,27 @@ test "loss: a lost HANDSHAKE_DONE is sent again when nothing else is in flight" 
         if (later == TABLE) try testing.expectEqual(@as(u32, TABLE), c.loss.sent.valid_per_epoch[2]);
 
         r.now += 20_000_000;
-        try deliverAckFrom(r, 1, if (later == 1) c.hot.tx_pn[2] - 1 else done + 1);
+        try deliverAckFrom(r, 1, done + 1);
         try testing.expectEqual(@as(u64, 0), c.loss.bytes_in_flight);
+        const at = r.now;
         try testing.expect(try sentWithin5s(r, .handshake_done));
+        try testing.expectEqual(at, r.now); // no timer needed
     }
+}
+
+test "loss: an acknowledged HANDSHAKE_DONE is not sent again when a copy of it still waits" {
+    const r = try quietServer(testing.io);
+    defer r.destroy();
+    const c = &r.conn;
+    c.pending_handshake_done = true;
+    c.tick(r.now);
+    _ = try Control.drain(r);
+    const done = c.handshake_done_pn.?;
+    c.pending_handshake_done = true;
+    r.now += 20_000_000;
+    try deliverAckFrom(r, 1, done);
+    try testing.expect(!c.pending_handshake_done and c.handshake_done_pn == null);
+    try testing.expect(!try sentWithin5s(r, .handshake_done));
 }
 
 test "sent table: a queued PING that must be built again is dropped while its slot is in use" {
