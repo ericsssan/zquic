@@ -714,6 +714,20 @@ pub const LossRecovery = struct {
         return earliest;
     }
 
+    /// Stop counting packets without STREAM frames sent up to `sent_ns` as in
+    /// flight. They stay in the table, so an ACK or a loss of one is still noticed.
+    pub fn releaseInflight(self: *LossRecovery, sent_ns: i64) void {
+        for (&self.sent.slots, &self.sent.frame_info) |*slot, *fi| {
+            if (!slot.valid or !slot.in_flight or slot.sent_ns > sent_ns) continue;
+            const has_stream = for (fi.frames[0..fi.count]) |f| {
+                if (f == .stream) break true;
+            } else false;
+            if (has_stream) continue;
+            slot.in_flight = false;
+            self.bytes_in_flight -|= slot.size;
+        }
+    }
+
     pub fn onPtoFired(self: *LossRecovery) void {
         self.pto_count += 1;
     }
@@ -802,6 +816,43 @@ test "sent_table: add and get via modular index" {
     const removed = table.remove(65, 0);
     try testing.expect(removed != null);
     try testing.expectEqual(@as(?SentPacket, null), table.get(65, 0));
+}
+
+/// Packets 1 to 3: an old PING, old stream data and a newer PING. The PINGs up
+/// to 1 s are then released.
+fn releasedPings() LossRecovery {
+    var lr = LossRecovery.init();
+    var ping: SentFrameInfo = .{ .count = 1 };
+    ping.frames[0] = .ping;
+    var stream: SentFrameInfo = .{ .count = 2 };
+    stream.frames[0] = .{ .max_data = 1 };
+    stream.frames[1] = .{ .stream = .{ .stream_id = 0, .offset = 0, .len = 900, .fin = false } };
+    lr.onPacketSent(1, 2, 50, true, 1_000_000_000, 1_000_000_000, ping);
+    lr.onPacketSent(2, 2, 1000, true, 1_000_000_000, 1_000_000_000, stream);
+    lr.onPacketSent(3, 2, 60, true, 1_000_000_001, 1_000_000_001, ping);
+    lr.releaseInflight(1_000_000_000);
+    return lr;
+}
+
+test "releaseInflight: stream data stays in flight" {
+    const lr = releasedPings();
+    try std.testing.expect(!lr.sent.get(1, 2).?.in_flight);
+    try std.testing.expect(lr.sent.get(2, 2).?.in_flight);
+}
+
+test "releaseInflight: a newer packet stays in flight" {
+    const lr = releasedPings();
+    try std.testing.expect(lr.sent.get(3, 2).?.in_flight);
+    try std.testing.expectEqual(@as(u64, 1060), lr.bytes_in_flight);
+}
+
+test "releaseInflight: the ACK of a released packet leaves bytes_in_flight unchanged" {
+    var lr = releasedPings();
+    const before = lr.bytes_in_flight;
+    var result = AckResult{};
+    lr.sent.ackRange(1, 1, 2, &result, &lr.bytes_in_flight);
+    try std.testing.expectEqual(@as(u32, 1), result.newly_acked);
+    try std.testing.expectEqual(before, lr.bytes_in_flight);
 }
 
 test "sent_table: onPacketSent increments bytes_in_flight; ackRange decrements it" {

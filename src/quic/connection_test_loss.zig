@@ -1806,3 +1806,125 @@ test "loss: each flight of CRYPTO data is sent again when all of it is lost" {
         try testing.expectEqual(@as(?u64, null), server.handshake_done_pn);
     }
 }
+
+test "loss: probes without stream data go on, rarely once the budget is used up, and an ACK refills it" {
+    for ([_]bool{ true, false }) |credit| {
+        const r = try Receiver.create(testing.io);
+        defer r.destroy();
+        const c = &r.conn;
+        c.pmtud_next_probe_ns = std.math.maxInt(i64);
+        c.handshake_confirmed = true;
+        var wire: [1500]u8 = undefined;
+        if (credit) {
+            c.pending_max_data = true;
+            try c.flushControlFrames();
+        } else try c.queuePing();
+        try testing.expect(c.send(&wire, r.now) > 0);
+        const idle = c.idle_deadline_ns.?;
+        var last: i64 = r.now;
+        var gap: i64 = 0;
+        var sent: usize = 0;
+        while (true) {
+            r.now = c.nextTimeout().?;
+            if (r.now >= idle) break;
+            c.tick(r.now);
+            const probe = c.sq_meta[c.sq_head & (conn_mod.SEND_QUEUE_DEPTH - 1)];
+            if (c.send(&wire, r.now) == 0) continue;
+            // With credit outstanding the probe is the credit, not only a PING.
+            const kind: std.meta.Tag(@TypeOf(probe.frame_info.frames[0])) = if (credit) .max_data else .ping;
+            try testing.expectEqual(kind, std.meta.activeTag(probe.frame_info.frames[0]));
+            sent += 1;
+            gap = r.now - last;
+            last = r.now;
+        }
+        try testing.expect(sent > 30 and sent < 40);
+        try testing.expect(gap >= 5_000_000_000 and gap < 5_100_000_000);
+        try testing.expectEqual(idle, c.idle_deadline_ns.?);
+        try testing.expectEqual(@as(u8, 30), c.idle_ping_count);
+        try ackPacket(c, c.hot.tx_pn[2] - 1);
+        try testing.expectEqual(@as(u8, 0), c.idle_ping_count);
+    }
+}
+
+test "loss: a lost PING is not sent again" {
+    const r = try Receiver.create(testing.io);
+    defer r.destroy();
+    const c = &r.conn;
+    c.pmtud_next_probe_ns = std.math.maxInt(i64);
+    c.handshake_confirmed = true;
+    var wire: [1500]u8 = undefined;
+    for (0..4) |_| {
+        try c.queuePing();
+        try testing.expect(c.send(&wire, r.now) > 0);
+    }
+    try ackPacket(c, c.hot.tx_pn[2] - 1);
+    try testing.expectEqual(@as(usize, 0), c.sendQueueLen());
+}
+
+test "loss: unanswered probes do not fill the congestion window" {
+    for ([_]bool{ true, false }) |credit| {
+        const r = try Receiver.create(testing.io);
+        defer r.destroy();
+        const c = &r.conn;
+        c.pmtud_next_probe_ns = std.math.maxInt(i64);
+        c.handshake_confirmed = true;
+        c.idle_timeout_i64 = 0;
+        var wire: [1500]u8 = undefined;
+        if (credit) {
+            c.pending_max_data = true;
+            try c.flushControlFrames();
+        } else try c.queuePing();
+        try testing.expect(c.send(&wire, r.now) > 0);
+        const size = c.loss.bytes_in_flight;
+        var sent: usize = 0;
+        var bytes: usize = size;
+        while (sent < 600) {
+            r.now = c.nextTimeout().?;
+            c.tick(r.now);
+            while (true) {
+                const n = c.send(&wire, r.now);
+                if (n == 0) break;
+                sent += 1;
+                bytes += n;
+            }
+            // The first 30 probes all count, also the ones older than 5 s.
+            if (c.idle_ping_count < 30) try testing.expectEqual(bytes, c.loss.bytes_in_flight);
+        }
+        try testing.expect(sent * size > c.congestion.cwnd);
+        try testing.expect(c.loss.bytes_in_flight <= 2 * (size + 21));
+
+        // New data goes out at once, and the ACK of it finds the lost frame.
+        try c.streamSend(1, "abc", false);
+        try testing.expect(c.send(&wire, r.now) > 0);
+        try ackPacket(c, c.hot.tx_pn[2] - 1);
+        try testing.expectEqual(credit, c.pending_max_data);
+    }
+}
+
+test "loss: old probes stay in flight while the address limit holds back a new one" {
+    const r = try Receiver.create(testing.io);
+    defer r.destroy();
+    const c = &r.conn;
+    c.pmtud_next_probe_ns = std.math.maxInt(i64);
+    c.handshake_confirmed = true;
+    c.idle_timeout_i64 = 0;
+    var wire: [1500]u8 = undefined;
+    try c.queuePing();
+    try testing.expect(c.send(&wire, r.now) > 0);
+    while (c.idle_ping_count < 30) {
+        r.now = c.nextTimeout().?;
+        c.tick(r.now);
+        _ = c.send(&wire, r.now);
+    }
+    c.path_validated = false;
+    c.bytes_unvalidated_recv = 10;
+    c.bytes_unvalidated_sent = 30;
+    const before = c.loss.bytes_in_flight;
+    const start = r.now;
+    while (r.now < start + 20_000_000_000) {
+        r.now = c.nextTimeout().?;
+        c.tick(r.now);
+        try testing.expectEqual(@as(usize, 0), c.send(&wire, r.now));
+    }
+    try testing.expectEqual(before, c.loss.bytes_in_flight);
+}
