@@ -29,9 +29,8 @@ const MAX_TRANSFERS = 64;
 
 // Advertised concurrent stream limits. Because the stream table is one shared pool,
 // the bidi and uni limits must SUM to <= MAX_TRANSFERS — otherwise a conformant peer
-// opening streams strictly within the limits we granted could fill the table, and the
-// receive path would kill the connection with INTERNAL_ERROR (getOrCreate -> null ->
-// error.TooManyStreams). Reserve a few slots for the client's unidirectional HTTP/3
+// opening streams strictly within the limits we granted could fill the table, and its
+// further streams would wait, sent again and again, until a slot is free. Reserve a few slots for the client's unidirectional HTTP/3
 // streams (control + QPACK encoder + QPACK decoder = 3; 8 leaves headroom); the rest
 // go to bidirectional request streams. Both grow via MAX_STREAMS as streams close.
 const MAX_UNI_STREAMS = 8;

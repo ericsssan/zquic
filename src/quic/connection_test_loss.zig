@@ -2036,6 +2036,7 @@ test "stream reset: a silent peer gets the RESET_STREAM from each probe, and no 
         try c.streamSend(1, "abc", fin);
         try c.resetStream(1, 7);
         try testing.expectEqualStrings("SR", sentKinds(r, &kinds));
+        const first = c.hot.tx_pn[2] - 1;
         for (0..10) |_| {
             const probes = c.idle_ping_count;
             while (c.idle_ping_count == probes) {
@@ -2044,7 +2045,29 @@ test "stream reset: a silent peer gets the RESET_STREAM from each probe, and no 
             }
             try testing.expectEqualStrings("R", sentKinds(r, &kinds));
         }
+        // An ACK of the first copy is enough.
+        try ackPacket(c, first);
+        try testing.expect(c.findReset(1) == null);
     }
+}
+
+test "stream reset: probes take outstanding RESET_STREAMs in turn" {
+    const r = try quietServer(testing.io);
+    defer r.destroy();
+    const c = &r.conn;
+    var kinds: [8]u8 = undefined;
+    for ([_]u62{ 3, 7 }) |id| {
+        try c.streamSend(id, "x", false);
+        try c.resetStream(id, 7);
+    }
+    try testing.expectEqualStrings("SRSR", sentKinds(r, &kinds));
+    for (0..4) |_| {
+        r.now = c.nextTimeout().?;
+        c.tick(r.now);
+        try testing.expectEqualStrings("R", sentKinds(r, &kinds));
+    }
+    // Each of the two was in one of the last two packets.
+    for ([_]u62{ 3, 7 }) |id| try testing.expect(c.findReset(id).?.*.?.packet_number.? + 2 >= c.hot.tx_pn[2]);
 }
 
 test "stream reset: copies of a RESET_STREAM that fall out of the sent table are not replaced" {
@@ -2053,17 +2076,17 @@ test "stream reset: copies of a RESET_STREAM that fall out of the sent table are
     const c = &r.conn;
     c.idle_timeout_i64 = 0;
     var kinds: [64]u8 = undefined;
-    for ([_]u62{ 3, 7, 11 }) |id| {
-        try c.streamSend(id, "x", false);
-        try c.resetStream(id, 7);
-    }
+    try c.streamSend(3, "x", false);
+    try c.resetStream(3, 7);
     _ = sentKinds(r, &kinds);
-    // The sent table holds 1024 packets. Every probe is still one packet.
+    // The sent table holds 1024 packets.
     while (c.hot.tx_pn[2] < 2500) {
         r.now = c.nextTimeout().?;
         c.tick(r.now);
         try testing.expect(sentKinds(r, &kinds).len <= 1);
     }
+    // Still one packet every 5 s.
+    try testing.expect(r.now > 2400 * 5_000_000_000);
 }
 
 test "stream reset: the slot is free before the RESET_STREAM is acknowledged" {
@@ -2104,6 +2127,83 @@ test "stream reset: a RESET_STREAM held back by the address limit is sent when t
     r.now = c.nextTimeout().?;
     c.tick(r.now);
     try testing.expect(std.mem.endsWith(u8, sentKinds(r, &kinds), "R"));
+}
+
+test "stream reset: a RESET_STREAM whose ACK arrives after its slot in the sent table was reused" {
+    for ([_]bool{ true, false }) |arrived| {
+        errdefer std.debug.print("arrived {}\n", .{arrived});
+        const r = try quietServer(testing.io);
+        defer r.destroy();
+        const c = &r.conn;
+        var kinds: [64]u8 = undefined;
+        try c.streamSend(3, "x", false);
+        try c.resetStream(3, 7);
+        const pn = c.hot.tx_pn[2] - 1;
+        _ = sentKinds(r, &kinds);
+        // The sent table holds 1024 packets.
+        for (0..1200) |_| {
+            try c.queuePing();
+            try testing.expectEqualStrings("P", sentKinds(r, &kinds));
+        }
+        try testing.expect(c.loss.sent.get(pn, 2) == null and c.findReset(3) != null);
+        // An ACK of an older packet says nothing about it.
+        try ackPacket(c, pn - 1);
+        try testing.expectEqual(@as(u8, 0), c.pending_reset_count);
+        try ackPacket(c, if (arrived) pn else pn + 200);
+        try testing.expectEqual(arrived, c.findReset(3) == null);
+        try testing.expectEqualStrings(if (arrived) "" else "R", sentKinds(r, &kinds));
+    }
+}
+
+test "stream reset: a PTO looks past the FIN of a reset stream for data to send" {
+    const r = try quietServer(testing.io);
+    defer r.destroy();
+    const c = &r.conn;
+    var kinds: [8]u8 = undefined;
+    try c.streamSend(1, "abc", true);
+    try c.streamSend(5, "abc", false);
+    try c.resetStream(1, 7);
+    try testing.expectEqualStrings("SSR", sentKinds(r, &kinds));
+    r.now = c.nextTimeout().?;
+    c.tick(r.now);
+    try testing.expectEqualStrings("SS", sentKinds(r, &kinds));
+}
+
+test "stream table: with the table full a new stream of the peer waits for a slot" {
+    const io = testing.io;
+    const Full = enum { open, reset };
+    for (std.enums.values(Full)) |full| for ([_]bool{ false, true }) |by_reset| {
+        errdefer std.debug.print("streams of ours {t}, opened by a RESET_STREAM {}\n", .{ full, by_reset });
+        const r = try quietServer(io);
+        defer r.destroy();
+        const c = &r.conn;
+        c.congestion.cwnd = 1 << 20;
+        var kinds: [64]u8 = undefined;
+        const first = c.hot.tx_pn[2];
+        const n: u62 = if (full == .open) 16 else 32;
+        for (0..n) |i| {
+            try c.streamSend(@intCast(4 * i + 3), "x", false);
+            if (full == .reset) try c.resetStream(@intCast(4 * i + 3), 7);
+        }
+        _ = sentKinds(r, &kinds);
+        const last = c.hot.tx_pn[2] - 1;
+        try testing.expectEqual(@as(usize, 16), c.streams.count);
+        const f = if (by_reset) resetFrame(0, 0) else streamFrame(0, 0, "abc", true);
+        for (0..3) |pn| {
+            try r.deliver(@intCast(pn), &.{f}, io);
+            try testing.expect(!try r.acked(pn));
+            try testing.expect(c.streams.get(0) == null);
+        }
+        try testing.expectEqual(@as(u64, 0), c.conn_flow.recv_total);
+
+        // One slot gets free, and the data that comes again takes it.
+        if (full == .open) try c.resetStream(3, 7) else for (first..last + 1) |pn| try ackPacket(c, pn);
+        try testing.expect(c.streams.count < 16);
+        try r.deliver(3, &.{f}, io);
+        try testing.expect(try r.acked(3));
+        try testing.expect(c.streams.get(0) != null);
+        if (!by_reset) try expectUnread(c, 0, "abc");
+    };
 }
 
 test "stream reset: a reset after the connection was closed sends nothing and sets no timer" {

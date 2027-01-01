@@ -387,9 +387,10 @@ pub const Config = struct {
     /// Maximum number of client-initiated bidirectional streams to advertise.
     /// The stream table (the `Connection(max_streams)` comptime parameter) is a
     /// SINGLE shared pool across both directions, so `initial_max_streams_bidi +
-    /// initial_max_streams_uni` should not exceed `max_streams`: a peer opening
-    /// streams within the advertised limits would otherwise overflow the table and
-    /// be closed with INTERNAL_ERROR. The defaults assume a table sized to match.
+    /// initial_max_streams_uni` should not exceed `max_streams`. The streams we open
+    /// take slots too. While the table is full, packets with a frame for a further
+    /// stream of the peer are not acknowledged, so the peer sends that data again
+    /// until a slot is free. The defaults assume a table sized to match.
     initial_max_streams_bidi: u64 = 100,
     /// Maximum number of client-initiated unidirectional streams to advertise.
     /// See `initial_max_streams_bidi`: the two share one fixed-size stream table.
@@ -461,14 +462,13 @@ const CidRetirement = struct {
     packet_number: u64 = 0,
 };
 
-/// A RESET_STREAM of ours. `queued` is cleared when it has to be sent again, which
-/// is when its newest copy is lost, or probed for.
+/// A RESET_STREAM of ours that is not acknowledged. `packet_number` is that of its
+/// newest copy, or null when it has to be sent (again).
 const Reset = struct {
     stream_id: u62,
     error_code: u62,
     final_size: u62,
-    copies: u32 = 0,
-    queued: bool = false,
+    packet_number: ?u64 = null,
 };
 
 // ---------------------------------------------------------------------------
@@ -1808,7 +1808,8 @@ pub fn Connection(comptime max_streams: usize) type {
             const fi = sent.frame_info[idx];
             var unused: [0]u8 = .{};
             for (fi.frames[0..fi.count]) |f| {
-                if (f != .ping) _ = self.recoverLostFrame(f, epoch, &unused, false);
+                // `resets` keeps the packet number of a RESET_STREAM.
+                if (f != .ping and f != .reset_stream) _ = self.recoverLostFrame(f, epoch, &unused, false);
             }
         }
 
@@ -2395,13 +2396,14 @@ pub fn Connection(comptime max_streams: usize) type {
         /// stays in use until that data is read.
         /// The call can free the stream: do not use a pointer from `streams.get()`
         /// afterwards. Returns error.StreamNotFound once the slot is freed. Any other
-        /// error means that the RESET_STREAM could not be queued now and follows later.
+        /// error means that a RESET_STREAM could not be queued now; it follows later.
+        /// It also follows later, without an error, while as many RESET_STREAMs as the
+        /// table has slots are not acknowledged: the stream keeps its slot until then.
         ///
         /// Also needed after a RESET_STREAM of the peer on a stream we can still
         /// send on: the slot is not freed until our direction has ended.
         pub fn resetStream(self: *Self, stream_id: u62, error_code: u62) !void {
             const st = self.streams.get(stream_id) orelse return error.StreamNotFound;
-            if (!st.send_reset) self.pending_reset_count +|= 1;
             st.initiateReset(error_code);
             if (st.drop_unread) {
                 if (st.inline_recv != null) {
@@ -3376,7 +3378,6 @@ pub fn Connection(comptime max_streams: usize) type {
                             .stream_id = ss.stream_id,
                             .error_code = ss.error_code,
                         } });
-                        self.flushPendingResets() catch {};
                     },
                     .path_challenge => |pc| try self.answerPathChallenge(pc.data),
                     .path_response => |pr| {
@@ -3405,6 +3406,8 @@ pub fn Connection(comptime max_streams: usize) type {
                     else => {},
                 }
             }
+            // The answers to all STOP_SENDING frames of the packet.
+            if (self.pending_reset_count > 0) self.flushPendingResets() catch {};
         }
 
         pub fn processCryptoFrame(self: *Self, f: frame.CryptoFrame, epoch: u8, io: std.Io) !void {
@@ -4039,16 +4042,15 @@ pub fn Connection(comptime max_streams: usize) type {
             const old_hwm: u64 = if (existing_st) |est| est.highest_recv_offset else 0;
             const fc_delta: u64 = if (new_end > old_hwm) new_end - old_hwm else 0;
             if (!self.conn_flow.canReceive(fc_delta)) return error.FlowControlViolation;
+            // With the table full, a stream that has no slot yet waits for one: the
+            // peer is within its rights, and sends the data again.
+            const st = (try self.openStream(f.stream_id)) orelse return error.BufferFull;
             // Receiving new stream data is real connection progress — reset the idle
             // PING budget so a long download that pauses (e.g. peer dies mid-transfer)
             // still has a full quota of PTO probes to detect the dead path. Without
             // this, a receive-only client never resets the counter and may exhaust its
             // probe budget before a stateless reset can be elicited (#42).
             if (fc_delta > 0) self.idle_ping_count = 0;
-            // With the table full, a stream of ours that has no slot yet waits for
-            // one: the peer is within its rights, and sends the data again.
-            const st = (try self.openStream(f.stream_id)) orelse
-                return if (self.openedByPeer(f.stream_id)) error.TooManyStreams else error.BufferFull;
             // Inline borrow: if data is in-order (offset == recv_offset) and there's
             // no existing inline borrow, hold a slice of the packet for now and copy it
             // to the ring buffer later: receive() does so before it returns.
@@ -4248,6 +4250,7 @@ pub fn Connection(comptime max_streams: usize) type {
             // ordering, processAckedFrames would free a stream slot (on FIN ACK) before
             // processLostFrames could retransmit an earlier lost data packet for that stream.
             self.ackControl(&result);
+            if (epoch == 2) self.ackResets(ranges_buf[0..range_count], ack.largest_acked);
             self.processLostFrames(result);
             self.processAckedFrames(result);
             // Retransmissions that processLostFrames deferred (lost bytes exceeded
@@ -4356,12 +4359,32 @@ pub fn Connection(comptime max_streams: usize) type {
                     .max_stream_data => |m| if (self.streams.get(m.stream_id)) |st| {
                         st.acked_max_stream_data = @max(st.acked_max_stream_data, m.max_data);
                     },
-                    .reset_stream => |rs| if (self.findReset(rs.stream_id)) |slot| {
+                    .reset_stream => |id| if (self.findReset(id)) |slot| {
                         slot.* = null;
                     },
                     else => {},
                 };
             }
+        }
+
+        /// Compare the newest copy of each RESET_STREAM with an ACK frame. The sent table
+        /// does not tell: on a long path it can reuse the slot before the ACK arrives.
+        fn ackResets(self: *Self, ranges: []const loss_recovery_mod.AckedRange, largest_acked: u64) void {
+            for (&self.resets) |*slot| {
+                const rs = if (slot.*) |*rs| rs else continue;
+                const pn = rs.packet_number orelse continue;
+                if (pn > largest_acked or self.loss.sent.get(pn, 2) != null) continue;
+                for (ranges) |range| {
+                    if (pn < range.low or pn > range.high) continue;
+                    slot.* = null;
+                    break;
+                } else self.resendReset(rs);
+            }
+        }
+
+        fn resendReset(self: *Self, rs: *Reset) void {
+            rs.packet_number = null;
+            self.pending_reset_count +|= 1;
         }
 
         pub fn processAckedFrames(self: *Self, result: loss_recovery_mod.AckResult) void {
@@ -4560,8 +4583,8 @@ pub fn Connection(comptime max_streams: usize) type {
                         st.last_sent_max_stream_data == m.max_data
                 else
                     false,
-                .reset_stream => |rs| if (self.findReset(rs.stream_id)) |slot|
-                    slot.*.?.queued and slot.*.?.copies == rs.copy
+                .reset_stream => |id| if (self.findReset(id)) |slot|
+                    self.loss.sent.get(slot.*.?.packet_number orelse return false, 2) == null
                 else
                     false,
                 else => false,
@@ -4575,10 +4598,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 .max_streams_bidi => self.pending_max_streams_bidi = self.local_max_streams_bidi,
                 .max_streams_uni => self.pending_max_streams_uni = self.local_max_streams_uni,
                 .max_stream_data => |m| self.streams.get(m.stream_id).?.last_sent_max_stream_data = 0,
-                .reset_stream => |rs| {
-                    self.findReset(rs.stream_id).?.*.?.queued = false;
-                    self.pending_reset_count +|= 1;
-                },
+                .reset_stream => |id| self.resendReset(&self.findReset(id).?.*.?),
                 else => unreachable,
             }
         }
@@ -4600,11 +4620,23 @@ pub fn Connection(comptime max_streams: usize) type {
                     break;
                 }
             }
-            const fi = &table.frame_info[oldest orelse return false];
-            for (fi.frames[0..fi.count]) |info| self.retryControl(info);
             const before = self.sq_tail;
-            _ = self.flushControlPacket(MIN_APP_PROBE_PAYLOAD) catch return false;
-            if (self.pending_reset_count > 0) self.flushPendingResets() catch {};
+            if (oldest) |idx| {
+                const fi = &table.frame_info[idx];
+                for (fi.frames[0..fi.count]) |info| self.retryControl(info);
+                _ = self.flushControlPacket(MIN_APP_PROBE_PAYLOAD) catch return false;
+                return self.sq_tail != before;
+            }
+            // The RESET_STREAM that was sent the longest ago.
+            var reset: ?*Reset = null;
+            for (&self.resets) |*slot| {
+                const rs = if (slot.*) |*rs| rs else continue;
+                const pn = rs.packet_number orelse continue;
+                if (reset) |other| if (pn > other.packet_number.?) continue;
+                reset = rs;
+            }
+            self.resendReset(reset orelse return false);
+            self.flushPendingResets() catch {};
             return self.sq_tail != before;
         }
 
@@ -6292,11 +6324,9 @@ pub fn Connection(comptime max_streams: usize) type {
             if (fpos < MIN_APP_PROBE_PAYLOAD)
                 fpos += frame.encodeFrame(self.pkt_scratch[fpos..], .{ .padding = MIN_APP_PROBE_PAYLOAD - fpos });
             var fi = loss_recovery_mod.SentFrameInfo{};
-            fi.frames[0] = .{ .reset_stream = .{ .stream_id = rs.stream_id, .copy = rs.copies +% 1 } };
+            fi.frames[0] = .{ .reset_stream = rs.stream_id };
             fi.count = 1;
-            _ = try self.sendShortHeaderPacket(fpos, fi, true);
-            rs.copies +%= 1;
-            rs.queued = true;
+            rs.packet_number = try self.sendShortHeaderPacket(fpos, fi, true);
         }
 
         /// Take over the resets of the streams and queue a RESET_STREAM for each one
@@ -6304,18 +6334,18 @@ pub fn Connection(comptime max_streams: usize) type {
         /// slot, until one is acknowledged.
         fn flushPendingResets(self: *Self) !void {
             var left: u8 = 0;
+            var free: usize = 0; // no entry before it is free
             var it = self.streams.iter();
             while (it.next()) |st| {
                 const pr = st.pending_reset orelse continue;
                 // A receive-only stream has no sending side to reset (RFC 9000 §19.4).
                 if (!self.receiveOnly(st.id)) {
-                    const free = for (&self.resets) |*slot| {
-                        if (slot.* == null) break slot;
-                    } else {
+                    while (free < max_streams and self.resets[free] != null) free += 1;
+                    if (free == max_streams) {
                         left +|= 1;
                         continue;
-                    };
-                    free.* = .{ .stream_id = st.id, .error_code = pr.error_code, .final_size = pr.final_size };
+                    }
+                    self.resets[free] = .{ .stream_id = st.id, .error_code = pr.error_code, .final_size = pr.final_size };
                 }
                 st.pending_reset = null;
                 self.closeIfDone(st);
@@ -6328,16 +6358,17 @@ pub fn Connection(comptime max_streams: usize) type {
             var refused: ?anyerror = null;
             for (&self.resets) |*slot| {
                 const rs = if (slot.*) |*rs| rs else continue;
-                if (rs.queued) continue;
-                self.queueResetStream(rs) catch |err| {
-                    left +|= 1;
+                if (rs.packet_number != null) continue;
+                // What refuses one refuses the others as well.
+                if (refused == null) self.queueResetStream(rs) catch |err| {
                     refused = err;
                 };
+                if (refused != null) left +|= 1;
             }
             self.pending_reset_count = left;
             const err = refused orelse return;
             // Nothing else may be in flight to bring us back here.
-            if (self.pto_deadline_ns == null and self.app_keys != null) self.armPto();
+            if (self.pto_deadline_ns == null) self.armPto();
             return err;
         }
 

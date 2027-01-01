@@ -53,8 +53,7 @@ pub const FrameInfo = union(enum) {
     max_stream_data: struct { stream_id: u62, max_data: u62 },
     max_streams_bidi: u62,
     max_streams_uni: u62,
-    /// `copy` counts how often this RESET_STREAM was queued.
-    reset_stream: struct { stream_id: u62, copy: u32 },
+    reset_stream: u62,
     connection_close,
 };
 
