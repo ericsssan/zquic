@@ -1962,6 +1962,10 @@ pub fn Connection(comptime max_streams: usize) type {
                                             const slow = self.idle_probe_ns +| SLOW_PROBE_INTERVAL_NS;
                                             if (self.idle_ping_count < MAX_IDLE_PTO_PROBES or now_ns >= slow) {
                                                 if (!self.probeFlowCredit()) self.queuePing() catch {};
+                                                // Packets this old have left the path. If they still
+                                                // counted, the probes would fill the congestion window.
+                                                if (self.idle_ping_count == MAX_IDLE_PTO_PROBES)
+                                                    self.loss.releaseInflight(now_ns -| SLOW_PROBE_INTERVAL_NS);
                                                 self.idle_ping_count = @min(self.idle_ping_count + 1, MAX_IDLE_PTO_PROBES);
                                                 self.idle_probe_ns = now_ns;
                                             } else {

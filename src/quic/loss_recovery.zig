@@ -714,6 +714,16 @@ pub const LossRecovery = struct {
         return earliest;
     }
 
+    /// Stop counting packets sent up to `sent_ns` as in flight. They stay in the
+    /// table, so an ACK or a loss of one is still noticed.
+    pub fn releaseInflight(self: *LossRecovery, sent_ns: i64) void {
+        for (&self.sent.slots) |*slot| {
+            if (!slot.valid or !slot.in_flight or slot.sent_ns > sent_ns) continue;
+            slot.in_flight = false;
+            self.bytes_in_flight -|= slot.size;
+        }
+    }
+
     pub fn onPtoFired(self: *LossRecovery) void {
         self.pto_count += 1;
     }

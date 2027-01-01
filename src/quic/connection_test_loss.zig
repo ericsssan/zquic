@@ -1838,7 +1838,7 @@ test "loss: probes without stream data go on, rarely once the budget is used up,
             last = r.now;
         }
         try testing.expect(sent > 30 and sent < 40);
-        try testing.expect(gap >= 5_000_000_000);
+        try testing.expect(gap >= 5_000_000_000 and gap < 5_100_000_000);
         try testing.expectEqual(idle, c.idle_deadline_ns.?);
         try testing.expectEqual(@as(u8, 30), c.idle_ping_count);
         try ackPacket(c, c.hot.tx_pn[2] - 1);
@@ -1859,4 +1859,36 @@ test "loss: a lost PING is not sent again" {
     }
     try ackPacket(c, c.hot.tx_pn[2] - 1);
     try testing.expectEqual(@as(usize, 0), c.sendQueueLen());
+}
+
+test "loss: unanswered probes do not fill the congestion window" {
+    for ([_]bool{ true, false }) |credit| {
+        const r = try Receiver.create(testing.io);
+        defer r.destroy();
+        const c = &r.conn;
+        c.pmtud_next_probe_ns = std.math.maxInt(i64);
+        c.handshake_confirmed = true;
+        c.idle_timeout_i64 = 0;
+        var wire: [1500]u8 = undefined;
+        if (credit) {
+            c.pending_max_data = true;
+            try c.flushControlFrames();
+        } else try c.queuePing();
+        try testing.expect(c.send(&wire, r.now) > 0);
+        const size = c.loss.bytes_in_flight;
+        var sent: usize = 0;
+        while (sent < 600) {
+            r.now = c.nextTimeout().?;
+            c.tick(r.now);
+            while (c.send(&wire, r.now) > 0) sent += 1;
+        }
+        try testing.expect(sent * size > c.congestion.cwnd);
+        try testing.expect(c.loss.bytes_in_flight <= 2 * (size + 21));
+
+        // New data goes out at once, and the ACK of it finds the lost frame.
+        try c.streamSend(1, "abc", false);
+        try testing.expect(c.send(&wire, r.now) > 0);
+        try ackPacket(c, c.hot.tx_pn[2] - 1);
+        try testing.expectEqual(credit, c.pending_max_data);
+    }
 }

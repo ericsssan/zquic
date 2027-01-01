@@ -49,6 +49,7 @@ const Pair = struct {
     acks: usize = 0,
     max_stream_data: usize = 0,
     retired: usize = 0,
+    pings: usize = 0,
     /// Length of the 1-RTT CRYPTO data at offset 0.
     ticket_len: usize = 0,
 
@@ -157,6 +158,7 @@ const Pair = struct {
             switch (f.frame) {
                 .path_challenge, .path_response => validates = true,
                 .ack => p.acks += 1,
+                .ping => p.pings += 1,
                 .max_stream_data => p.max_stream_data += 1,
                 .retire_connection_id => p.retired += 1,
                 .crypto => |c| {
@@ -288,6 +290,24 @@ test "CID rotation: a full queue and a full retransmission list still make progr
     p.server.tick(p.now);
     try p.drain();
     try p.expectStream(1, 12_800);
+}
+
+test "CID rotation: a queued PING is kept, also when it cannot be rebuilt yet" {
+    const io = testing.io;
+    const p = try Pair.established(io);
+    defer p.destroy();
+    try p.server.queuePing();
+    try p.rotate(1, 8, CLIENT_ADDR, io);
+
+    // The address limit has no room for the new packet.
+    p.server.path_validated = false;
+    p.server.bytes_unvalidated_recv = 10;
+    p.server.bytes_unvalidated_sent = 30;
+    var buf: [1500]u8 = undefined;
+    try testing.expectEqual(@as(usize, 0), p.server.send(&buf, p.now));
+    p.server.path_validated = true;
+    try p.drain();
+    try testing.expectEqual(@as(usize, 1), p.pings);
 }
 
 test "CID rotation: a retransmission is split when the new ID is longer" {
