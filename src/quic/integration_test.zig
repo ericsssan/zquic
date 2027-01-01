@@ -867,6 +867,43 @@ test "pair: 0-RTT early data accepted by server" {
     try testing.expectEqualSlices(u8, &payload, recv_buf[0..received]);
 }
 
+test "pair: 0-RTT early data is sent again when the end or all of it is lost" {
+    const io = std.testing.io;
+    const testing = std.testing;
+    const ticket_key: [32]u8 = @splat(0x24);
+    const ticket = try earlyDataTicket(&ticket_key, io);
+
+    for ([_]usize{ 0, 2 }) |arrive| {
+        var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 9204 });
+        sim.now_ns = @truncate(std.Io.Clock.awake.now(io).nanoseconds);
+        var server = try Connection(16).accept(.{ .ticket_key = &ticket_key }, io);
+        defer server.deinit();
+        server.current_time_ns = sim.now_ns;
+        var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true, .session_ticket = ticket }, io);
+        defer client.deinit();
+        client.current_time_ns = sim.now_ns;
+
+        const payload: [1000]u8 = @splat(0xEE);
+        for (0..arrive) |_| try client.streamSend(0, &payload, false);
+        sim.drainEndpointSend(&client, .c2s);
+        sim.config.outage_from_ns = sim.now_ns;
+        sim.config.outage_until_ns = sim.now_ns + 1;
+        for (arrive..4) |n| try client.streamSend(0, &payload, n == 3);
+        sim.drainEndpointSend(&client, .c2s);
+        try testing.expectEqual(client.sq_head, client.sq_tail);
+
+        try testing.expect(try sim.runPairHandshake(&client, &server, io));
+        try testing.expect(server.tls_state.server.accept_early_data);
+        var buf: [5000]u8 = undefined;
+        try testing.expectEqual(arrive * payload.len, server.streamRecv(0, &buf));
+
+        // The application sends nothing more.
+        try sim.runPairFor(&client, &server, io, 1_000_000_000);
+        try testing.expectEqual((4 - arrive) * payload.len, server.streamRecv(0, &buf));
+        try testing.expect(server.streamFinished(0));
+    }
+}
+
 test "pair: 0-RTT early data survives 15% packet loss" {
     const io = std.testing.io;
     const testing = std.testing;

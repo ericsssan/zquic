@@ -340,6 +340,9 @@ pub const SentPacketTable = struct {
             if (found >= to_find) break; // early exit: all valid slots for this epoch visited
             if (!slot.valid or slot.epoch != epoch) continue; // per packet number space
             found += 1;
+            // RFC 9002 §6.1: only a packet sent before an acknowledged one can be
+            // lost. A later one is still on its way, however old it is.
+            if (slot.pn > largest_acked) continue;
 
             // Packet threshold: pn + K_PACKET_THRESHOLD <= largest_acked
             const pkt_threshold_lost = slot.pn + K_PACKET_THRESHOLD <= largest_acked;
@@ -859,19 +862,39 @@ test "loss_detection: time threshold — old packet detected as lost" {
     const testing = std.testing;
     var lr = LossRecovery.init();
 
-    // Send pn=1000 at time 0; pn=1 not sent (not in table)
     lr.onPacketSent(1000, 0, 1200, true, 0, 0, .{});
 
-    // ACK pn=1 (not in table — no RTT update, initial values used)
-    // Initial smoothed_rtt = 333ms, time_threshold ≈ 375ms
-    // now_ns = 400ms > threshold → pn=1000 lost by time threshold
-    const ranges = [_]AckedRange{.{ .low = 1, .high = 1 }};
-    const result = lr.onAckReceived(1, 0, &ranges, 0, 400_000_000, 25_000_000);
+    // pn 1001 is not in the table, so the RTT stays at its initial 333 ms and the
+    // time threshold is about 375 ms.
+    const ranges = [_]AckedRange{.{ .low = 1001, .high = 1001 }};
+    const result = lr.onAckReceived(1001, 0, &ranges, 0, 400_000_000, 25_000_000);
 
-    // pn 1000 + 3 = 1003 > 1 (packet threshold not met)
-    // elapsed = 400ms >= ~375ms (time threshold met)
+    // pn 1000 + 3 > 1001: only the time threshold applies.
     try testing.expectEqual(@as(u32, 1), result.newly_lost);
     try testing.expectEqual(@as(u32, 0), result.newly_acked);
+}
+
+test "loss_detection: a packet sent after the largest acknowledged one is not lost" {
+    const testing = std.testing;
+    var lr = LossRecovery.init();
+    const ms: i64 = 1_000_000;
+
+    // A first round trip of 0.1 ms: the time threshold is 1 ms.
+    lr.onPacketSent(1, 2, 1200, true, 0, 0, .{});
+    const first = [_]AckedRange{.{ .low = 1, .high = 1 }};
+    _ = lr.onAckReceived(1, 0, &first, 2, @divTrunc(ms, 10), 0);
+
+    // The path gets slower. An ACK without pn 2 arrives while it is on its way.
+    lr.onPacketSent(2, 2, 1200, true, ms, ms, .{});
+    const without = lr.onAckReceived(1, 0, &first, 2, 4 * ms, 0);
+    try testing.expectEqual(@as(u32, 0), without.newly_lost);
+    try testing.expectEqual(@as(u64, 1200), lr.bytes_in_flight);
+
+    // Its own ACK counts, and gives the new round trip time.
+    const second = [_]AckedRange{.{ .low = 1, .high = 2 }};
+    const acked = lr.onAckReceived(2, 0, &second, 2, 5 * ms, 0);
+    try testing.expectEqual(@as(u32, 1), acked.newly_acked);
+    try testing.expectEqual(@as(u64, 4 * 1_000_000), lr.rtt.latest_rtt);
 }
 
 test "pto: deadline is null when no ack-eliciting packets in flight" {
