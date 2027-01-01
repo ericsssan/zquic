@@ -2537,6 +2537,27 @@ fn deliverAckFrom(r: *Receiver, pn: u32, low: u64) !void {
     try r.deliver(pn, &.{.{ .ack = ack }}, testing.io);
 }
 
+test "sent table: what is due together with a PTO pushes nothing out, except HANDSHAKE_DONE" {
+    for ([_]bool{ false, true }) |handshake_done| {
+        const r = try Control.fullTable(.ping);
+        defer r.destroy();
+        const c = &r.conn;
+        const first = c.loss.sent.slots[c.loss.sent.oldestIfFull(2).?].pn;
+        c.pmtud_next_probe_ns = 0;
+        c.peer_max_udp_payload = 1452;
+        c.pending_new_session_ticket = true;
+        for (&c.cid_retirements, 10..) |*slot, seq| slot.* = .{ .seq = @intCast(seq) };
+        c.pending_handshake_done = handshake_done;
+        r.now = @max(r.now, c.pto_deadline_ns.?);
+        c.tick(r.now);
+        while (c.sendQueueLen() > 0) : (r.now += 1_000_000) _ = try Control.drain(r);
+        // The PING of the PTO, and HANDSHAKE_DONE.
+        const probes = @as(u64, 1) + @intFromBool(handshake_done);
+        try testing.expectEqual(first + probes, c.loss.sent.slots[c.loss.sent.oldestIfFull(2).?].pn);
+        try testing.expect(!c.pending_handshake_done and c.pending_new_session_ticket);
+    }
+}
+
 test "sent table: an ACK sends the control frames that waited" {
     for (std.enums.values(Control)) |kind| {
         errdefer std.debug.print("frame: {s}\n", .{@tagName(kind)});

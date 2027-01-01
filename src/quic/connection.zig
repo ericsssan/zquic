@@ -817,7 +817,7 @@ pub fn Connection(comptime max_streams: usize) type {
 
         // Pending retransmit flags
         pending_handshake_done: bool,
-        /// The PTO fired in this tick(): what is queued is a probe.
+        /// The PTO fired: what is queued now is a probe.
         probing: bool = false,
         /// Packet number of the most recently sent HANDSHAKE_DONE (epoch 2).
         /// Non-null while the packet is still in the sent table (not yet ACKed).
@@ -1797,7 +1797,7 @@ pub fn Connection(comptime max_streams: usize) type {
             return self.loss.sent.used(2) + self.sendQueueLen();
         }
 
-        /// Only probes are queued now.
+        /// Only probes are queued now, and a PATH_RESPONSE, which then takes no slot.
         fn sentTableFull(self: *const Self) bool {
             return self.openPackets() >= loss_recovery_mod.SentPacketTable.EPOCH_SIZES[2];
         }
@@ -1919,7 +1919,6 @@ pub fn Connection(comptime max_streams: usize) type {
                 if (self.pto_deadline_ns) |d| {
                     if (now_ns >= d) {
                         self.loss.onPtoFired();
-                        self.probing = true;
                         if (self.hot.state == .established) {
                             // RFC 9001 §4.1.2: server MUST retransmit HANDSHAKE_DONE until ACKed.
                             // Normal loss detection (packet/time threshold) cannot detect a lost
@@ -1931,11 +1930,9 @@ pub fn Connection(comptime max_streams: usize) type {
                             // The idle_ping_count guard ensures a permanently-silent peer
                             // (e.g. no network path) cannot prevent idle-timeout via endless retransmits.
                             // Retransmit HANDSHAKE_DONE until its ACK is received.
-                            // We don't check the sent table here because the slot can be
-                            // evicted (ring buffer wraps after 128 epoch-2 packets) — if
-                            // we relied on in_table, HSDONE would silently stop being
-                            // retransmitted once 128 post-handshake packets are sent.
-                            // Instead, processAckedFrames clears handshake_done_pn when
+                            // We don't check the sent table here because a probe can push
+                            // the packet out of a full one, and HSDONE would silently stop
+                            // being retransmitted. Instead, processAckedFrames clears handshake_done_pn when
                             // the ACK arrives; non-null means "sent but not yet ACKed".
                             if (self.config.is_server and !self.pending_handshake_done) {
                                 if (self.handshake_done_pn != null) {
@@ -1957,6 +1954,7 @@ pub fn Connection(comptime max_streams: usize) type {
                                 }
                             }
                             self.flushCidRetirements();
+                            self.probing = true;
                             // The MTU check of a validated address has its own timer
                             // and does not hold back data.
                             if (self.pending_path_challenge != null and !self.path_mtu_check) {
@@ -2008,6 +2006,8 @@ pub fn Connection(comptime max_streams: usize) type {
                                     }
                                 }
                             }
+                            self.flushHandshakeDone() catch {};
+                            self.probing = false;
                         } else {
                             // During handshake: flush pending buffered HS data first (covers the case
                             // where amplification limit blocked the initial Handshake send), then
@@ -2148,10 +2148,6 @@ pub fn Connection(comptime max_streams: usize) type {
                 } else |_| {}
             }
 
-            // Here, and not with the other control frames below, it can be a probe.
-            self.flushHandshakeDone() catch {};
-            self.probing = false;
-
             self.closeReadStreams();
 
             // Flush pending stream resets (fast-path: skip scan when nothing is pending).
@@ -2185,7 +2181,7 @@ pub fn Connection(comptime max_streams: usize) type {
         /// flow control limits (RFC 9000 §4.1). It grows when the peer raises them.
         /// It is 0 for a stream that streamSend() would refuse to open, and for a
         /// unidirectional stream of the peer. The congestion
-        /// window and the send buffer can still refuse a write.
+        /// window, the sent table and the send buffer can still refuse a write.
         pub fn streamSendCredit(self: *Self, stream_id: u62) u64 {
             const stream_credit = if (self.receiveOnly(stream_id))
                 0

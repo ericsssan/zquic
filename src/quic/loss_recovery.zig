@@ -1225,7 +1225,7 @@ test "frame_info: MAX_LOSS_EVENTS caps lost_frames output" {
     var lr = LossRecovery.init();
 
     // Send enough packets so that MAX_LOSS_EVENTS+1 are lost by pkt threshold.
-    // Use epoch 2 (1-RTT, 128 slots) to have enough capacity for N=68 packets.
+    // Use epoch 2 (1-RTT), which has room for N=68 packets.
     const N: u64 = MAX_LOSS_EVENTS + 4; // 68
     var pn: u64 = 0;
     while (pn < N) : (pn += 1) {
@@ -1308,9 +1308,7 @@ test "frame_info: ring buffer eviction preserves new packet frame info" {
 }
 
 test "sent_table: 128 concurrent unacked packets coexist without eviction" {
-    // Verify that 128 packets (the 1-RTT epoch region size) can be tracked
-    // simultaneously without any eviction occurring due to slot collision.
-    // Use epoch 2 (1-RTT) which has 128 slots.
+    // 1-RTT packets have more slots than that, so none pushes out another.
     const testing = std.testing;
     var lr = LossRecovery.init();
 
@@ -1320,7 +1318,7 @@ test "sent_table: 128 concurrent unacked packets coexist without eviction" {
         lr.onPacketSent(pn, 2, 1200, true, @as(i64, @intCast(pn)) * 1000, @as(i64, @intCast(pn)) * 1000, .{});
     }
 
-    // All 128 must still be present (no eviction for pn < region size)
+    // All 128 must still be present
     pn = 0;
     while (pn < 128) : (pn += 1) {
         try testing.expect(lr.sent.get(pn, 2) != null);
