@@ -1735,12 +1735,13 @@ pub fn Connection(comptime max_streams: usize) type {
         /// Returns the nanosecond deadline when `tick()` must be called,
         /// or null if no timer is active.  Includes the pacing deadline when
         /// the send queue is non-empty so the event loop wakes to drain it.
-        /// A closed connection needs no more timers. After close() it is null until the
-        /// next send(), receive() or tick().
+        /// A closed connection needs no more timers. After close() it is the time of the
+        /// last receive() or tick(), so due at once, until the next send(), receive() or
+        /// tick() starts the closing period.
         pub fn nextTimeout(self: *const Self) ?i64 {
             if (self.hot.state == .closed) return null;
             // tick() looks at no other timer once the connection is closed.
-            if (self.isClosed()) return self.drain_deadline_ns;
+            if (self.isClosed()) return self.drain_deadline_ns orelse self.current_time_ns;
             const idle = self.idle_deadline_ns orelse std.math.maxInt(i64);
             const pto = self.pto_deadline_ns orelse std.math.maxInt(i64);
             const drain = self.drain_deadline_ns orelse std.math.maxInt(i64);
@@ -2329,7 +2330,7 @@ pub fn Connection(comptime max_streams: usize) type {
         /// a UTF-8 character boundary.
         ///
         /// Call send() next. The closing period (3 PTOs) starts at the first send(),
-        /// receive() or tick() after this, and nextTimeout() is null until then.
+        /// receive() or tick() after this, and nextTimeout() is due at once until then.
         ///
         /// Nothing but CONNECTION_CLOSE is sent from now on (RFC 9000 §10.2.1): packets
         /// that are still queued are dropped, and lost data is not sent again. To let

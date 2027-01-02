@@ -2857,7 +2857,9 @@ test "end: close() after a quiet time still sends CONNECTION_CLOSE, and the peri
                 .past_idle_timeout => r.now = c.idle_deadline_ns.? + 1,
             }
             try c.close(0, true, "");
-            try testing.expectEqual(@as(?i64, null), c.nextTimeout());
+            // Due at once: the period has not started.
+            try testing.expectEqual(@as(?i64, c.current_time_ns), c.nextTimeout());
+            try testing.expect(c.nextTimeout().? <= r.now);
             switch (first) {
                 .send => {},
                 .tick => c.tick(r.now),
@@ -2881,6 +2883,46 @@ test "end: close() after a quiet time still sends CONNECTION_CLOSE, and the peri
             c.tick(end + 60_000_000_000);
             try testing.expectEqual(null, c.pollEvent());
         }
+    }
+}
+
+test "end: a loop that wakes only for nextTimeout() sends CONNECTION_CLOSE and gets to the end" {
+    // Both end the connection in a call that is not told the time.
+    for ([_]enum { close, error_in_stream_send }{ .close, .error_in_stream_send }) |how| {
+        errdefer std.debug.print("{s}\n", .{@tagName(how)});
+        const r = try quietServer(testing.io);
+        defer r.destroy();
+        const c = &r.conn;
+        var out: [1500]u8 = undefined;
+        try r.deliverAny(0, &.{.ping}, testing.io);
+        while (c.send(&out, r.now) > 0) {}
+        r.now += 1_000_000_000;
+        switch (how) {
+            .close => try c.close(0, true, ""),
+            .error_in_stream_send => {
+                // The last packet that the key may encrypt, with a key update under way.
+                c.key_update_pending = true;
+                c.app_tx_pkts = crypto.confidentialityLimit(c.tls_state.negotiatedCipher()) - 1;
+                try c.streamSend(1, "abc", false);
+            },
+        }
+        try testing.expectEqual(conn_mod.ConnState.closing, c.hot.state);
+        while (c.pollEvent()) |_| {}
+
+        var wakes: usize = 0;
+        var datagrams: usize = 0;
+        while (c.nextTimeout()) |due| {
+            wakes += 1;
+            try testing.expect(wakes <= 2);
+            r.now = @max(r.now, due);
+            c.tick(r.now);
+            if (c.nextTimeout()) |next| try testing.expect(next > r.now);
+            while (c.send(&out, r.now) > 0) datagrams += 1;
+        }
+        try testing.expectEqual(@as(usize, 2), wakes);
+        try testing.expectEqual(@as(usize, 1), datagrams);
+        try testing.expectEqual(conn_mod.ConnState.closed, c.hot.state);
+        try testing.expect(c.pollEvent().? == .connection_closed);
     }
 }
 
