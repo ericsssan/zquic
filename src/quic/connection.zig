@@ -3299,7 +3299,9 @@ pub fn Connection(comptime max_streams: usize) type {
 
         fn processFramesInner(self: *Self, plaintext: []const u8, epoch: u8, io: ?std.Io, is_zero_rtt: bool, dcid: []const u8) !void {
             var pos: usize = 0;
-            while (pos < plaintext.len) {
+            // A frame can end the connection. The ones behind it in the packet are
+            // ignored: a HANDSHAKE_DONE or the last CRYPTO would establish it again.
+            while (pos < plaintext.len and !self.isClosed()) {
                 // RFC 9000 §12.4: a malformed frame MUST trigger FRAME_ENCODING_ERROR.
                 const fr = frame.parseFrame(plaintext[pos..]) catch {
                     return error.FrameEncodingError;
@@ -3343,8 +3345,6 @@ pub fn Connection(comptime max_streams: usize) type {
                         // RFC 9000 §19.20: HANDSHAKE_DONE is only sent by the server.
                         // A server-role endpoint must never receive it.
                         if (self.config.is_server) return error.ProtocolViolation;
-                        // After a CONNECTION_CLOSE in the same packet.
-                        if (self.isClosed()) continue;
                         // Client may already be in .established from TLS completion;
                         // only push .connected if not already established.
                         if (self.hot.state != .established) {

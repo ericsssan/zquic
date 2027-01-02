@@ -383,6 +383,50 @@ test "close: before a Handshake packet, the reason goes only in the Handshake pa
     try testing.expectEqual(@as(?usize, 0), client.initial_close_reason_len);
 }
 
+test "close: the end of the handshake behind a CONNECTION_CLOSE in the same packet is ignored" {
+    const io = std.testing.io;
+    for ([_]bool{ false, true }) |to_server| for ([_]bool{ false, true }) |with_close| {
+        errdefer std.debug.print("to server {}, with CONNECTION_CLOSE {}\n", .{ to_server, with_close });
+        var server = try Connection(16).accept(.{}, io);
+        defer server.deinit();
+        server.current_time_ns = NOW;
+        var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
+        defer client.deinit();
+        client.current_time_ns = NOW;
+        var buf: [1500]u8 = undefined;
+        while (true) {
+            const n = client.send(&buf, NOW);
+            if (n == 0) break;
+            try server.receive(buf[0..n], CLIENT_ADDR, NOW, 0, io);
+        }
+        if (to_server) {
+            while (true) {
+                const n = server.send(&buf, NOW);
+                if (n == 0) break;
+                try client.receive(buf[0..n], SERVER_ADDR, NOW, 0, io);
+            }
+        } else {
+            var hello: [1500]u8 = undefined;
+            const len = frame.encodeFrame(&hello, .{ .crypto = .{ .offset = 0, .data = server.crypto_send_saved[0][0..server.crypto_send_saved_len[0]] } });
+            const scid = server.ourScidBytes();
+            @memcpy(client.peer_initial_scid[0..scid.len], scid);
+            client.peer_initial_scid_len = @intCast(scid.len);
+            client.peer_initial_scid_set = true;
+            try client.processFrames(hello[0..len], 0, io);
+        }
+        // The last handshake message of the other end, as one Handshake packet.
+        const from = if (to_server) &client else &server;
+        const to = if (to_server) &server else &client;
+        try testing.expectEqual(conn_mod.ConnState.handshake, to.hot.state);
+        var plain: [4096]u8 = undefined;
+        var len: usize = 0;
+        if (with_close) len = frame.encodeFrame(&plain, .{ .connection_close = .{ .error_code = 0, .frame_type = 0, .reason = "", .is_app = false } });
+        len += frame.encodeFrame(plain[len..], .{ .crypto = .{ .offset = 0, .data = from.crypto_send_saved[1][0..from.crypto_send_saved_len[1]] } });
+        try to.processFrames(plain[0..len], 1, io);
+        try testing.expectEqual(if (with_close) conn_mod.ConnState.draining else .established, to.hot.state);
+    };
+}
+
 test "close: a truncated frame is FRAME_ENCODING_ERROR (0x07)" {
     try testing.expectEqual(@as(u62, 0x07), Connection(16).transportErrorCode(error.BufferTooShort));
 }
