@@ -615,14 +615,16 @@ test "close: drain timer in tick transitions to closed" {
     try testing.expectEqual(@as(?i64, null), conn.drain_deadline_ns);
 }
 
-test "close: draining state suppresses send()" {
+test "close: draining and closed states suppress send()" {
     const testing = std.testing;
     const io = std.testing.io;
     var conn = try Connection(16).accept(.{}, io);
     try conn.enqueueSend(&[_]u8{0x01});
-    conn.hot.state = .draining;
     var out: [8]u8 = undefined;
-    try testing.expectEqual(@as(usize, 0), conn.send(&out, 0));
+    for ([_]conn_mod.ConnState{ .draining, .closed }) |state| {
+        conn.hot.state = state;
+        try testing.expectEqual(@as(usize, 0), conn.send(&out, 0));
+    }
 }
 
 test "close: nextTimeout includes drain_deadline" {

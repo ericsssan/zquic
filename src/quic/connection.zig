@@ -1500,8 +1500,8 @@ pub fn Connection(comptime max_streams: usize) type {
         /// The datagram goes to `sendAddr()`.
         pub fn send(self: *Self, out: []u8, now_ns: i64) usize {
             self.armHandshakeDeadline(now_ns);
-            // RFC 9000 §10.2: draining state — must not send anything.
-            if (self.hot.state == .draining) return 0;
+            // RFC 9000 §10.2: nothing is sent while draining, nor after the end.
+            if (self.hot.state == .draining or self.hot.state == .closed) return 0;
             // Data read since the last receive() or tick() can have made credit
             // due. No timer would send it, and a peer that waits for it sends nothing.
             if (self.sq_head == self.sq_tail and self.hot.state == .established)
@@ -1632,14 +1632,10 @@ pub fn Connection(comptime max_streams: usize) type {
 
         /// The handshake ran out of time: close without sending anything more.
         fn abandonHandshake(self: *Self) void {
-            self.hot.state = .closed;
-            self.sq_head = self.sq_tail;
-            self.bytes_queued = 0;
+            self.endConnection(.closed);
             self.crypto_pending_retx_count = 0;
             self.tls_pending_hs_len = 0;
             self.tls_pending_hs_offset = 0;
-            self.idle_deadline_ns = null;
-            self.disarmLossTimers();
             self.events.push(.{ .connection_closed = .{ .error_code = 0, .is_app = false, .handshake_timed_out = true } });
         }
 
@@ -1855,8 +1851,7 @@ pub fn Connection(comptime max_streams: usize) type {
             // Drain timer: closing/draining → closed.
             if (self.drain_deadline_ns) |d| {
                 if (now_ns >= d) {
-                    self.hot.state = .closed;
-                    self.drain_deadline_ns = null;
+                    self.endConnection(.closed);
                     self.events.push(.{ .connection_closed = .{ .error_code = 0, .is_app = false } });
                 }
             }
@@ -1864,9 +1859,7 @@ pub fn Connection(comptime max_streams: usize) type {
             // Idle timeout → closed (RFC 9000 §10.1).
             if (self.idle_deadline_ns) |d| {
                 if (now_ns >= d) {
-                    self.hot.state = .closed;
-                    self.idle_deadline_ns = null;
-                    self.path_validation_deadline_ns = null;
+                    self.endConnection(.closed);
                     self.events.push(.idle_timed_out);
                 }
             }
@@ -2345,9 +2338,7 @@ pub fn Connection(comptime max_streams: usize) type {
             if (self.hot.state == .closing or
                 self.hot.state == .draining or
                 self.hot.state == .closed) return;
-            self.hot.state = .closing;
-            self.disarmLossTimers();
-            self.dropSendQueue();
+            self.endConnection(.closing);
 
             // Serialize CONNECTION_CLOSE into the persistent frame buffer. The other
             // fields of the frame take at most 12 bytes.
@@ -2362,11 +2353,6 @@ pub fn Connection(comptime max_streams: usize) type {
                 .is_app = is_app,
             } };
             self.closing_frame_len = frame.encodeFrame(&self.closing_frame_buf, cc_frame);
-
-            // Drain deadline: now + 3 × PTO.
-            const pto = self.loss.rtt.ptoBase(self.cached_max_ack_delay_ns);
-            const pto3 = @min(pto *| 3, @as(u64, std.math.maxInt(i64)));
-            self.drain_deadline_ns = self.current_time_ns +| @as(i64, @intCast(pto3));
 
             // Queue the CONNECTION_CLOSE frame.
             self.queueConnectionClose() catch {};
@@ -3074,7 +3060,7 @@ pub fn Connection(comptime max_streams: usize) type {
             // of all resets are silently dropped (#131).
             if (self.isPnDuplicate(2, pn)) {
                 if (data.len >= 21 and self.checkStatelessResetToken(data[data.len - 16 ..][0..16])) {
-                    self.hot.state = .closed;
+                    self.endConnection(.closed);
                     self.events.push(.{ .connection_closed = .{ .error_code = 0, .is_app = false } });
                     std.log.scoped(.quic).info("[SRST] stateless reset received", .{});
                     return data.len;
@@ -3142,7 +3128,7 @@ pub fn Connection(comptime max_streams: usize) type {
                         }
                         if (!old_ok) {
                             if (data.len >= 21 and self.checkStatelessResetToken(&saved_tail)) {
-                                self.hot.state = .closed;
+                                self.endConnection(.closed);
                                 self.events.push(.{ .connection_closed = .{ .error_code = 0, .is_app = false } });
                                 std.log.scoped(.quic).info("[SRST] stateless reset received", .{});
                             } else {
@@ -3159,7 +3145,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 const nonce = crypto.buildNonce(rx_keys.iv, pn);
                 _ = crypto_simd.decryptCached(ctx, nonce, aad, payload) catch {
                     if (data.len >= 21 and self.checkStatelessResetToken(&saved_tail)) {
-                        self.hot.state = .closed;
+                        self.endConnection(.closed);
                         self.events.push(.{ .connection_closed = .{ .error_code = 0, .is_app = false } });
                         std.log.scoped(.quic).info("[SRST] stateless reset received", .{});
                     } else {
@@ -3361,11 +3347,7 @@ pub fn Connection(comptime max_streams: usize) type {
                             self.hot.state != .draining and
                             self.hot.state != .closed)
                         {
-                            self.hot.state = .draining;
-                            self.disarmLossTimers();
-                            const pto = self.loss.rtt.ptoBase(self.cached_max_ack_delay_ns);
-                            const pto3 = @min(pto *| 3, @as(u64, std.math.maxInt(i64)));
-                            self.drain_deadline_ns = self.current_time_ns +| @as(i64, @intCast(pto3));
+                            self.endConnection(.draining);
                             self.events.push(.{ .connection_closed = .{
                                 .error_code = cc.error_code,
                                 .is_app = cc.is_app,
@@ -6603,6 +6585,23 @@ pub fn Connection(comptime max_streams: usize) type {
                 if (!meta.uncounted) self.bytes_unvalidated_sent -|= meta.charged;
                 self.removeQueued(i);
             }
+        }
+
+        /// The connection ends: every way to `.closing`, `.draining` and `.closed` comes
+        /// through here. What is queued is dropped, and no timer stays armed but the
+        /// idle timer and the end of the closing or draining period (3 PTOs, RFC 9000
+        /// §10.2). Once closed, there is none.
+        fn endConnection(self: *Self, state: ConnState) void {
+            self.hot.state = state;
+            self.disarmLossTimers();
+            self.dropSendQueue();
+            if (state == .closed) {
+                self.idle_deadline_ns = null;
+                self.drain_deadline_ns = null;
+                return;
+            }
+            const pto = self.loss.rtt.ptoBase(self.cached_max_ack_delay_ns);
+            self.drain_deadline_ns = self.current_time_ns +| @as(i64, @intCast(@min(pto *| 3, std.math.maxInt(i64))));
         }
 
         /// Drop every queued packet. What they counted against the limit of the peer

@@ -2777,14 +2777,118 @@ test "close: nothing but CONNECTION_CLOSE is sent, and only the drain timer is l
     }
 }
 
-test "close: a queue held back when the peer closes leaves no timer due" {
+/// A server with a full send queue that pacing holds back, and every timer armed.
+fn busyServer() !*Receiver {
     const r = try quietServer(testing.io);
-    defer r.destroy();
+    errdefer r.destroy();
     const c = &r.conn;
+    var out: [1500]u8 = undefined;
+    c.current_time_ns = r.now;
+    try c.streamSend(1, "abc", false);
+    try testing.expect(c.send(&out, r.now) > 0);
+    try c.streamSend(1, "def", true);
     fillSendQueue(c);
+    try testing.expect(c.sendQueueLen() > 200);
     c.congestion.pacing = .{ .rate = 1_000_000, .tokens = 0, .last_refill_ns = r.now - 1_000_000_000 };
+    c.pto_deadline_ns = r.now - 1;
+    c.time_loss_alarm_ns = r.now - 1;
+    c.hsdone_retransmit_deadline_ns = r.now - 1;
+    return r;
+}
+
+/// The connection of `r` has just ended. It sends `closes` datagrams, and nothing more
+/// until its last timer has fired, at which no timer is left.
+fn expectEnded(r: *Receiver, closes: usize) !void {
+    const c = &r.conn;
+    var out: [1500]u8 = undefined;
+    try testing.expect(c.isClosed());
+    try testing.expectEqual(closes, c.sendQueueLen());
+    try testing.expectEqual(@as(u64, 0), c.bytes_queued);
+    for (0..closes) |_| try testing.expect(c.send(&out, r.now) > 0);
+    for (0..3) |_| {
+        try testing.expectEqual(@as(usize, 0), c.send(&out, r.now));
+        try c.close(0, true, ""); // has no effect any more
+        try testing.expectEqual(@as(usize, 0), c.send(&out, r.now));
+        const next = c.nextTimeout() orelse break;
+        try testing.expect(next > r.now);
+        r.now = next;
+        c.tick(r.now);
+    }
+    try testing.expectEqual(conn_mod.ConnState.closed, c.hot.state);
+    try testing.expectEqual(@as(?i64, null), c.nextTimeout());
+}
+
+test "end: close() drops the queue and leaves no timer due" {
+    const r = try busyServer();
+    defer r.destroy();
+    try r.conn.close(0, true, "");
+    try expectEnded(r, 1);
+}
+
+test "end: the closing period drops a CONNECTION_CLOSE that was not sent in time" {
+    const r = try busyServer();
+    defer r.destroy();
+    try r.conn.close(0, true, "");
+    r.now = r.conn.nextTimeout().?;
+    r.conn.tick(r.now);
+    try testing.expectEqual(conn_mod.ConnState.closed, r.conn.hot.state);
+    try expectEnded(r, 0);
+}
+
+test "end: a close from the peer drops the queue and leaves no timer due" {
+    const r = try busyServer();
+    defer r.destroy();
     try r.deliverAny(0, &.{.{ .connection_close = .{ .error_code = 0, .frame_type = 0, .reason = "", .is_app = false } }}, testing.io);
-    try testing.expect(c.isDraining());
-    try testing.expect(c.sendQueueLen() > 0);
-    try testing.expectEqual(c.drain_deadline_ns, c.nextTimeout());
+    try testing.expect(r.conn.isDraining());
+    try expectEnded(r, 0);
+}
+
+test "end: an error drops the queue and leaves no timer due" {
+    const r = try busyServer();
+    defer r.destroy();
+    // Only a server sends HANDSHAKE_DONE: PROTOCOL_VIOLATION.
+    try r.deliverBad(0, 0x0a, &.{.handshake_done}, testing.io);
+    try expectEnded(r, 1);
+}
+
+test "end: the idle timeout drops the queue and leaves no timer due" {
+    const r = try busyServer();
+    defer r.destroy();
+    r.now += 1_000_000;
+    r.conn.idle_deadline_ns = r.now;
+    r.conn.tick(r.now);
+    try testing.expectEqual(conn_mod.ConnState.closed, r.conn.hot.state);
+    try expectEnded(r, 0);
+}
+
+test "end: a stateless reset drops the queue and leaves no timer due" {
+    // The reset is random bytes: it can look like a packet with either key phase, or like
+    // one that was already received.
+    for ([_]enum { same_phase, other_phase, duplicate }{ .same_phase, .other_phase, .duplicate }) |looks_like| {
+        errdefer std.debug.print("{s}\n", .{@tagName(looks_like)});
+        const r = try busyServer();
+        defer r.destroy();
+        const c = &r.conn;
+        const token: [16]u8 = @splat(0x77);
+        c.peer_cid_table[0] = .{ .cid = .{}, .seq = 0, .reset_token = token, .valid = true, .used = true };
+        var wire: [60]u8 = @splat(0x33);
+        const hdr = packet.encodeShortHeader(&wire, &c.local_cid.bytes, 5, looks_like == .other_phase);
+        crypto.applyHeaderProtection(Receiver.keys, &wire[0], wire[hdr - 4 ..][0..4], wire[hdr..][0..16]);
+        wire[wire.len - 16 ..].* = token;
+        if (looks_like == .duplicate) c.markPnReceived(2, 5);
+        try c.receive(&wire, CLIENT_ADDR, r.now, 0, testing.io);
+        try testing.expectEqual(conn_mod.ConnState.closed, c.hot.state);
+        try expectEnded(r, 0);
+    }
+}
+
+test "end: the handshake time limit drops the queue and leaves no timer due" {
+    const r = try busyServer();
+    defer r.destroy();
+    r.conn.handshake_confirmed = false;
+    r.now += 1_000_000;
+    r.conn.handshake_deadline_ns = r.now;
+    r.conn.tick(r.now);
+    try testing.expectEqual(conn_mod.ConnState.closed, r.conn.hot.state);
+    try expectEnded(r, 0);
 }
