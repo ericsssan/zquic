@@ -414,16 +414,9 @@ fn runConnection(
                 // Until the server has acknowledged what we sent, close() would drop
                 // what of it is lost or still queued.
                 const need_ticket = std.mem.eql(u8, testcase, "resumption") or std.mem.eql(u8, testcase, "zerortt");
-                if ((!need_ticket or conn.getSessionTicket() != null) and !hasUnackedData(conn)) {
-                    all_done = true;
-                } else {
-                    // Some servers (e.g. quiche in HTTP/0.9 mode) never send an NST.
-                    // Cap the wait at 1s so connection 2 can still proceed (full HS), and
-                    // so a server that acknowledges nothing more does not hold us up.
-                    const now_wait: i64 = @truncate(std.Io.Clock.awake.now(io).nanoseconds);
-                    if (downloads_done_ns == null) downloads_done_ns = now_wait;
-                    if (now_wait - downloads_done_ns.? >= NST_WAIT_NS) all_done = true;
-                }
+                const waiting = (need_ticket and conn.getSessionTicket() == null) or hasUnackedData(conn);
+                const now_wait: i64 = @truncate(std.Io.Clock.awake.now(io).nanoseconds);
+                if (finalWaitOver(waiting, now_wait, &downloads_done_ns)) all_done = true;
             }
         }
 
@@ -954,6 +947,35 @@ fn hasUnackedData(conn: *Conn) bool {
     var it = conn.streams.iter();
     while (it.next()) |st| if (st.hasUnacked()) return true;
     return false;
+}
+
+/// Whether the client can close after its downloads. `since` is when it began to wait.
+/// Some servers (e.g. quiche in HTTP/0.9 mode) never send an NST. Cap the wait at 1s so
+/// connection 2 can still proceed (full HS), and so a server that acknowledges nothing
+/// more does not hold us up.
+fn finalWaitOver(waiting: bool, now_ns: i64, since: *?i64) bool {
+    if (!waiting) return true;
+    const start = since.* orelse now_ns;
+    since.* = start;
+    return now_ns - start >= NST_WAIT_NS;
+}
+
+test "the client waits for the last ACK before it closes, for at most 1 s" {
+    const conn = try std.testing.allocator.create(Conn);
+    defer std.testing.allocator.destroy(conn);
+    try conn.connectInto(.{ .insecure_skip_server_verification = true }, std.testing.io);
+    defer conn.deinit();
+    try std.testing.expect(!hasUnackedData(conn));
+    const st = (try conn.streams.getOrCreate(0)).?;
+    st.send_offset = 5;
+    try std.testing.expect(hasUnackedData(conn));
+
+    var since: ?i64 = null;
+    try std.testing.expect(!finalWaitOver(hasUnackedData(conn), 100, &since));
+    try std.testing.expect(!finalWaitOver(hasUnackedData(conn), 99 + NST_WAIT_NS, &since));
+    try std.testing.expect(finalWaitOver(hasUnackedData(conn), 100 + NST_WAIT_NS, &since));
+    st.send_acked = 5;
+    try std.testing.expect(finalWaitOver(hasUnackedData(conn), 101, &since));
 }
 
 fn minDeadline(a: ?i64, b: ?i64) ?i64 {

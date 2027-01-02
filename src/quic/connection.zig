@@ -2335,6 +2335,12 @@ pub fn Connection(comptime max_streams: usize) type {
         /// until, for each stream written to, `streams.get(id)` is null or its
         /// `hasUnacked()` is false. Only then has the peer acknowledged all data and
         /// the FIN, unless the stream was reset.
+        ///
+        /// Stop waiting when isClosed() is true (see the connection_closed and
+        /// idle_timed_out events): nothing is acknowledged any more, `hasUnacked()` stays
+        /// true and nextTimeout() can be null. Give the wait a time limit of your own as
+        /// well, and wake up for it: a peer that stays alive but acknowledges nothing
+        /// would hold you for ever.
         pub fn close(self: *Self, error_code: u62, is_app: bool, reason: []const u8) !void {
             if (self.hot.state == .closing or
                 self.hot.state == .draining or
@@ -6599,12 +6605,14 @@ pub fn Connection(comptime max_streams: usize) type {
             }
         }
 
-        /// Drop every queued packet. What they counted against the address limit is free
-        /// again, so CONNECTION_CLOSE can use it.
+        /// Drop every queued packet. What they counted against the limit of the peer
+        /// address is free again, so CONNECTION_CLOSE can use it. A PATH_RESPONSE to
+        /// another address did not count against that limit.
         fn dropSendQueue(self: *Self) void {
             while (self.sq_head != self.sq_tail) : (self.sq_head +%= 1) {
                 const meta = self.sq_meta[self.sq_head & (SEND_QUEUE_DEPTH - 1)];
-                if (!meta.uncounted) self.bytes_unvalidated_sent -|= meta.charged;
+                const to_peer = meta.dest == null or meta.dest.?.eql(self.peer_addr);
+                if (to_peer and !meta.uncounted) self.bytes_unvalidated_sent -|= meta.charged;
             }
             self.bytes_queued = 0;
         }

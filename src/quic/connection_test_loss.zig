@@ -2748,6 +2748,7 @@ test "close: nothing but CONNECTION_CLOSE is sent, and only the drain timer is l
         try testing.expect(c.sendQueueLen() > 200);
         c.current_time_ns = r.now;
         try c.close(5, true, "bye");
+        try testing.expectEqual(@as(u64, 0), c.bytes_queued);
         const only_close = c.closing_frame_len;
         const n = c.send(&out, r.now);
         try testing.expect(n > 0 and n < only_close + 40);
@@ -2756,9 +2757,11 @@ test "close: nothing but CONNECTION_CLOSE is sent, and only the drain timer is l
         c.zero_rtt_keys = Receiver.keys;
         try testing.expectError(error.StreamNotWritable, c.streamSend(1, "ghi", false));
         c.pending_max_data = true;
-        c.flushControlFrames() catch {};
-        c.resetStream(1, 0) catch {};
-        c.queuePing() catch {};
+        try testing.expectError(error.ConnectionClosed, c.flushControlFrames());
+        try testing.expectError(error.ConnectionClosed, c.queuePing());
+        try testing.expectError(error.ConnectionClosed, c.queuePmtudProbe(1200));
+        try c.resetStream(1, 0);
+        try c.sendPathChallenge(@splat(1));
         try testing.expectEqual(@as(usize, 0), c.send(&out, r.now));
 
         // The first datagram after it is answered, and the timer stays in the future.
