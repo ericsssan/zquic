@@ -571,7 +571,8 @@ pub fn Connection(comptime max_streams: usize) type {
         // Timers
         idle_deadline_ns: ?i64,
         /// RFC 9000 §10.1: idle timer resets on first ack-eliciting send since last
-        /// receive, but NOT on subsequent sends until the next receive.
+        /// receive, but NOT on subsequent sends until the next receive. Set by
+        /// send(), when that packet leaves.
         idle_sent_ae: bool = false,
         pto_deadline_ns: ?i64,
         /// The PTO fired before address validation and was set again from the backoff.
@@ -1195,7 +1196,7 @@ pub fn Connection(comptime max_streams: usize) type {
             tls_client.our_transport_params = our_params;
 
             // Snapshot real time so idle/PTO timers start from the correct epoch.
-            // Without this, reserveSendSlot sets idle_deadline_ns = 0 + 30s (1970),
+            // Without this, the deadline set below would be 0 + 30s (1970),
             // which fires immediately when the caller later assigns the real time.
             // The ClientHello also uses it for the PSK's obfuscated_ticket_age.
             const now_ns: i64 = @truncate(std.Io.Clock.awake.now(io).nanoseconds);
@@ -1311,6 +1312,10 @@ pub fn Connection(comptime max_streams: usize) type {
                 .ecn_ce_seen = .{ 0, 0, 0 },
                 .rx_pn_bitmap = @as([3]u64, @splat(0)),
             };
+
+            // The connection times out also if send() is never called. The first
+            // Initial that send() returns restarts the timer.
+            if (idle_timeout_i64 > 0) self.idle_deadline_ns = self.idleDeadlineFrom(now_ns);
 
             // Store the DCID we're sending to (peer_scid for packet building)
             @memcpy(self.peer_scid[0..cid_mod.len], &initial_dcid);
@@ -1776,6 +1781,17 @@ pub fn Connection(comptime max_streams: usize) type {
         /// confirmed) can still be queued; they can never be retransmitted or
         /// loss-detected, so recording them would leave stale slots (#136).
         fn recordSent(self: *Self, meta: anytype, now_ns: i64) void {
+            // RFC 9000 §10.1: the first ack-eliciting packet since the last receive
+            // restarts the idle timer. Later ones (probes, retransmits, PINGs) into a
+            // silent peer do not.
+            // A timer that has run out stays so until tick(), except before the first
+            // datagram: a new client is timed from that one.
+            const expired = self.pkts_sent > 0 and
+                now_ns >= (self.idle_deadline_ns orelse std.math.maxInt(i64));
+            if (meta.ack_eliciting and !self.idle_sent_ae and !expired and self.idle_timeout_i64 > 0) {
+                self.idle_deadline_ns = self.idleDeadlineFrom(now_ns);
+                self.idle_sent_ae = true;
+            }
             if (meta.peer_cid_known) {
                 for (&self.peer_cid_table) |*entry| {
                     if (entry.valid and entry.seq == meta.dcid_sequence) entry.used = true;
@@ -4991,18 +5007,10 @@ pub fn Connection(comptime max_streams: usize) type {
         /// Returns a pointer to the slot's buffer.  The caller writes
         /// directly into it (e.g. header encoding + AEAD encryption),
         /// then calls commitSendSlot() with the actual length.
-        /// Checks queue capacity, idle timer, and amplification limit.
+        /// Checks queue capacity and amplification limit.
         fn reserveSendSlot(self: *Self, size: usize) ![]u8 {
             if (self.isClosed() and !self.queueing_close) return error.ConnectionClosed;
             if (self.sendQueueLen() >= SEND_QUEUE_DEPTH) return error.SendQueueFull;
-
-            // RFC 9000 §10.1: only reset the idle deadline on the FIRST ack-eliciting
-            // send since the last receive.  Subsequent sends (PTO probes, retransmits,
-            // PINGs) into a silent peer must not keep pushing the idle deadline forward.
-            if (self.idle_timeout_i64 > 0 and !self.idle_sent_ae) {
-                self.idle_deadline_ns = self.idleDeadlineFrom(self.current_time_ns);
-                self.idle_sent_ae = true;
-            }
 
             var charged: usize = 0;
             if (self.addressLimited()) {
@@ -5421,8 +5429,8 @@ pub fn Connection(comptime max_streams: usize) type {
         }
 
         /// Send HANDSHAKE_DONE and advertise the alternate CID if needed.
-        /// idle_deadline_ns is managed by reserveSendSlot's idle_sent_ae logic:
-        /// retransmits don't reset the clock because idle_sent_ae is already true.
+        /// A retransmit does not restart the idle timer once an ack-eliciting packet
+        /// has left since the last receive: see idle_sent_ae.
         fn queueHandshakeDone(self: *Self, is_retransmit: bool) !void {
             _ = is_retransmit;
             var pos: usize = 0;

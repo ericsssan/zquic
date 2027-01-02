@@ -2071,3 +2071,110 @@ test "path: a small datagram from a new address leaves room for a resend or CONN
         try testing.expect(sent <= 3 * len);
     };
 }
+
+// ---------------------------------------------------------------------------
+// The idle timer restarts when an ack-eliciting packet is sent (RFC 9000 §10.1)
+// ---------------------------------------------------------------------------
+
+const SECOND: i64 = 1000 * MS;
+
+test "idle: the first ack-eliciting send after a receive restarts the timer" {
+    const io = testing.io;
+    const p = try Pair.established(.client, io);
+    defer p.destroy();
+    const c = &p.client;
+    var buf: [1500]u8 = undefined;
+
+    // A PING of the peer is acknowledged. The ACK does not restart the timer.
+    _ = try p.sendFrames(&.{.ping}, SERVER_ADDR, ECT0, io);
+    const received = p.idleFromNow();
+    p.now += SECOND;
+    try testing.expect(c.send(&buf, p.now) > 0);
+    try testing.expectEqual(received, c.idle_deadline_ns);
+
+    // The data does, with the time at which it leaves.
+    try c.streamSend(0, "hello", false);
+    try testing.expectEqual(received, c.idle_deadline_ns);
+    p.now += 20 * SECOND;
+    try testing.expect(c.send(&buf, p.now) > 0);
+    const restarted = p.idleFromNow();
+    try testing.expectEqual(restarted, c.idle_deadline_ns);
+
+    // The peer stays silent: neither a probe nor new data moves the deadline.
+    p.now = c.pto_deadline_ns.?;
+    c.tick(p.now);
+    try testing.expect(c.send(&buf, p.now) > 0);
+    try c.streamSend(0, "again", false);
+    p.now += SECOND;
+    while (c.send(&buf, p.now) > 0) {}
+    try testing.expectEqual(restarted, c.idle_deadline_ns);
+}
+
+test "idle: a packet held back by pacing restarts the timer when it leaves" {
+    const io = testing.io;
+    const p = try Pair.established(.client, io);
+    defer p.destroy();
+    const c = &p.client;
+    var buf: [1500]u8 = undefined;
+    _ = try p.sendFrames(&.{.ping}, SERVER_ADDR, ECT0, io);
+    while (c.send(&buf, p.now) > 0) {}
+    const received = c.idle_deadline_ns;
+
+    try c.streamSend(0, "hello", false);
+    // Ten bytes per second, no credit left, and something in flight.
+    c.congestion.pacing.rate = 10;
+    c.congestion.pacing.tokens = 0;
+    c.congestion.pacing.last_refill_ns = p.now;
+    c.loss.bytes_in_flight = 1;
+    // BBR paces only once it has filled the pipe; CUBIC always does.
+    if (@hasField(@TypeOf(c.congestion), "filled_pipe")) c.congestion.filled_pipe = true;
+    try testing.expect(c.congestion.shouldPace());
+    try testing.expectEqual(@as(usize, 0), c.send(&buf, p.now));
+    try testing.expectEqual(received, c.idle_deadline_ns);
+
+    p.now += 10 * SECOND;
+    try testing.expect(c.send(&buf, p.now) > 0);
+    try testing.expectEqual(p.idleFromNow(), c.idle_deadline_ns);
+}
+
+test "idle: a send after the deadline does not revive the connection" {
+    const io = testing.io;
+    const p = try Pair.established(.client, io);
+    defer p.destroy();
+    const c = &p.client;
+    var buf: [1500]u8 = undefined;
+    _ = try p.sendFrames(&.{.ping}, SERVER_ADDR, ECT0, io);
+    while (c.send(&buf, p.now) > 0) {}
+    const deadline = c.idle_deadline_ns.?;
+
+    try c.streamSend(0, "late", false);
+    try testing.expect(c.send(&buf, deadline) > 0);
+    try testing.expectEqual(@as(?i64, deadline), c.idle_deadline_ns);
+    c.tick(deadline);
+    try testing.expect(c.isClosed());
+}
+
+test "idle: a new client times out from its first Initial" {
+    const io = testing.io;
+    const c = try testing.allocator.create(Conn);
+    defer testing.allocator.destroy(c);
+    c.* = try Conn.connect(.{ .insecure_skip_server_verification = true }, io);
+    defer c.deinit();
+    // Without a send() too.
+    try testing.expectEqual(@as(?i64, c.current_time_ns + c.idle_timeout_i64), c.idle_deadline_ns);
+    const sent = c.current_time_ns + SECOND;
+    var buf: [1500]u8 = undefined;
+    try testing.expect(c.send(&buf, sent) > 0);
+    try testing.expectEqual(@as(?i64, sent + c.idle_timeout_i64), c.idle_deadline_ns);
+}
+
+test "idle: a timeout of zero sets no deadline" {
+    const io = testing.io;
+    const c = try testing.allocator.create(Conn);
+    defer testing.allocator.destroy(c);
+    c.* = try Conn.connect(.{ .insecure_skip_server_verification = true, .idle_timeout_ns = 0 }, io);
+    defer c.deinit();
+    var buf: [1500]u8 = undefined;
+    try testing.expect(c.send(&buf, c.current_time_ns) > 0);
+    try testing.expectEqual(@as(?i64, null), c.idle_deadline_ns);
+}
