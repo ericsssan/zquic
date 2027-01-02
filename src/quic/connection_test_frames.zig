@@ -1108,8 +1108,8 @@ test "connection: conn_flow.recv_total not charged when stream receiveData fails
 // Idle timeout + stateless reset tests
 // ---------------------------------------------------------------------------
 
-test "connection: enqueueSend refreshes idle deadline" {
-    // RFC 9000 §10.1.2: idle timer must restart when a packet is sent.
+test "connection: sending an ack-eliciting packet restarts the idle timer" {
+    // RFC 9000 §10.1: the timer restarts when the packet is sent, not when it is queued.
     const testing = std.testing;
     const io = std.testing.io;
     var conn = try Connection(16).accept(.{}, io);
@@ -1120,10 +1120,12 @@ test "connection: enqueueSend refreshes idle deadline" {
 
     const k = crypto.PacketKeys{ .key = @as([32]u8, @splat(0)), .iv = @as([12]u8, @splat(0)), .hp = @as([32]u8, @splat(0)), .suite = .aes_128_gcm };
     conn.app_keys = tls.AppKeys{ .client = k, .server = k };
-    conn.queuePing() catch {};
+    try conn.queuePing();
+    try testing.expectEqual(@as(?i64, 1), conn.idle_deadline_ns);
 
-    // enqueueSend should have refreshed the deadline to current_time_ns + idle_timeout_i64.
-    try testing.expectEqual(@as(?i64, 31_000_000_000), conn.idle_deadline_ns);
+    var buf: [1500]u8 = undefined;
+    try testing.expect(conn.send(&buf, 5_000_000_000) > 0);
+    try testing.expectEqual(@as(?i64, 35_000_000_000), conn.idle_deadline_ns);
 }
 
 test "connection: stateless reset closes connection when token matches" {
