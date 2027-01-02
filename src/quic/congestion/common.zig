@@ -46,6 +46,9 @@ pub const Pacing = struct {
     tokens: u64 = INITIAL_CWND, // allow initial burst
     /// Timestamp of last token refill (ns).
     last_refill_ns: i64 = 0,
+    /// Part of the next token that had accrued at `last_refill_ns`, in
+    /// billionths of a byte. Always less than one byte.
+    partial_token: u64 = 0,
 
     /// Refill tokens based on elapsed time. Returns bytes allowed to send.
     /// Tokens are capped at 2×cwnd to allow modest bursts without unlimited accumulation.
@@ -68,11 +71,11 @@ pub const Pacing = struct {
             self.last_refill_ns = now_ns;
         }
         // Use u128 to avoid saturation on fast links (e.g., 1 GB/s × 1s overflows u64).
-        const new_tokens: u64 = @intCast(@min(
-            @as(u128, self.rate) * elapsed_ns / 1_000_000_000,
-            std.math.maxInt(u64),
-        ));
+        const accrued = @as(u128, self.rate) * elapsed_ns + self.partial_token;
+        const new_tokens: u64 = @intCast(@min(accrued / 1_000_000_000, std.math.maxInt(u64)));
         self.tokens = @min(self.tokens +| new_tokens, cwnd *| 2);
+        // A full bucket takes no part of a token either.
+        self.partial_token = if (self.tokens == cwnd *| 2) 0 else @intCast(accrued % 1_000_000_000);
         return self.tokens;
     }
 
@@ -83,13 +86,14 @@ pub const Pacing = struct {
 
     /// Returns the nanosecond deadline when enough tokens will be available
     /// to send one MSS-sized packet, or null if tokens are already sufficient
-    /// or pacing is not active (rate == 0).
+    /// or pacing is not active (rate == 0). Rounded up, so that refill() at
+    /// this time does give enough tokens.
     pub fn nextSendTime(self: *const Pacing) ?i64 {
         if (self.rate == 0) return null;
         if (self.tokens >= MSS) return null;
         const deficit = MSS - self.tokens;
         const wait_ns: i64 = @intCast(@min(
-            @as(u128, deficit) * 1_000_000_000 / self.rate,
+            std.math.divCeil(u128, @as(u128, deficit) * 1_000_000_000 - self.partial_token, self.rate) catch unreachable,
             @as(u128, std.math.maxInt(i64)),
         ));
         return self.last_refill_ns +| wait_ns;
@@ -136,4 +140,63 @@ test "pacing: tokens capped at 2*cwnd" {
     const cwnd: u64 = 100_000;
     _ = p.refill(cwnd, 2_000_000_000); // 1s later → 1 GB, but capped at 200_000
     try std.testing.expectEqual(cwnd * 2, p.tokens);
+}
+
+test "pacing: waking exactly at nextSendTime() always lets the packet go" {
+    const rates = [_]u64{
+        1,             2,             3,              7,               999,
+        1_452,         14_520,        99_991,         814_863,         1_000_000,
+        1_234_567,     12_500_000,    123_456_789,    999_999_999,     1_000_000_000,
+        1_000_000_001, 1_451_999_999, 10_000_000_000, 125_000_000_000, std.math.maxInt(u64),
+    };
+    const sizes = [_]u64{ 1, 40, 1_199, 1_200, 1_350, MSS - 1, MSS };
+    const cwnd = 10 * MSS;
+    for (rates) |rate| {
+        for (sizes) |size| {
+            const start: i64 = 1_000_000_007;
+            var p = Pacing{ .rate = rate, .tokens = 0, .last_refill_ns = start };
+            var now = start;
+            var sent: u128 = 0;
+            for (0..1_000) |_| {
+                if (p.nextSendTime()) |at| {
+                    try std.testing.expect(at > now);
+                    // Not a nanosecond later than needed.
+                    var early = p;
+                    try std.testing.expect(early.refill(cwnd, at - 1) < MSS);
+                    now = at;
+                }
+                try std.testing.expect(p.refill(cwnd, now) >= size);
+                p.consume(size);
+                sent += size;
+            }
+            // No byte is lost or given twice, as long as the bucket was never full.
+            if (rate < 1_000_000_000) {
+                const elapsed: u128 = @intCast(now - start);
+                try std.testing.expectEqual(rate * elapsed / 1_000_000_000, sent + p.tokens);
+            }
+        }
+    }
+}
+
+test "pacing: the rate does not depend on how often refill() is called" {
+    for ([_]u64{ 1, 999, 814_863, 12_345_678, 999_999_999, 3_333_333_333 }) |rate| {
+        for ([_]i64{ 1, 3, 999, 1_001, 54_321 }) |step| {
+            const start: i64 = 1_000_000_000;
+            var p = Pacing{ .rate = rate, .tokens = 0, .last_refill_ns = start };
+            var now = start;
+            for (0..20_000) |_| {
+                now += step;
+                _ = p.refill(1 << 40, now);
+            }
+            const elapsed: u128 = @intCast(now - start);
+            try std.testing.expectEqual(rate * elapsed / 1_000_000_000, p.tokens);
+        }
+    }
+}
+
+test "pacing: a full bucket keeps no part of a token" {
+    var p = Pacing{ .rate = 3, .tokens = 2 * MSS - 1, .last_refill_ns = 1_000_000_000 };
+    _ = p.refill(MSS, 1_500_000_000); // 1.5 tokens for the last free place
+    try std.testing.expectEqual(2 * MSS, p.tokens);
+    try std.testing.expectEqual(@as(u64, 0), p.partial_token);
 }
