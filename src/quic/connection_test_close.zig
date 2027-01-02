@@ -324,6 +324,38 @@ test "close: an application that waits for its streams loses no data" {
     };
 }
 
+test "close: the peer learns of a close() after a quiet time, whether tick() or send() is called first" {
+    const io = std.testing.io;
+    for ([_]i64{ 10, 100, 1000, 5000 }) |quiet_ms| for ([_]bool{ false, true }) |tick_first| {
+        errdefer std.debug.print("quiet {d} ms, tick first {}\n", .{ quiet_ms, tick_first });
+        var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 95 });
+        var server = try Connection(16).accept(.{}, io);
+        defer server.deinit();
+        server.current_time_ns = sim.now_ns;
+        var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
+        defer client.deinit();
+        client.current_time_ns = sim.now_ns;
+        try testing.expect(try sim.runPairHandshake(&client, &server, io));
+        try sim.runPairIdle(&client, &server, io);
+        var buf: [1500]u8 = undefined;
+        client.tick(sim.now_ns);
+        while (client.send(&buf, sim.now_ns) > 0) {}
+
+        const now = sim.now_ns + quiet_ms * 1_000_000;
+        try client.close(7, true, "bye");
+        if (tick_first) client.tick(now);
+        var sent: usize = 0;
+        while (true) : (sent += 1) {
+            const n = client.send(&buf, now);
+            if (n == 0) break;
+            try server.receive(buf[0..n], CLIENT_ADDR, now, 0, io);
+        }
+        try testing.expectEqual(@as(usize, 1), sent);
+        try testing.expectEqual(@as(?u62, 7), closeCode(&server));
+        try testing.expect(server.isDraining());
+    };
+}
+
 test "close: a reason longer than the frame buffer is truncated" {
     const io = std.testing.io;
     var server = try Connection(16).accept(.{}, io);

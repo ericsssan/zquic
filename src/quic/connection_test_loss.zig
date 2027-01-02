@@ -2344,6 +2344,7 @@ test "stream reset: a reset after the connection was closed sends nothing and se
         c.resetStream(3, 7) catch {};
         try testing.expectEqual(queued, c.sq_tail);
         try testing.expectEqual(@as(?i64, null), c.pto_deadline_ns);
+        c.tick(r.now); // the closing period starts
         r.now = c.nextTimeout().?;
         c.tick(r.now);
         if (c.nextTimeout()) |due| try testing.expect(due > r.now);
@@ -2829,10 +2830,71 @@ test "end: the closing period drops a CONNECTION_CLOSE that was not sent in time
     const r = try busyServer();
     defer r.destroy();
     try r.conn.close(0, true, "");
-    r.now = r.conn.nextTimeout().?;
+    r.now += 1_000_000_000;
+    r.conn.tick(r.now); // the period starts
+    try testing.expectEqual(conn_mod.ConnState.closing, r.conn.hot.state);
+    try testing.expectEqual(@as(usize, 1), r.conn.sendQueueLen());
+    r.now = r.conn.nextTimeout().?; // and nobody calls send() until its end
     r.conn.tick(r.now);
     try testing.expectEqual(conn_mod.ConnState.closed, r.conn.hot.state);
     try expectEnded(r, 0);
+}
+
+test "end: close() after a quiet time still sends CONNECTION_CLOSE, and the period starts then" {
+    const Call = enum { send, tick, receive };
+    for ([_]enum { short, long, past_idle_timeout }{ .short, .long, .past_idle_timeout }) |quiet| {
+        for ([_]Call{ .send, .tick, .receive }) |first| {
+            errdefer std.debug.print("{s} quiet time, then {s}()\n", .{ @tagName(quiet), @tagName(first) });
+            const r = try quietServer(testing.io);
+            defer r.destroy();
+            const c = &r.conn;
+            var out: [1500]u8 = undefined;
+            try r.deliverAny(0, &.{.ping}, testing.io);
+            while (c.send(&out, r.now) > 0) {}
+            switch (quiet) {
+                .short => r.now += 10_000_000,
+                .long => r.now += 5_000_000_000,
+                .past_idle_timeout => r.now = c.idle_deadline_ns.? + 1,
+            }
+            try c.close(0, true, "");
+            try testing.expectEqual(@as(?i64, null), c.nextTimeout());
+            switch (first) {
+                .send => {},
+                .tick => c.tick(r.now),
+                .receive => try r.deliverAny(1, &.{.ping}, testing.io),
+            }
+            const period: i64 = @intCast(3 * c.loss.rtt.ptoBase(c.cached_max_ack_delay_ns));
+            const end = r.now + period;
+            if (first != .send) try testing.expectEqual(@as(?i64, end), c.nextTimeout());
+            try testing.expect(c.send(&out, r.now) > 0);
+            try testing.expectEqual(@as(?i64, end), c.nextTimeout());
+            // Later calls do not move it.
+            c.tick(end - 1);
+            while (c.send(&out, end - 1) > 0) {}
+            try testing.expectEqual(conn_mod.ConnState.closing, c.hot.state);
+            try testing.expectEqual(@as(?i64, end), c.nextTimeout());
+            while (c.pollEvent()) |_| {}
+            c.tick(end);
+            try testing.expectEqual(conn_mod.ConnState.closed, c.hot.state);
+            try testing.expectEqual(@as(?i64, null), c.nextTimeout());
+            try testing.expect(c.pollEvent().? == .connection_closed);
+            c.tick(end + 60_000_000_000);
+            try testing.expectEqual(null, c.pollEvent());
+        }
+    }
+}
+
+test "end: a client that closes before its first receive() or tick() still sends CONNECTION_CLOSE" {
+    const c = try testing.allocator.create(Conn);
+    defer testing.allocator.destroy(c);
+    try c.connectInto(.{ .insecure_skip_server_verification = true }, testing.io);
+    defer c.deinit();
+    var out: [1500]u8 = undefined;
+    const now: i64 = 5_000_000_000_000;
+    while (c.send(&out, now) > 0) {}
+    try c.close(0, true, "");
+    c.tick(now + 1_000_000);
+    try testing.expect(c.send(&out, now + 1_000_000) > 0);
 }
 
 test "end: a close from the peer drops the queue and leaves no timer due" {
@@ -2849,6 +2911,15 @@ test "end: an error drops the queue and leaves no timer due" {
     // Only a server sends HANDSHAKE_DONE: PROTOCOL_VIOLATION.
     try r.deliverBad(0, 0x0a, &.{.handshake_done}, testing.io);
     try expectEnded(r, 1);
+}
+
+test "end: HANDSHAKE_DONE behind a CONNECTION_CLOSE in the same packet does not reopen the connection" {
+    const r = try Receiver.createAs(.client, testing.io);
+    defer r.destroy();
+    r.conn.hot.state = .handshake;
+    try r.deliverAny(0, &.{ .{ .connection_close = .{ .error_code = 0, .frame_type = 0, .reason = "", .is_app = false } }, .handshake_done }, testing.io);
+    try testing.expect(r.conn.isDraining());
+    try expectEnded(r, 0);
 }
 
 test "end: the idle timeout drops the queue and leaves no timer due" {

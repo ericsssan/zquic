@@ -1362,6 +1362,7 @@ pub fn Connection(comptime max_streams: usize) type {
         /// returns, also with an error, so the caller can reuse the buffer.
         pub fn receive(self: *Self, data: []u8, src: SocketAddr, now_ns: i64, ecn_bits: u2, io: std.Io) !void {
             defer self.armHandshakeDeadline(now_ns);
+            defer self.startClosingPeriod(now_ns);
             self.current_time_ns = now_ns;
             if (data.len > cid_mod.len and data[0] & 0x80 == 0 and
                 self.isRetiredLocalCid(data[1..][0..cid_mod.len])) return;
@@ -1500,6 +1501,7 @@ pub fn Connection(comptime max_streams: usize) type {
         /// The datagram goes to `sendAddr()`.
         pub fn send(self: *Self, out: []u8, now_ns: i64) usize {
             self.armHandshakeDeadline(now_ns);
+            defer self.startClosingPeriod(now_ns);
             // RFC 9000 §10.2: nothing is sent while draining, nor after the end.
             if (self.hot.state == .draining or self.hot.state == .closed) return 0;
             // Data read since the last receive() or tick() can have made credit
@@ -1733,12 +1735,13 @@ pub fn Connection(comptime max_streams: usize) type {
         /// Returns the nanosecond deadline when `tick()` must be called,
         /// or null if no timer is active.  Includes the pacing deadline when
         /// the send queue is non-empty so the event loop wakes to drain it.
-        /// A closed connection needs no more timers.
+        /// A closed connection needs no more timers. After close() it is null until the
+        /// next send(), receive() or tick().
         pub fn nextTimeout(self: *const Self) ?i64 {
             if (self.hot.state == .closed) return null;
-            const idle = self.idle_deadline_ns orelse std.math.maxInt(i64);
             // tick() looks at no other timer once the connection is closed.
-            if (self.isClosed()) return if (self.drain_deadline_ns) |d| @min(idle, d) else self.idle_deadline_ns;
+            if (self.isClosed()) return self.drain_deadline_ns;
+            const idle = self.idle_deadline_ns orelse std.math.maxInt(i64);
             const pto = self.pto_deadline_ns orelse std.math.maxInt(i64);
             const drain = self.drain_deadline_ns orelse std.math.maxInt(i64);
             const tl = self.time_loss_alarm_ns orelse std.math.maxInt(i64);
@@ -1841,6 +1844,7 @@ pub fn Connection(comptime max_streams: usize) type {
         /// Can return `peer_addr` to the last validated address (see `path_migrated`).
         pub fn tick(self: *Self, now_ns: i64) void {
             self.current_time_ns = now_ns;
+            defer self.startClosingPeriod(now_ns);
             self.armHandshakeDeadline(now_ns);
             if (self.awaitsConfirmation()) {
                 if (self.handshake_deadline_ns) |d| {
@@ -1856,16 +1860,18 @@ pub fn Connection(comptime max_streams: usize) type {
                 }
             }
 
+            // Only CONNECTION_CLOSE is sent now, in answer to a packet (RFC 9000 §10.2.1).
+            // The closing or draining period ends it, not the idle timeout.
+            if (self.isClosed()) return;
+
             // Idle timeout → closed (RFC 9000 §10.1).
             if (self.idle_deadline_ns) |d| {
                 if (now_ns >= d) {
                     self.endConnection(.closed);
                     self.events.push(.idle_timed_out);
+                    return;
                 }
             }
-
-            // Only CONNECTION_CLOSE is sent now, in answer to a packet (RFC 9000 §10.2.1).
-            if (self.isClosed()) return;
 
             if (self.path_validation_deadline_ns) |d| {
                 if (now_ns >= d) {
@@ -2318,9 +2324,12 @@ pub fn Connection(comptime max_streams: usize) type {
             };
         }
 
-        /// Initiate a connection close.  Transitions to closing, queues a CONNECTION_CLOSE,
-        /// and arms the drain timer. A `reason` that does not fit the frame buffer is
-        /// truncated at a UTF-8 character boundary.
+        /// Initiate a connection close.  Transitions to closing and queues a
+        /// CONNECTION_CLOSE. A `reason` that does not fit the frame buffer is truncated at
+        /// a UTF-8 character boundary.
+        ///
+        /// Call send() next. The closing period (3 PTOs) starts at the first send(),
+        /// receive() or tick() after this, and nextTimeout() is null until then.
         ///
         /// Nothing but CONNECTION_CLOSE is sent from now on (RFC 9000 §10.2.1): packets
         /// that are still queued are dropped, and lost data is not sent again. To let
@@ -3334,6 +3343,8 @@ pub fn Connection(comptime max_streams: usize) type {
                         // RFC 9000 §19.20: HANDSHAKE_DONE is only sent by the server.
                         // A server-role endpoint must never receive it.
                         if (self.config.is_server) return error.ProtocolViolation;
+                        // After a CONNECTION_CLOSE in the same packet.
+                        if (self.isClosed()) continue;
                         // Client may already be in .established from TLS completion;
                         // only push .connected if not already established.
                         if (self.hot.state != .established) {
@@ -6588,20 +6599,23 @@ pub fn Connection(comptime max_streams: usize) type {
         }
 
         /// The connection ends: every way to `.closing`, `.draining` and `.closed` comes
-        /// through here. What is queued is dropped, and no timer stays armed but the
-        /// idle timer and the end of the closing or draining period (3 PTOs, RFC 9000
-        /// §10.2). Once closed, there is none.
+        /// through here. What is queued is dropped. The only timer from now on is the end
+        /// of the closing or draining period, see startClosingPeriod().
         fn endConnection(self: *Self, state: ConnState) void {
             self.hot.state = state;
             self.disarmLossTimers();
+            self.drain_deadline_ns = null;
             self.dropSendQueue();
-            if (state == .closed) {
-                self.idle_deadline_ns = null;
-                self.drain_deadline_ns = null;
-                return;
-            }
+        }
+
+        /// The closing and draining periods last 3 PTOs (RFC 9000 §10.2). close() is not
+        /// told the time, and the last receive() or tick() can be long ago. So every call
+        /// that is told the time starts a period that has not started yet.
+        fn startClosingPeriod(self: *Self, now_ns: i64) void {
+            if (self.drain_deadline_ns != null) return;
+            if (self.hot.state != .closing and self.hot.state != .draining) return;
             const pto = self.loss.rtt.ptoBase(self.cached_max_ack_delay_ns);
-            self.drain_deadline_ns = self.current_time_ns +| @as(i64, @intCast(@min(pto *| 3, std.math.maxInt(i64))));
+            self.drain_deadline_ns = now_ns +| @as(i64, @intCast(@min(pto *| 3, std.math.maxInt(i64))));
         }
 
         /// Drop every queued packet. What they counted against the limit of the peer
