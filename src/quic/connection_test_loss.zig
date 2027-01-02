@@ -2728,3 +2728,60 @@ test "sent table: with the table full a PATH_RESPONSE is sent and pushes nothing
     try testing.expect(c.loss.sent.get(oldest, 2) != null);
     try testing.expectEqual(in_flight, c.loss.bytes_in_flight);
 }
+
+test "close: nothing but CONNECTION_CLOSE is sent, and only the drain timer is left" {
+    const io = testing.io;
+    for ([_]bool{ false, true }) |paced| {
+        const r = try quietServer(io);
+        defer r.destroy();
+        const c = &r.conn;
+        var out: [1500]u8 = undefined;
+        try c.streamSend(1, "abc", false);
+        try testing.expect(c.send(&out, r.now) > 0);
+        try c.streamSend(1, "def", false);
+        if (paced) {
+            c.congestion.pacing.rate = 1;
+            c.congestion.pacing.tokens = 0;
+            if (@hasField(@TypeOf(c.congestion), "filled_pipe")) c.congestion.filled_pipe = true;
+        }
+        fillSendQueue(c);
+        try testing.expect(c.sendQueueLen() > 200);
+        c.current_time_ns = r.now;
+        try c.close(5, true, "bye");
+        const only_close = c.closing_frame_len;
+        const n = c.send(&out, r.now);
+        try testing.expect(n > 0 and n < only_close + 40);
+        try testing.expectEqual(@as(usize, 0), c.send(&out, r.now));
+
+        c.zero_rtt_keys = Receiver.keys;
+        try testing.expectError(error.StreamNotWritable, c.streamSend(1, "ghi", false));
+        c.pending_max_data = true;
+        c.flushControlFrames() catch {};
+        c.resetStream(1, 0) catch {};
+        c.queuePing() catch {};
+        try testing.expectEqual(@as(usize, 0), c.send(&out, r.now));
+
+        // The first datagram after it is answered, and the timer stays in the future.
+        try testing.expectEqual(c.drain_deadline_ns, c.nextTimeout());
+        try testing.expect(c.nextTimeout().? > r.now);
+        c.tick(r.now + 1_000_000);
+        try testing.expectEqual(c.drain_deadline_ns, c.nextTimeout());
+        try r.deliverAny(1, &.{.{ .ping = {} }}, io);
+        try testing.expect(c.send(&out, r.now) > 0);
+        try testing.expectEqual(@as(usize, 0), c.send(&out, r.now));
+        c.tick(c.drain_deadline_ns.?);
+        try testing.expectEqual(@as(?i64, null), c.nextTimeout());
+    }
+}
+
+test "close: a queue held back when the peer closes leaves no timer due" {
+    const r = try quietServer(testing.io);
+    defer r.destroy();
+    const c = &r.conn;
+    fillSendQueue(c);
+    c.congestion.pacing = .{ .rate = 1_000_000, .tokens = 0, .last_refill_ns = r.now - 1_000_000_000 };
+    try r.deliverAny(0, &.{.{ .connection_close = .{ .error_code = 0, .frame_type = 0, .reason = "", .is_app = false } }}, testing.io);
+    try testing.expect(c.isDraining());
+    try testing.expect(c.sendQueueLen() > 0);
+    try testing.expectEqual(c.drain_deadline_ns, c.nextTimeout());
+}

@@ -233,6 +233,97 @@ test "close: a client with unconfirmed handshake closes in Handshake and 1-RTT p
     try testing.expectEqual(@as(?u62, 0x0c), closeCode(&server));
 }
 
+test "close: a client that closes before its Finished has left still ends the server's handshake" {
+    const io = std.testing.io;
+    var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 94 });
+    var server = try Connection(16).accept(.{}, io);
+    defer server.deinit();
+    server.current_time_ns = sim.now_ns;
+    var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
+    defer client.deinit();
+    client.current_time_ns = sim.now_ns;
+    try runUntilClientHasAppKeys(&sim, &client, &server, io);
+    try testing.expect(client.sendQueueLen() > 0);
+
+    try client.close(7, true, "");
+    var buf: [1500]u8 = undefined;
+    var datagrams: usize = 0;
+    while (true) : (datagrams += 1) {
+        const n = client.send(&buf, sim.now_ns);
+        if (n == 0) break;
+        server.receive(buf[0..n], CLIENT_ADDR, sim.now_ns, 0, io) catch {};
+    }
+    try testing.expectEqual(@as(usize, 2), datagrams);
+    try testing.expectEqual(@as(?u62, 0x0c), closeCode(&server));
+}
+
+test "close: an application that waits for its streams loses no data" {
+    const io = std.testing.io;
+    for ([_]f64{ 0, 0.2 }) |loss| for (0..20) |seed| {
+        errdefer std.debug.print("loss {d}, seed {d}\n", .{ loss, seed });
+        var sim = NetSim.init(.{ .delay_ns = 25_000_000, .seed = 700 + seed });
+        var server = try Connection(16).accept(.{}, io);
+        defer server.deinit();
+        server.current_time_ns = sim.now_ns;
+        var client = try Connection(16).connect(.{ .insecure_skip_server_verification = true }, io);
+        defer client.deinit();
+        client.current_time_ns = sim.now_ns;
+        try testing.expect(try sim.runPairHandshake(&client, &server, io));
+        try sim.runPairIdle(&client, &server, io);
+
+        const Prng = std.Random.DefaultPrng;
+        var prng = Prng.init(seed);
+        const message: [1000]u8 = @splat('m');
+        for (0..8) |_| try client.streamSend(2, &message, false);
+        try client.streamSend(2, "", true); // one-way stream, ends with the FIN
+        for (0..2) |_| try client.streamSend(0, &message, false); // stays open
+
+        const now = &sim.now_ns;
+        var got = [2]usize{ 0, 0 };
+        var closed = false;
+        var out: [1500]u8 = undefined;
+        for (0..2000) |_| {
+            if (!closed) {
+                const waiting = for ([_]u62{ 0, 2 }) |id| {
+                    if (client.streams.get(id)) |st| if (st.hasUnacked()) break true;
+                } else false;
+                if (!waiting) {
+                    try client.close(0, true, "");
+                    closed = true;
+                }
+            }
+            while (true) {
+                const n = client.send(&out, now.*);
+                if (n == 0) break;
+                if (closed or prng.random().float(f64) >= loss)
+                    try server.receive(out[0..n], CLIENT_ADDR, now.*, 0, io);
+            }
+            for ([_]u62{ 0, 2 }, &got) |id, *n| n.* += server.streamRecv(id, &out);
+            while (true) {
+                const n = server.send(&out, now.*);
+                if (n == 0) break;
+                if (prng.random().float(f64) >= loss)
+                    try client.receive(out[0..n], SERVER_ADDR, now.*, 0, io);
+            }
+            if (server.isClosed()) break;
+            now.* += 5_000_000;
+            client.tick(now.*);
+            server.tick(now.*);
+        }
+        try testing.expect(closed);
+        try testing.expect(server.isDraining());
+        for ([_]u62{ 0, 2 }, &got) |id, *n| {
+            while (true) {
+                const more = server.streamRecv(id, &out);
+                if (more == 0) break;
+                n.* += more;
+            }
+        }
+        try testing.expectEqual([2]usize{ 2000, 8000 }, got);
+        try testing.expect(server.streamFinished(2));
+    };
+}
+
 test "close: a reason longer than the frame buffer is truncated" {
     const io = std.testing.io;
     var server = try Connection(16).accept(.{}, io);

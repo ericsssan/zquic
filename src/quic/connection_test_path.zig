@@ -289,14 +289,15 @@ test "path: a queued PATH_RESPONSE keeps its destination when the address change
         const sent = r.bytes_unvalidated_sent;
         if (retire) {
             // Queued packets for the old connection ID are built again.
-            const seq = r.peer_dcid_sequence;
+            const seq = r.peer_dcid_sequence + 20; // not one that the handshake issued
             r.processNewConnectionId(.{
-                .sequence_number = seq + 1,
-                .retire_prior_to = seq + 1,
+                .sequence_number = seq,
+                .retire_prior_to = seq,
                 .cid = @splat(0x42),
                 .cid_len = 8,
                 .stateless_reset_token = @splat(0x24),
             });
+            try testing.expect(!r.isClosed());
         }
         var responses: usize = 0;
         while (r.send(&buf, p.now) > 0) {

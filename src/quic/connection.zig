@@ -603,6 +603,9 @@ pub fn Connection(comptime max_streams: usize) type {
         closing_frame_len: usize,
         /// Datagrams received while closing.
         closing_recv_count: u64,
+        /// Set while CONNECTION_CLOSE is queued: nothing else gets a slot of the
+        /// send queue once the connection is closed.
+        queueing_close: bool,
 
         // Scratch buffer for frame serialisation (plaintext before encryption).
         // Safe to share because send helpers are never called re-entrantly.
@@ -1031,6 +1034,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 .closing_frame_buf = undefined,
                 .closing_frame_len = 0,
                 .closing_recv_count = 0,
+                .queueing_close = false,
                 .pkt_scratch = undefined,
                 // rx_hp_buf and rx_plaintext removed (in-place decrypt)
                 .inline_borrow_stream = null,
@@ -1251,6 +1255,7 @@ pub fn Connection(comptime max_streams: usize) type {
                 .closing_frame_buf = undefined,
                 .closing_frame_len = 0,
                 .closing_recv_count = 0,
+                .queueing_close = false,
                 .pkt_scratch = undefined,
                 .inline_borrow_stream = null,
                 .idle_ping_count = 0,
@@ -1736,6 +1741,8 @@ pub fn Connection(comptime max_streams: usize) type {
         pub fn nextTimeout(self: *const Self) ?i64 {
             if (self.hot.state == .closed) return null;
             const idle = self.idle_deadline_ns orelse std.math.maxInt(i64);
+            // tick() looks at no other timer once the connection is closed.
+            if (self.isClosed()) return if (self.drain_deadline_ns) |d| @min(idle, d) else self.idle_deadline_ns;
             const pto = self.pto_deadline_ns orelse std.math.maxInt(i64);
             const drain = self.drain_deadline_ns orelse std.math.maxInt(i64);
             const tl = self.time_loss_alarm_ns orelse std.math.maxInt(i64);
@@ -2214,7 +2221,10 @@ pub fn Connection(comptime max_streams: usize) type {
         /// After the peer moves to a new port, this can return
         /// error.AmplificationLimitExceeded until that port is validated
         /// (RFC 9000 §8).
+        ///
+        /// What is queued here is lost if the connection is closed too early: see close().
         pub fn streamSend(self: *Self, stream_id: u62, data: []const u8, fin: bool) !void {
+            if (self.isClosed()) return error.StreamNotWritable;
             // RFC 9000 §2.1: only the peer sends on its unidirectional streams.
             if (self.receiveOnly(stream_id)) return error.StreamNotWritable;
             // A stream whose slot was freed is not opened again.
@@ -2318,14 +2328,20 @@ pub fn Connection(comptime max_streams: usize) type {
         /// Initiate a connection close.  Transitions to closing, queues a CONNECTION_CLOSE,
         /// and arms the drain timer. A `reason` that does not fit the frame buffer is
         /// truncated at a UTF-8 character boundary.
+        ///
+        /// Nothing but CONNECTION_CLOSE is sent from now on (RFC 9000 §10.2.1): packets
+        /// that are still queued are dropped, and lost data is not sent again. To let
+        /// the peer get everything first, go on calling receive(), tick() and send()
+        /// until, for each stream written to, `streams.get(id)` is null or its
+        /// `hasUnacked()` is false. Only then has the peer acknowledged all data and
+        /// the FIN, unless the stream was reset.
         pub fn close(self: *Self, error_code: u62, is_app: bool, reason: []const u8) !void {
             if (self.hot.state == .closing or
                 self.hot.state == .draining or
                 self.hot.state == .closed) return;
             self.hot.state = .closing;
             self.disarmLossTimers();
-            // A queued PATH_CHALLENGE would use up the limit CONNECTION_CLOSE needs.
-            self.dropQueuedChallenges();
+            self.dropSendQueue();
 
             // Serialize CONNECTION_CLOSE into the persistent frame buffer. The other
             // fields of the frame take at most 12 bytes.
@@ -4977,6 +4993,7 @@ pub fn Connection(comptime max_streams: usize) type {
         /// then calls commitSendSlot() with the actual length.
         /// Checks queue capacity, idle timer, and amplification limit.
         fn reserveSendSlot(self: *Self, size: usize) ![]u8 {
+            if (self.isClosed() and !self.queueing_close) return error.ConnectionClosed;
             if (self.sendQueueLen() >= SEND_QUEUE_DEPTH) return error.SendQueueFull;
 
             // RFC 9000 §10.1: only reset the idle deadline on the FIRST ack-eliciting
@@ -6227,6 +6244,8 @@ pub fn Connection(comptime max_streams: usize) type {
         /// it has accepted a Handshake packet (RFC 9001 §4.9.1).
         fn queueConnectionClose(self: *Self) !void {
             if (self.closing_frame_len == 0) return;
+            self.queueing_close = true;
+            defer self.queueing_close = false;
             if (self.app_keys == null) {
                 const has_hs = self.hs_keys != null;
                 const initial = if (self.config.is_server) !self.hot.rx_pn_valid[1] else !has_hs;
@@ -6578,6 +6597,16 @@ pub fn Connection(comptime max_streams: usize) type {
                 if (!meta.uncounted) self.bytes_unvalidated_sent -|= meta.charged;
                 self.removeQueued(i);
             }
+        }
+
+        /// Drop every queued packet. What they counted against the address limit is free
+        /// again, so CONNECTION_CLOSE can use it.
+        fn dropSendQueue(self: *Self) void {
+            while (self.sq_head != self.sq_tail) : (self.sq_head +%= 1) {
+                const meta = self.sq_meta[self.sq_head & (SEND_QUEUE_DEPTH - 1)];
+                if (!meta.uncounted) self.bytes_unvalidated_sent -|= meta.charged;
+            }
+            self.bytes_queued = 0;
         }
 
         /// Move the last enqueued packet to the front of the send queue.

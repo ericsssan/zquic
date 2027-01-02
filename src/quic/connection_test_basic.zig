@@ -619,9 +619,8 @@ test "close: draining state suppresses send()" {
     const testing = std.testing;
     const io = std.testing.io;
     var conn = try Connection(16).accept(.{}, io);
-    conn.hot.state = .draining;
-    // Queue something
     try conn.enqueueSend(&[_]u8{0x01});
+    conn.hot.state = .draining;
     var out: [8]u8 = undefined;
     try testing.expectEqual(@as(usize, 0), conn.send(&out, 0));
 }
