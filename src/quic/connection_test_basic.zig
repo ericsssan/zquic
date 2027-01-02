@@ -593,15 +593,18 @@ test "close: close() is idempotent when already closing" {
     try testing.expectEqual(ConnState.closing, conn.hot.state);
 }
 
-test "close: drain_deadline arms after close()" {
+test "close: the closing period starts at the first call with a time after close()" {
     const testing = std.testing;
     const io = std.testing.io;
     var conn = try Connection(16).accept(.{}, io);
     conn.hot.state = .established;
     conn.current_time_ns = 1_000_000_000;
     try conn.close(0, false, &[_]u8{});
-    try testing.expect(conn.drain_deadline_ns != null);
-    try testing.expect(conn.drain_deadline_ns.? > 1_000_000_000);
+    try testing.expectEqual(@as(?i64, null), conn.drain_deadline_ns);
+    const now: i64 = 60_000_000_000;
+    conn.tick(now);
+    const period: i64 = @intCast(3 * conn.loss.rtt.ptoBase(conn.cached_max_ack_delay_ns));
+    try testing.expectEqual(@as(?i64, now + period), conn.drain_deadline_ns);
 }
 
 test "close: drain timer in tick transitions to closed" {
@@ -615,15 +618,16 @@ test "close: drain timer in tick transitions to closed" {
     try testing.expectEqual(@as(?i64, null), conn.drain_deadline_ns);
 }
 
-test "close: draining state suppresses send()" {
+test "close: draining and closed states suppress send()" {
     const testing = std.testing;
     const io = std.testing.io;
     var conn = try Connection(16).accept(.{}, io);
-    conn.hot.state = .draining;
-    // Queue something
     try conn.enqueueSend(&[_]u8{0x01});
     var out: [8]u8 = undefined;
-    try testing.expectEqual(@as(usize, 0), conn.send(&out, 0));
+    for ([_]conn_mod.ConnState{ .draining, .closed }) |state| {
+        conn.hot.state = state;
+        try testing.expectEqual(@as(usize, 0), conn.send(&out, 0));
+    }
 }
 
 test "close: nextTimeout includes drain_deadline" {

@@ -276,7 +276,7 @@ fn runConnection(
     var downloads_done_ns: ?i64 = null;
 
     while (!all_done and !idle.exhausted()) {
-        // While waiting for a NewSessionTicket, wake when the 1 s budget ends:
+        // While waiting for a NewSessionTicket or the last ACK, wake when the 1 s budget ends:
         // with nothing in flight the connection may arm no timer at all (#136).
         const nst_deadline: ?i64 = if (downloads_done_ns) |t| t +| NST_WAIT_NS else null;
         const conn_timeout = minDeadline(conn.nextTimeout(), nst_deadline);
@@ -411,16 +411,12 @@ fn runConnection(
             if (completed >= req_count) {
                 // For resumption/zerortt: keep running until we have a session ticket
                 // (the server's NewSessionTicket arrives as a post-handshake message).
+                // Until the server has acknowledged what we sent, close() would drop
+                // what of it is lost or still queued.
                 const need_ticket = std.mem.eql(u8, testcase, "resumption") or std.mem.eql(u8, testcase, "zerortt");
-                if (!need_ticket or conn.getSessionTicket() != null) {
-                    all_done = true;
-                } else {
-                    // Some servers (e.g. quiche in HTTP/0.9 mode) never send an NST.
-                    // Cap the wait at 1s so connection 2 can still proceed (full HS).
-                    const now_wait: i64 = @truncate(std.Io.Clock.awake.now(io).nanoseconds);
-                    if (downloads_done_ns == null) downloads_done_ns = now_wait;
-                    if (now_wait - downloads_done_ns.? >= NST_WAIT_NS) all_done = true;
-                }
+                const waiting = (need_ticket and conn.getSessionTicket() == null) or hasUnackedData(conn);
+                const now_wait: i64 = @truncate(std.Io.Clock.awake.now(io).nanoseconds);
+                if (finalWaitOver(waiting, now_wait, &downloads_done_ns)) all_done = true;
             }
         }
 
@@ -941,9 +937,46 @@ test "H3 download completion rejects truncation and reset (#133)" {
 /// millisecond. With the floor, 100 idle ticks take at least 100 ms.
 const MIN_WAIT_NS: i64 = 1_000_000;
 
-/// How long a resumption/zerortt client waits for a NewSessionTicket after its
-/// downloads finish before going on without one.
+/// How long the client waits after its downloads finish, for the server to
+/// acknowledge all requests and, with resumption/zerortt, for a NewSessionTicket,
+/// before it goes on without.
 const NST_WAIT_NS: i64 = 1_000_000_000;
+
+/// Whether the server still has to acknowledge stream data or a FIN of ours.
+fn hasUnackedData(conn: *Conn) bool {
+    var it = conn.streams.iter();
+    while (it.next()) |st| if (st.hasUnacked()) return true;
+    return false;
+}
+
+/// Whether the client can close after its downloads. `since` is when it began to wait.
+/// Some servers (e.g. quiche in HTTP/0.9 mode) never send an NST. Cap the wait at 1s so
+/// connection 2 can still proceed (full HS), and so a server that acknowledges nothing
+/// more does not hold us up.
+fn finalWaitOver(waiting: bool, now_ns: i64, since: *?i64) bool {
+    if (!waiting) return true;
+    const start = since.* orelse now_ns;
+    since.* = start;
+    return now_ns - start >= NST_WAIT_NS;
+}
+
+test "the client waits for the last ACK before it closes, for at most 1 s" {
+    const conn = try std.testing.allocator.create(Conn);
+    defer std.testing.allocator.destroy(conn);
+    try conn.connectInto(.{ .insecure_skip_server_verification = true }, std.testing.io);
+    defer conn.deinit();
+    try std.testing.expect(!hasUnackedData(conn));
+    const st = (try conn.streams.getOrCreate(0)).?;
+    st.send_offset = 5;
+    try std.testing.expect(hasUnackedData(conn));
+
+    var since: ?i64 = null;
+    try std.testing.expect(!finalWaitOver(hasUnackedData(conn), 100, &since));
+    try std.testing.expect(!finalWaitOver(hasUnackedData(conn), 99 + NST_WAIT_NS, &since));
+    try std.testing.expect(finalWaitOver(hasUnackedData(conn), 100 + NST_WAIT_NS, &since));
+    st.send_acked = 5;
+    try std.testing.expect(finalWaitOver(hasUnackedData(conn), 101, &since));
+}
 
 fn minDeadline(a: ?i64, b: ?i64) ?i64 {
     const x = a orelse return b;

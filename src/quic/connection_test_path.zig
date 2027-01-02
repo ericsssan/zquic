@@ -289,14 +289,15 @@ test "path: a queued PATH_RESPONSE keeps its destination when the address change
         const sent = r.bytes_unvalidated_sent;
         if (retire) {
             // Queued packets for the old connection ID are built again.
-            const seq = r.peer_dcid_sequence;
+            const seq = r.peer_dcid_sequence + 20; // not one that the handshake issued
             r.processNewConnectionId(.{
-                .sequence_number = seq + 1,
-                .retire_prior_to = seq + 1,
+                .sequence_number = seq,
+                .retire_prior_to = seq,
                 .cid = @splat(0x42),
                 .cid_len = 8,
                 .stateless_reset_token = @splat(0x24),
             });
+            try testing.expect(!r.isClosed());
         }
         var responses: usize = 0;
         while (r.send(&buf, p.now) > 0) {
@@ -1840,6 +1841,34 @@ test "path: CONNECTION_CLOSE reaches a new port once the peer adds to its limit"
             }
         }
         try testing.expectEqual(.draining, p.tx().hot.state);
+    }
+}
+
+test "path: close() gives back only what the dropped packets counted against the limit of the peer" {
+    const io = testing.io;
+    for ([_]enum { counted, uncounted, other_address }{ .counted, .uncounted, .other_address }) |kind| {
+        errdefer std.debug.print("{s}\n", .{@tagName(kind)});
+        const p = try Pair.established(.server, io);
+        defer p.destroy();
+        const r = p.rx();
+        _ = try p.sendFrames(&.{.ping}, NEW_ADDR, 0, io);
+        _ = sentTo(p, NEW_ADDR);
+        r.bytes_unvalidated_recv = 10_000;
+        try r.queuePing();
+        try testing.expectEqual(@as(usize, 1), r.sendQueueLen());
+        const meta = &r.sq_meta[r.sq_head & (conn_mod.SEND_QUEUE_DEPTH - 1)];
+        try testing.expect(meta.charged > 0);
+        switch (kind) {
+            .counted => {},
+            .uncounted => meta.uncounted = true,
+            .other_address => meta.dest = OTHER_ADDR,
+        }
+        // The limit is used up: CONNECTION_CLOSE fits only in what is given back.
+        r.bytes_unvalidated_sent = 3 * r.bytes_unvalidated_recv;
+        try r.close(0, true, "");
+        var buf: [1500]u8 = undefined;
+        try testing.expectEqual(kind == .counted, r.send(&buf, p.now) > 0);
+        try testing.expect(r.bytes_unvalidated_sent <= 3 * r.bytes_unvalidated_recv);
     }
 }
 
